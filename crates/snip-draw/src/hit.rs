@@ -233,7 +233,7 @@ pub(crate) fn upright(r: RectF) -> RectF {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object::{Blur, BlurLook, Color, Redaction, Shape, ShapeKind, Stroke};
+    use crate::object::{Blur, BlurLook, Color, Shape, ShapeKind, Stroke};
     use snip_geometry::Size;
 
     fn p(x: f32, y: f32) -> PointF {

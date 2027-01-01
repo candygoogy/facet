@@ -2007,20 +2007,6 @@ mod tests {
         )
     }
 
-    #[track_caller]
-    fn check_visits(a: &mut BarAnimations, b: &Bar, at: Instant) {
-        let visits = std::cell::Cell::new(0);
-        let current = || {
-            b.controls
-                .iter()
-                .map(|c| (c.id, shown_state(b, c)))
-                .chain(b.menu.items.iter().map(|i| (i.id, item_state(b, i))))
-                .inspect(|_| visits.set(visits.get() + 1))
-        };
-        a.update_looks(current, at);
-        assert_eq!(visits.get(), b.controls.len() + b.menu.items.len());
-    }
-
     fn monitor() -> Monitor {
         Monitor {
             id: MonitorId(1),

@@ -675,14 +675,6 @@ impl SelectionLine {
             && self.dashes.as_ref().is_some_and(|d| d.look.is_some())
     }
 
-    /// Whether the standard base and dash surfaces are currently painted for `thin`.
-    pub fn is_painted_for(&self, thin: bool) -> bool {
-        self.base
-            .as_ref()
-            .is_some_and(|b| b.look.is_some_and(|l| l.3 == thin))
-            && self.dashes.as_ref().is_some_and(|d| d.look.is_some())
-    }
-
     /// Clears cached placement while keeping painted template surfaces warm across captures
     /// until [`SelectionLine::release`] drops them on idle.
     pub fn hide(&mut self) {

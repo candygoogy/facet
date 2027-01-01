@@ -35,8 +35,3 @@ pub fn quick_redact_summary(emails: usize, phones: usize) -> String {
         (Some(p), Some(e)) => format!("{p} and {e} redacted."),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

@@ -555,7 +555,7 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object::{Color, Shape, ShapeKind, Stroke};
+    use crate::object::{Color, Stroke};
     use snip_geometry::PointF;
 
     fn doc() -> Document {

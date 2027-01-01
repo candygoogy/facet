@@ -31,8 +31,3 @@ pub fn legacy_settings_dir(appdata: &Path) -> PathBuf {
 pub fn legacy_data_dir(local_appdata: &Path) -> PathBuf {
     local_appdata.join(LEGACY_FOLDER)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

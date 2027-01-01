@@ -5,8 +5,7 @@ use std::time::{Duration, Instant};
 
 use snip_geometry::{Bitmap, Size};
 use snip_output::{
-    ClipError, ClipTicket, copy_files_asked, copy_image, copy_image_timed, flush_clipboard,
-    read_files, read_image,
+    ClipError, ClipTicket, copy_files_asked, copy_image, flush_clipboard, read_files, read_image,
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
 

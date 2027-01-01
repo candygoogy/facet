@@ -34,42 +34,6 @@ fn the_warm_up_shows_no_window() {
     settle_frames(&mut overlay);
 }
 
-#[track_caller]
-fn checked_show_steps(overlay: &Overlay) -> ShowSteps {
-    let s = overlay.show_steps().unwrap();
-    let parts = s.setup_ms
-        + s.show_windows_ms
-        + s.take_foreground_ms
-        + s.paint_ms
-        + s.present_ms
-        + s.bars_ms;
-    assert!(
-        s.present_ms > 0.0,
-        "the first visible frame presented: {s:?}"
-    );
-    assert!(parts <= s.total_ms + 1e-6, "{s:?}");
-    s
-}
-
-thread_local! {
-    /// A frame's drawing was waited for (painted) since the last show began.
-    static DRAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Whether a frame had been painted when the foreground was taken.
-    static DRAWN_AT_SWITCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-fn drawn_noted(t: &mut Target) -> bool {
-    DRAWN.with(|d| d.set(true));
-    let limit = Duration::from_secs(10);
-    t.wait_for_drawn(limit)
-        .unwrap_or_else(|| t.wait_for_gpu(limit))
-}
-
-fn switch_noted(_: isize) -> bool {
-    DRAWN_AT_SWITCH.with(|s| s.set(Some(DRAWN.with(std::cell::Cell::get))));
-    true
-}
-
 /// P1: `SetCursor` runs while the overlay windows are still hidden and before the helper
 /// foreground switch is enqueued, never after. That keeps the UI thread from contending with
 /// `AttachThreadInput`/`SetForegroundWindow` on the helper thread and avoids synchronous
@@ -330,13 +294,6 @@ fn on_foreground_done_retries_on_helper_and_never_calls_take_foreground_on_ui_th
         state.close();
     }
     settle_frames(&mut overlay);
-}
-
-/// The real foreground window as it may be under load: another one at every look.
-fn foreground_switching() -> isize {
-    use std::sync::atomic::{AtomicIsize, Ordering};
-    static NEXT: AtomicIsize = AtomicIsize::new(0x7000_0000);
-    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// A borderless window that covers a monitor and has the focus is taken for a

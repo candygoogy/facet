@@ -496,8 +496,3 @@ pub(super) fn read_clipboard_text(limit: Duration) -> Result<String, String> {
     .and(text)
     .ok_or_else(|| "no text arrived on the clipboard".to_owned())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

@@ -1877,40 +1877,6 @@ fn next_marks_key(
     (!presented || fallback_pending || shown_key != Some(key)).then_some(key)
 }
 
-/// A hash of everything that decides what a window of the overlay paints, besides what
-/// stays the same while it is open (its monitor, the frozen picture, the theme): equal
-/// keys, the same pixels. The selection counts by its revision, so this costs no copy of
-/// a freeform shape however long.
-///
-/// Made in two steps, as all windows of one pass share nearly everything (the bars, the
-/// menus, the motion): [`frame_key_shared`] once per pass, then [`frame_key_finish`] per
-/// window with what differs between them, the dim and the lens (whose dim is the
-/// window's). The drawing counts by its revision only, never by a window's dirty parts.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments, reason = "everything one frame shows")]
-fn frame_key(
-    selection: &Selection,
-    bar: &Bar,
-    strip: Option<&Bar>,
-    markup: &MarkupView<'_>,
-    focus: Option<ControlId>,
-    dim: f32,
-    motion: &Motion,
-    exiting: bool,
-    picking: bool,
-) -> u64 {
-    let shared = frame_key_shared(
-        selection, bar, strip, markup, focus, motion, exiting, picking,
-    );
-    frame_key_finish(
-        &shared,
-        markup.lens.as_ref(),
-        dim,
-        markup.selection_on_marks,
-        &motion.marks,
-    )
-}
-
 /// A window's frame key ([`frame_key`]) from the pass's `shared` part, with its `lens`,
 /// `dim`, and whether the selection frame fell back onto `marks`.
 fn frame_key_finish(
@@ -2349,18 +2315,6 @@ mod key_tests {
             assert_eq!(target.read_back().unwrap(), *scene);
             assert_eq!(read_region(&frozen, &Region::Rect(bounds)).unwrap(), *scene);
         }
-    }
-
-    fn rectangle_frame() -> (Selection, Bar) {
-        let monitor = Monitor {
-            id: MonitorId(1),
-            bounds: rect(0, 0, 1920, 1080),
-            scale_percent: 150,
-            hdr: false,
-        };
-        let bar = snip_render::capture_bar(&monitor, Mode::Rectangle, true, true, false, true);
-        let layout = Layout::new(vec![monitor]).unwrap();
-        (Selection::new(Mode::Rectangle, layout, Vec::new(), 8), bar)
     }
 
     const HZ240: Option<Duration> = Some(Duration::from_micros(4_167));

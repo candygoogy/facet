@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use snip_ipc::{
     Always, CoreProtocol, IpcError, Reply, Request, Server, VideoProtocol, VideoReply,
-    VideoRequest, encode_request, pipe_name, send, send_as, send_as_if,
+    VideoRequest, encode_request, send, send_as_if,
 };
 
 /// A name nobody else uses: this process, the time and a counter.
@@ -67,16 +67,6 @@ fn raw_client(name: &str) -> std::fs::File {
             Err(e) => panic!("raw_client open failed: {e}"),
         }
     }
-}
-
-/// True when the server closes `client` within `limit`: a read ends without data.
-fn closed_within(mut client: std::fs::File, limit: Duration) -> bool {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 64];
-        let _ = tx.send(client.read(&mut buf).map_or(true, |n| n == 0));
-    });
-    rx.recv_timeout(limit).unwrap_or(false)
 }
 
 #[test]

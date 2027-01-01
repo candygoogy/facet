@@ -526,6 +526,22 @@ mod tests {
     }
 
     #[test]
+    fn our_own_injected_keys_pass() {
+        let mut m = machine();
+        run(&mut m, &[down(VK_LWIN), down(VK_LSHIFT)]);
+        for vk in [S, DUMMY_VK, VK_LWIN] {
+            for is_down in [true, false] {
+                let ev = KeyEvent {
+                    vk,
+                    down: is_down,
+                    injected_by_us: true,
+                };
+                assert_eq!(m.on_event(ev), Pass);
+            }
+        }
+    }
+
+    #[test]
     fn sync_prunes_stale_swallowed_keys_and_win_fired_after_missed_key_ups() {
         let mut m = machine();
         assert_eq!(

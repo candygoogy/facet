@@ -2,7 +2,6 @@
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
 
-use super::super::nudge::nudge_target;
 use super::*;
 
 thread_local! {

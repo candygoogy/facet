@@ -97,21 +97,6 @@ fn startup_bytes_off(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    /// Holds subkey names only.
-    struct Keys(Vec<(&'static str, &'static str)>);
-
-    impl Store for Keys {
-        fn read(&self, _key: &str, _value: &str) -> Option<String> {
-            None
-        }
-        fn write(&mut self, _key: &str, _value: &str, _data: Option<&str>) {}
-        fn subkeys(&self, key: &str) -> Vec<String> {
-            let parent = self.0.iter().filter(|(p, _)| p.eq_ignore_ascii_case(key));
-            parent.map(|(_, k)| (*k).to_owned()).collect()
-        }
-    }
 
     #[test]
     fn task_manager_s_odd_first_byte_is_off() {

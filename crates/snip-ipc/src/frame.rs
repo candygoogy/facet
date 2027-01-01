@@ -312,9 +312,3 @@ pub(crate) fn read_frame_small(r: &mut impl Read) -> Result<FrameBytes, IpcError
 pub fn read_frame(r: &mut impl Read) -> Result<Vec<u8>, IpcError> {
     Ok(read_frame_small(r)?.as_slice().to_vec())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Always;
-}

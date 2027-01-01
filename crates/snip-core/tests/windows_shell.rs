@@ -7,77 +7,10 @@
 use snip_draw::{Tool, default_style};
 use snip_geometry::{Point, Rect, dip_to_px};
 use snip_render::{
-    Bar, ClipBarState, ControlId, ControlState, PreviewAction, PreviewLayout, PreviewNote,
-    RecordAction, TextTools, ToolbarKind, clip_bar, command_row, command_row_min_width,
-    markup_toolbar, preview_layout, preview_rect,
+    Bar, ControlId, ControlState, RecordAction, TextTools, ToolbarKind, command_row,
+    command_row_min_width, markup_toolbar,
 };
 use snip_win::share;
-
-const ACTION: PreviewAction = PreviewAction::Share;
-
-fn card(scale: u32, note: &PreviewNote, left: i32) -> PreviewLayout {
-    let rect = preview_rect(Rect::default(), scale, note);
-    let bounds = rect.translate(left - rect.left, -rect.top);
-    let layout = preview_layout(bounds, scale, note);
-    let (count, row) = match note {
-        PreviewNote::ClipSaved { temporary, .. } => (if *temporary { 3 } else { 4 }, 288.),
-        _ => (2, 268.),
-    };
-    assert_eq!(layout.card, bounds);
-    assert_eq!(layout.buttons.len(), count);
-    assert_eq!(layout.buttons.capacity(), count);
-    assert_eq!(layout.buttons[0].rect.left, left + dip_to_px(16., scale));
-    assert_eq!(
-        layout.buttons.last().unwrap().rect.right,
-        left + dip_to_px(344., scale)
-    );
-    assert_eq!(
-        layout.buttons.iter().filter(|b| b.action == ACTION).count(),
-        1
-    );
-    let mut end = left;
-    for button in &layout.buttons {
-        let r = button.rect;
-        assert!(r.left >= end && r.right < layout.card.right && r.bottom < layout.card.bottom);
-        assert_eq!(r.top, dip_to_px(row, scale));
-        assert_eq!(r.bottom, dip_to_px(row + 32., scale));
-        if button.icon_only {
-            assert!(r.width().abs_diff(r.height()) <= 1);
-        } else {
-            assert!(r.width() >= dip_to_px(100., scale) as u32);
-        }
-        let point = Point {
-            x: (r.left + r.right) / 2,
-            y: (r.top + r.bottom) / 2,
-        };
-        assert_eq!(layout.hit(point), Some(button.action));
-        assert_eq!(layout.name_at(point), Some(button.label));
-        if button.action == ACTION {
-            assert_eq!(button.label, share::LABEL);
-            assert_eq!(button.glyph, Some(share::GLYPH));
-            assert_eq!(layout.tip_at(point).is_some(), button.icon_only);
-        } else if button.action == PreviewAction::Folder {
-            assert_eq!(Some(button), layout.buttons.last());
-            assert_eq!(r.left, left + dip_to_px(312., scale));
-        }
-        end = r.right + dip_to_px(7., scale);
-    }
-    layout
-}
-
-fn notes() -> [PreviewNote; 3] {
-    [
-        PreviewNote::None,
-        PreviewNote::ClipSaved {
-            warning: None,
-            temporary: false,
-        },
-        PreviewNote::ClipSaved {
-            warning: None,
-            temporary: true,
-        },
-    ]
-}
 
 fn hover_share(bar: &mut Bar, id: ControlId) {
     assert!(

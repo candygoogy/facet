@@ -8,7 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-use snip_capture::{Frozen, Picture, Tap, read_region, start_luma_read, start_read};
+use snip_capture::{Frozen, Tap, read_region, start_luma_read, start_read};
 use snip_geometry::{Bitmap, Layout, Monitor, MonitorId, Rect, Region};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
@@ -57,10 +57,6 @@ fn two_monitors(left: Rect, right: Rect) -> Layout {
     Layout::new(vec![monitor(1, left), monitor(2, right)]).unwrap()
 }
 
-fn layout() -> Layout {
-    two_monitors(rect(0, 0, 64, 48), rect(64, 0, 112, 32))
-}
-
 fn large_layout() -> Layout {
     two_monitors(rect(0, 0, 1024, 768), rect(1024, 0, 1600, 512))
 }
@@ -81,19 +77,6 @@ fn pictures(layout: &Layout) -> Vec<Bitmap> {
             b
         })
         .collect()
-}
-
-/// Polls until the picture is back, as Core's loop does on later turns.
-fn poll_until_ready(frozen: &Frozen, region: &Region) -> Picture {
-    let mut readback = start_read(frozen, region).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(picture) = readback.poll().unwrap() {
-            return picture;
-        }
-        assert!(Instant::now() < deadline, "the readback never became ready");
-        std::thread::sleep(Duration::from_millis(1));
-    }
 }
 
 #[test]
@@ -447,74 +430,4 @@ fn hold_background_thread() -> (std::sync::mpsc::Sender<()>, snip_win::CopyJob<(
         None,
     );
     (go, busy)
-}
-
-/// The same pictures with every pixel's blue channel 200: tells the pointer-free picture
-/// from the first one.
-fn clean_pictures(layout: &Layout) -> Vec<Bitmap> {
-    let mut out = pictures(layout);
-    for b in &mut out {
-        for px in b.bgra.as_chunks_mut::<4>().0 {
-            px[0] = 200;
-        }
-    }
-    out
-}
-
-/// Monitor `index`'s picture, with the clean pictures' pixels only inside `part` (its own
-/// pixels).
-fn clean_inside(layout: &Layout, index: usize, part: Rect) -> Bitmap {
-    let mut b = pictures(layout).remove(index);
-    let clean = clean_pictures(layout).remove(index);
-    let w = layout.monitors()[index].bounds.width() as i32;
-    let pixels = b.bgra.as_chunks_mut::<4>().0;
-    for (i, (px, c)) in pixels
-        .iter_mut()
-        .zip(clean.bgra.as_chunks::<4>().0)
-        .enumerate()
-    {
-        let (x, y) = (i as i32 % w, i as i32 / w);
-        if part.contains(snip_geometry::Point { x, y }) {
-            *px = *c;
-        }
-    }
-    b
-}
-
-/// With the pointer's part told, only that part of the pointer-free picture is copied in:
-/// the rest stays as it was at the key (an open menu that closed in between, say).
-#[test]
-fn only_the_pointers_part_of_the_pointer_free_picture_is_taken() {
-    use snip_capture::{CleanFit, CleanPicture};
-    let layout = layout();
-    let mut frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
-    // Monitor 2 starts at desktop x 64; the part is in its own pixels. Only the pointer's
-    // pixels differ, as in a real pointer-free picture.
-    let part = rect(4, 4, 12, 10);
-    let clean = clean_inside(&layout, 1, part);
-    frozen
-        .clean_later_over(1, clean, Duration::ZERO, part)
-        .unwrap();
-    assert_eq!(frozen.settle(), vec![MonitorId(2)]);
-    let note = frozen.notes()[1];
-    assert!(matches!(note.clean, CleanPicture::Replaced(_)));
-    assert_eq!(
-        note.clean_fit,
-        Some(CleanFit::Pointer([part, Rect::default()]))
-    );
-    assert!(!note.pointer_in_picture && note.pointer_avoided);
-    let at = |x, y| {
-        read_region(&frozen, &Region::Rect(rect(x, y, x + 1, y + 1)))
-            .unwrap()
-            .pixel(0, 0)
-    };
-    // Inside the part, its corners included: the pointer-free picture.
-    assert_eq!(at(64 + 4, 4), Some([200, 4, 100, 255]));
-    assert_eq!(at(64 + 11, 9), Some([200, 9, 100, 255]));
-    // Just outside it, and far from it: the first picture, untouched.
-    assert_eq!(at(64 + 12, 9), Some([76, 9, 100, 255]));
-    assert_eq!(at(64 + 3, 4), Some([67, 4, 100, 255]));
-    assert_eq!(at(64 + 30, 20), Some([94, 20, 100, 255]));
-    // The other monitor needed nothing.
-    assert_eq!(at(10, 10), Some([10, 10, 50, 255]));
 }

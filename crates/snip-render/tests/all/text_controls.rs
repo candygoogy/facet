@@ -11,9 +11,9 @@ use snip_draw::{Tool, default_style};
 use snip_geometry::{Point, PointF, RectF, Size, dip_to_px};
 use snip_render::{
     Backdrop, Backend, Bar, ControlId, ControlState, FlyoutKind, Highlights, Motion, RecordAction,
-    Renderer, TextAlign, TextMenuItem, TextMenuKind, TextStyle, TextTools, ToolbarKind, UI_FONT,
-    ViewTransform, WordLines, assert_picture, chip_tooltip, flyout, markup_toolbar, paint_bar,
-    paint_chip_with, paint_flyout, paint_text_layer_faded, qr_chip, text_menu, tooltip_for,
+    Renderer, TextAlign, TextStyle, TextTools, ToolbarKind, UI_FONT, ViewTransform, WordLines,
+    assert_picture, chip_tooltip, flyout, markup_toolbar, paint_bar, paint_chip_with, paint_flyout,
+    paint_text_layer_faded, qr_chip,
 };
 use snip_text::{Line, QrKind, Recognised, Word, WordIndex, qr_label};
 
@@ -96,17 +96,6 @@ fn text_tools_hidden_off_and_on() {
     assert_eq!(e[blur + 6], Crop);
     let ed_hidden = toolbar(ToolbarKind::Editor, TextTools::Hidden);
     assert!(!ids(&ed_hidden).contains(&ScanText));
-}
-
-fn redact_flyout(emails: bool, phones: bool) -> snip_render::Flyout {
-    let bar = toolbar(ToolbarKind::Overlay, TextTools::On).translate(20, 20);
-    flyout(
-        FlyoutKind::Redact { emails, phones },
-        control_rect(&bar, ControlId::RedactOptions),
-        rect(0, 0, 1600, 900),
-        100,
-        &default_style(),
-    )
 }
 
 #[test]

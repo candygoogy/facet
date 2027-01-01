@@ -246,12 +246,6 @@ impl Pace {
         self.samples.back().map(|s| s.time + self.tune.rest)
     }
 
-    /// The positions it keeps, oldest first.
-    #[cfg(test)]
-    pub(super) fn points(&self) -> Vec<Point> {
-        self.samples.iter().map(|s| s.at).collect()
-    }
-
     /// When the pointer last moved (its last sample); `None` before any.
     pub(super) fn last(&self) -> Option<Instant> {
         self.samples.back().map(|s| s.time)

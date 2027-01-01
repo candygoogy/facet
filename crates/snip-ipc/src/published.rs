@@ -111,8 +111,3 @@ impl Drop for View {
         let _ = unsafe { UnmapViewOfFile(self.0) };
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

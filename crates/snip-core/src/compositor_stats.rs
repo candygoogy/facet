@@ -210,18 +210,6 @@ fn detailed_counts_first() -> Option<DetailedCounts> {
 mod tests {
     use super::*;
 
-    fn sample(qpc: i64, frame: u64, presents: u32, refreshes: u32) -> CompositorSample {
-        CompositorSample {
-            qpc,
-            counts: Some(DetailedCounts {
-                frame,
-                presents,
-                refreshes,
-                ..DetailedCounts::default()
-            }),
-        }
-    }
-
     fn target_id(
         adapter_low: u32,
         adapter_high: i32,

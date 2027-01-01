@@ -1,6 +1,5 @@
 //! Which closes fade out, and the dim's curves.
 
-use super::super::fade::fade_deadline;
 use super::*;
 
 /// A hidden window keeps the last frame it showed (the last capture's

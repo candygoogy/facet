@@ -1097,8 +1097,3 @@ pub(super) fn fades_out(
             _ => true,
         }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

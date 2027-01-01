@@ -10,17 +10,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use snip_geometry::{Point, Size};
-use snip_media::{
-    GraphicsDevice, MediaError, TrimRange, clip_is_fragmented, counter_at, frame_count, inspect,
-    texture_counter, time_of, write_pattern_clip,
-};
+use snip_media::{GraphicsDevice, clip_is_fragmented, texture_counter, write_pattern_clip};
 use snip_render::{ControlId, Renderer};
 use snip_video::clip_window::{
-    ClipWindow, DeleteEnd, GifSeams, clip_title, delete_for_good, load_clip, run_trim, trimmed_path,
+    ClipWindow, DeleteEnd, GifSeams, clip_title, delete_for_good, load_clip, trimmed_path,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{

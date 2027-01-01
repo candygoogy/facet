@@ -404,23 +404,6 @@ pub(crate) fn text_tools_for(enabled: bool) -> TextTools {
     }
 }
 
-/// Whether an overlay's Quick markup toolbar has "Scan text" with `[text] enabled` at
-/// `enabled`, set as a capture sets it ([`Markup::set_text_tools`]); for tests.
-pub(crate) fn toolbar_has_scan_text(enabled: bool) -> bool {
-    let canvas = Rect {
-        left: 0,
-        top: 0,
-        right: 1920,
-        bottom: 1080,
-    };
-    let mut m = Markup::new(canvas, snip_draw::default_style());
-    m.set_text_tools(text_tools_for(enabled));
-    m.toolbar_bar(100)
-        .controls
-        .iter()
-        .any(|c| c.id == ControlId::ScanText)
-}
-
 impl Markup {
     /// No drawing yet over the virtual desktop `canvas`, no tool, with `style` (the one
     /// last used in this session).

@@ -1636,10 +1636,6 @@ mod tests {
     use super::*;
     use crate::widgets::draw;
 
-    fn item() -> MenuEntry {
-        MenuEntry::Item(MenuItem::new("x"))
-    }
-
     #[test]
     fn keys_skip_disabled_rows_and_wrap() {
         let disabled = [false, true, false];
@@ -1757,93 +1753,6 @@ mod tests {
             cx.debug_bounds("scroll-combo-list").is_some(),
             "scrollbar click must not trigger on_mouse_down_out to close the dropdown"
         );
-    }
-
-    /// Frame `n` at `hz` after `start`.
-    fn frame(start: Instant, hz: u32, n: u32) -> Instant {
-        start + Duration::from_secs_f64(f64::from(n) / f64::from(hz))
-    }
-
-    fn assert_same(a: MenuPose, b: MenuPose, what: &str) {
-        assert!(
-            (a.alpha - b.alpha).abs() < 1e-3,
-            "{what}: alpha {a:?} -> {b:?}"
-        );
-        assert!(
-            (a.slide - b.slide).abs() * m::SLIDE < 0.01,
-            "{what}: slide {a:?} -> {b:?}"
-        );
-        assert!(
-            (a.reveal - b.reveal).abs() < 1e-3,
-            "{what}: reveal {a:?} -> {b:?}"
-        );
-    }
-
-    struct RevealHost;
-
-    impl gpui::Render for RevealHost {
-        fn render(
-            &mut self,
-            _: &mut gpui::Window,
-            _: &mut gpui::Context<Self>,
-        ) -> impl IntoElement {
-            div().p(px(200.0)).size_full().child(
-                FacetSelect::new("reveal-combo", "Reveal combo")
-                    .selected(Some(2))
-                    .lazy_items(Some("Three"), |_| {
-                        ["One", "Two", "Three", "Four", "Five"]
-                            .into_iter()
-                            .map(MenuItem::new)
-                            .collect()
-                    })
-                    .test_selector("reveal-combo"),
-            )
-        }
-    }
-
-    struct SelectStateHost {
-        disabled: bool,
-    }
-
-    impl gpui::Render for SelectStateHost {
-        fn render(
-            &mut self,
-            _: &mut gpui::Window,
-            _: &mut gpui::Context<Self>,
-        ) -> impl IntoElement {
-            div().p_4().size_full().child(
-                FacetSelect::new("slot-combo", "Consolidated slot combo")
-                    .selected(Some(0))
-                    .disabled(self.disabled)
-                    .lazy_items(Some("First"), |_| {
-                        vec![MenuItem::new("First"), MenuItem::new("Second")]
-                    })
-                    .test_selector("slot-combo"),
-            )
-        }
-    }
-
-    struct LazySelectHost {
-        builds: Rc<std::cell::Cell<usize>>,
-    }
-
-    impl gpui::Render for LazySelectHost {
-        fn render(
-            &mut self,
-            _: &mut gpui::Window,
-            _: &mut gpui::Context<Self>,
-        ) -> impl IntoElement {
-            let builds = Rc::clone(&self.builds);
-            div().p_4().size_full().child(
-                FacetSelect::new("lazy-combo", "Lazy combo")
-                    .selected(Some(0))
-                    .lazy_items(Some(SharedString::new_static("First")), move |_| {
-                        builds.set(builds.get() + 1);
-                        vec![MenuItem::new("First"), MenuItem::new("Second")]
-                    })
-                    .test_selector("lazy-combo"),
-            )
-        }
     }
 
     #[gpui::test]

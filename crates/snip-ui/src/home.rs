@@ -2859,7 +2859,6 @@ pub(crate) fn reach(core: &dyn CoreLink) -> Option<Reply> {
 
 #[cfg(test)]
 mod tests {
-    use super::Via;
 
     #[test]
     fn home_only_answers_when_the_file_still_says_ask() {

@@ -9,4 +9,3 @@
 
 mod hidden;
 mod home_new;
-mod video_pattern;

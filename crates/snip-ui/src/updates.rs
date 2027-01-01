@@ -1149,8 +1149,7 @@ async fn setup_runs(me: &gpui::WeakEntity<Updates>, helper: &Arc<dyn Helper>, cx
 
 #[cfg(test)]
 mod tests {
-    use super::{Failed, Now, Work, checked_line, newer, release_page, size_line};
-    use snip_update::Failure;
+    use super::{newer, release_page};
 
     /// The address opened is built from three checked numbers, whatever the cache says.
     #[test]

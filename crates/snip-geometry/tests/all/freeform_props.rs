@@ -1,7 +1,7 @@
 //! Property tests for freeform paths.
 
 use proptest::prelude::*;
-use snip_geometry::{Bitmap, FreeformPath, Point};
+use snip_geometry::{FreeformPath, Point};
 
 proptest! {
     /// Many edges cross a row at once here, and the runs outside are cleared whole: the

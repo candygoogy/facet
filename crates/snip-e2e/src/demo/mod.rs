@@ -258,17 +258,3 @@ pub fn settings_toml(shots: &std::path::Path, recordings: &std::path::Path, take
         recordings.display()
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn r(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
-        Rect {
-            left,
-            top,
-            right,
-            bottom,
-        }
-    }
-}

@@ -422,7 +422,6 @@ pub(super) fn pin(ctx: &Ctx, pid: u32, a: (i32, i32), b: (i32, i32)) -> Result<f
 
 #[cfg(test)]
 mod tests {
-    use super::Action;
 
     #[test]
     fn picker_times_the_first_changed_picture_after_the_key() {

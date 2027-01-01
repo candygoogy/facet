@@ -145,8 +145,3 @@ impl ZoneLog {
         });
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

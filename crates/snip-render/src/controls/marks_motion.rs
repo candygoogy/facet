@@ -1443,14 +1443,6 @@ mod tests {
         }
     }
 
-    /// The share of the way edge 0 has gone from 0 to 1000 after `t`, from rest.
-    fn share_after(t: Duration) -> f32 {
-        let now = Instant::now();
-        let mut s = Spring::new(table::SPRING_PER_S, r(0.0, 0.0, 10.0, 10.0), now);
-        s.retarget(r(1000.0, 0.0, 1010.0, 10.0), now);
-        s.edges_at(now + t)[0].0 / 1000.0
-    }
-
     #[test]
     fn a_reversal_still_ahead_of_the_outline_does_not_fold_it_to_a_sliver() {
         let start = Instant::now();

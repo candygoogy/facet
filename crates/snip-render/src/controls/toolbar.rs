@@ -230,15 +230,3 @@ fn build(
     let bar = super::clip_bar::plain_bar(rect, controls, scale_percent);
     bar.translate(-rect.left, -rect.top)
 }
-
-#[cfg(test)]
-mod tests {
-    use snip_draw::{Tool, default_style};
-
-    use super::{RecordAction, TextTools, ToolbarKind, markup_toolbar};
-    use crate::controls::{ControlId, ControlState, access_keys};
-
-    fn ids(bar: &crate::controls::Bar) -> Vec<ControlId> {
-        bar.controls.iter().map(|c| c.id).collect()
-    }
-}

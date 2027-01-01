@@ -3220,11 +3220,6 @@ fn delete_new_screenshots(folder: &Path, before: &[PathBuf]) -> (usize, usize) {
 mod tests {
     use super::*;
 
-    fn parse(extra: &[&str]) -> Result<Args, String> {
-        let base = ["bench", "--pattern", "p.exe", "--dir", "d"];
-        parse_args_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
-    }
-
     #[test]
     fn bench_pattern_must_cover_the_current_desktop_before_the_shortcut() {
         let desktop = |left, right| Rect {
@@ -3241,25 +3236,5 @@ mod tests {
         }
         let partial = Some([0, 0, 960, 1080]);
         assert!(!pattern_matches(initial, partial, Some(initial)));
-    }
-
-    fn walk(dir: &Path) -> Vec<PathBuf> {
-        list_files(dir)
-            .into_iter()
-            .flat_map(|p| if p.is_dir() { walk(&p) } else { vec![p] })
-            .collect()
-    }
-
-    fn parse_command(command: &str, extra: &[&str]) -> Result<Args, String> {
-        let base = [
-            command,
-            "--snip",
-            "f.exe",
-            "--pattern",
-            "p.exe",
-            "--dir",
-            "d",
-        ];
-        parse_args_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
     }
 }

@@ -3,12 +3,12 @@
 
 // Test helpers outside `#[test]` functions unwrap too.
 
-use crate::common::{centre, ids, monitor, paint_offscreen, rect};
+use crate::common::{centre, monitor, rect};
 use proptest::prelude::*;
 use snip_geometry::{Mode, Point, Rect, Size};
 use snip_render::{
-    Backend, Bar, BarResponse, Control, ControlId, ControlState, MenuKey, Renderer, assert_picture,
-    capture_bar, paint_bar, place_toolbar, selection_strip,
+    Bar, BarResponse, Control, ControlId, ControlState, MenuKey, capture_bar, place_toolbar,
+    selection_strip,
 };
 
 fn bar_at(scale: u32, mode: Mode, video_selected: bool) -> Bar {
@@ -281,30 +281,4 @@ proptest! {
         prop_assert!(p.x >= m.left && p.y >= m.top, "{p:?} {sel:?} {size:?}");
         prop_assert!(p.x + size.w as i32 <= m.right && p.y + size.h as i32 <= m.bottom, "{p:?} {sel:?} {size:?}");
     }
-}
-
-/// At 100 %, menu closed, every button state shown: the drop-down hovered, Photo checked,
-/// Video pressed, Quick markup disabled; keyboard focus goes on Close.
-fn closed_bar() -> Bar {
-    let m = monitor(rect(0, 0, 400, 80), 100);
-    let mut bar = capture_bar(&m, Mode::Rectangle, true, true, false, false);
-    for c in &mut bar.controls {
-        c.state = match c.id {
-            ControlId::ModeMenu => ControlState::Hovered,
-            ControlId::Video => ControlState::Pressed,
-            ControlId::QuickMarkup => ControlState::Disabled,
-            _ => c.state,
-        };
-    }
-    bar
-}
-
-/// At 100 %, menu open while video is selected: Rectangle current, Window highlighted,
-/// Freeform disabled.
-fn open_menu() -> Bar {
-    let m = monitor(rect(0, 0, 400, 240), 100);
-    let mut bar = capture_bar(&m, Mode::Rectangle, true, true, true, false);
-    bar.click(centre_of(&bar, ControlId::ModeMenu));
-    bar.hover(Some(centre_of(&bar, ControlId::ModeWindow)));
-    bar
 }

@@ -432,15 +432,6 @@ pub fn open_at(t: f32) -> f32 {
     open().sample(t)
 }
 
-/// [`move_curve`] as a plain function, for GPUI's own `Animation`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used only by this crate's tests")
-)]
-pub(crate) fn move_at(t: f32) -> f32 {
-    move_curve().sample(t)
-}
-
 /// Something that comes in over `span`, `t` (0 to 1, even) of it gone: how opaque it is, all
 /// there after [`MOVING_FADE`], and what is left of its way on [`decelerate`].
 pub(crate) fn drop_in(t: f32, span: Duration) -> (f32, f32) {

@@ -422,8 +422,3 @@ fn kill_case(ctx: &Ctx, pid: u32) -> Result<(Vec<String>, bool), String> {
     }
     Ok((lines, why.is_empty()))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

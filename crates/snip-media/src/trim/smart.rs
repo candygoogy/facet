@@ -337,7 +337,7 @@ mod tests {
 
     use snip_geometry::Size;
 
-    use super::{FAIL_LATE, TICKS_PER_SECOND, share_tail};
+    use super::FAIL_LATE;
     use crate::timeline::TrimRange;
     use crate::{GraphicsDevice, TrimRoute, inspect, remux_to_plain, trim_by, write_pattern_clip};
 

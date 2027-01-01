@@ -9598,12 +9598,6 @@ impl State {
         self.on_move_with_ctrl(p, button_down, None);
     }
 
-    /// [`State::on_move`] with the move's handling beginning at `now`.
-    #[cfg(test)]
-    fn on_move_at(&mut self, p: Point, button_down: bool, now: Instant) {
-        self.on_move_handled(p, button_down, None, now);
-    }
-
     fn on_move_with_ctrl(&mut self, p: Point, button_down: bool, msg_ctrl: Option<bool>) {
         self.on_move_handled(p, button_down, msg_ctrl, Instant::now());
     }

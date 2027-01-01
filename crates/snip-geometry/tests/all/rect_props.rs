@@ -1,11 +1,7 @@
 //! Property tests for `Rect`.
 
 use proptest::prelude::*;
-use snip_geometry::{Point, Rect};
-
-fn point() -> impl Strategy<Value = Point> {
-    (-5000i32..5000, -5000i32..5000).prop_map(|(x, y)| Point { x, y })
-}
+use snip_geometry::Rect;
 
 /// Any rectangle, including empty ones (right <= left or bottom <= top).
 fn rect() -> impl Strategy<Value = Rect> {
@@ -15,13 +11,6 @@ fn rect() -> impl Strategy<Value = Rect> {
         right: l + w,
         bottom: t + h,
     })
-}
-
-fn inside(inner: &Rect, outer: &Rect) -> bool {
-    inner.left >= outer.left
-        && inner.top >= outer.top
-        && inner.right <= outer.right
-        && inner.bottom <= outer.bottom
 }
 
 proptest! {

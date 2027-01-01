@@ -1225,13 +1225,6 @@ impl SettingsWindow {
         }
     }
 
-    /// Whether both folder rows' names are read (tests: they are read off the UI thread as
-    /// the window is made, before any page shows them).
-    pub fn folder_names_read(&self, cx: &App) -> bool {
-        let m = self.model.read(cx);
-        m.windows_folder.get().is_some() && m.recordings_folder.get().is_some()
-    }
-
     /// Takes the recorder's keys from `source` instead of the keyboard: for tests, which must
     /// never take the user's keyboard.
     pub fn set_key_source(&mut self, source: KeySource, cx: &mut Context<Self>) {
@@ -1768,7 +1761,6 @@ mod audio_tests {
     use super::*;
     use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
     use snip_ipc::{IpcError, RecordingAudio};
-    use std::rc::Rc;
 
     struct Fake;
 

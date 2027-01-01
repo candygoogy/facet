@@ -854,14 +854,3 @@ fn widget(c: &mut Canvas, l: &DemoLayout, t: f64) {
         })
     });
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn picture(area: Rect, l: &DemoLayout, t: f64) -> Vec<u8> {
-        let mut c = Canvas::new(area).unwrap();
-        paint(&mut c, l, t);
-        c.pixels().to_vec()
-    }
-}

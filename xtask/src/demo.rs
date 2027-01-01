@@ -90,12 +90,3 @@ pub fn demo(cargo: &OsString, root: &std::path::Path, args: &[String]) -> Result
     let extra: Vec<OsString> = o.harness.into_iter().map(OsString::from).collect();
     e2e::run_harness(&programs, "demo", &dir, &extra)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn args(a: &[&str]) -> Vec<String> {
-        a.iter().map(|s| s.to_string()).collect()
-    }
-}

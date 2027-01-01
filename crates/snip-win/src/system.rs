@@ -2550,22 +2550,6 @@ impl TestForegroundHelper {
     pub fn retired_workers(&self) -> usize {
         crate::lock(&self.pool.shared.state).retired_workers
     }
-
-    /// Waits for the last retired worker to leave its old job. A stuck worker
-    /// fails the test even when the test runner has no timeout.
-    pub fn wait_for_retired(&self) {
-        let shared = &self.pool.shared;
-        let state = crate::lock(&shared.state);
-        let (left, _) = shared
-            .cond
-            .wait_timeout_while(state, std::time::Duration::from_secs(60), |s| {
-                s.retired_workers != 0
-            })
-            .unwrap_or_else(|e| e.into_inner());
-        let count = left.retired_workers;
-        drop(left);
-        assert_eq!(count, 0, "a retired worker did not leave");
-    }
 }
 
 #[cfg(any(test, feature = "test-support"))]

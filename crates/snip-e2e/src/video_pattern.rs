@@ -1210,10 +1210,6 @@ pub fn run(
 mod tests {
     use super::*;
 
-    fn args(s: &[&str]) -> Vec<String> {
-        s.iter().map(|s| (*s).to_owned()).collect()
-    }
-
     /// With variable refresh on, the 240 Hz display runs
     /// at about 211 Hz under the full-screen pattern, one refresh per present. Judged against
     /// the rate it measures, an even run at 211 Hz passes and says its rate; presents bunched

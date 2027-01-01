@@ -2,7 +2,6 @@
 //! test pattern's marks with `VideoWriter` (a silent sound track, played muted); each frame
 //! the player gives is read back from the graphics card and its counter checked.
 
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use snip_geometry::Size;
@@ -113,55 +112,6 @@ fn seeks_are_exact(player: &mut Player, device: &GraphicsDevice) {
     for n in random_frames() {
         seek_exact(player, device, n);
     }
-}
-
-/// Key frames every second, each an IDR picture and no other frame marked as one; a seek
-/// to a quarter into a frame starts decoding on an IDR picture at most a key interval before
-/// it and decodes that frame. Fixed pseudo-random frames, plus ones the player once got
-/// wrong.
-fn container_seeks_land_on_key_frames(path: &Path) {
-    let key_every = usize::from(FPS);
-    let coded = coded_frames(path).unwrap();
-    let keys: Vec<usize> = (0..coded.len()).filter(|&i| coded[i].key).collect();
-    let idr: Vec<usize> = (0..coded.len()).filter(|&i| coded[i].idr()).collect();
-    let want: Vec<usize> = (0..coded.len()).step_by(key_every).collect();
-    assert_eq!(keys, want, "key frames");
-    assert_eq!(idr, want, "IDR frames");
-    let mut frames = vec![137u64, 465, 30, 19, 59, 0, 599];
-    let mut x = 0x2545_f491u64;
-    for _ in 0..20 {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        frames.push(x % TOTAL);
-    }
-    let times: Vec<Ticks> = frames
-        .iter()
-        .map(|&n| time_of(n, FPS) + frame_duration(FPS) / 4)
-        .collect();
-    let landings: Vec<Option<CodedFrame>> = times
-        .iter()
-        .map(|&t| seek_landing(path, t).unwrap())
-        .collect();
-    let bad: Vec<(u64, &Option<CodedFrame>)> = frames
-        .iter()
-        .zip(&times)
-        .zip(&landings)
-        .filter(|((_, t), l)| {
-            !l.as_ref().is_some_and(|l| {
-                l.idr() && l.time <= **t && **t - l.time < key_every as i64 * frame_duration(FPS)
-            })
-        })
-        .map(|((n, _), l)| (*n, l))
-        .collect();
-    assert!(bad.is_empty(), "(asked, landed on): {bad:?}");
-    let wrong: Vec<(u64, Option<u64>)> = frames
-        .iter()
-        .zip(&times)
-        .map(|(&n, &t)| (n, counter_at(path, t).unwrap()))
-        .filter(|(n, shown)| *shown != Some(*n))
-        .collect();
-    assert!(wrong.is_empty(), "(asked, shown): {wrong:?}");
 }
 
 #[test]

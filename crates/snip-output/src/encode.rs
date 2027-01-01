@@ -1119,7 +1119,6 @@ unsafe fn stream_bytes(stream: &IStream) -> WinResult<Vec<u8>> {
 pub(crate) mod tests {
     use super::*;
     use snip_geometry::{Bitmap, Size};
-    use std::cell::Cell;
 
     /// Straight-alpha BGRA of the test picture at `x`, `y`. The partly transparent pixels use
     /// alpha 51 and colours that are multiples of 5, so premultiplying them is exact.

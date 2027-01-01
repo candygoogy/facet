@@ -124,15 +124,3 @@ pub(crate) fn unix_us() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_micros())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// What the measuring tools read: `name=value` lines, the value a number for each phase.
-    fn value<'a>(lines: &'a [String], name: &str) -> Option<&'a str> {
-        lines
-            .iter()
-            .find_map(|l| l.strip_prefix(name)?.strip_prefix('='))
-    }
-}

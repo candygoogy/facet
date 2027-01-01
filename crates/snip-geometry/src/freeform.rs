@@ -243,7 +243,7 @@ fn first_gt(c: f64, left: i32, right: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{point as p, rect};
+    use crate::fixtures::point as p;
 
     fn path(points: &[Point]) -> Option<ClosedPath> {
         let mut f = FreeformPath::new();

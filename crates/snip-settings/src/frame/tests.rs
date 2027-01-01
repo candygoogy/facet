@@ -1,5 +1,5 @@
 use super::*;
-use crate::{read, write_values};
+use crate::read;
 use proptest::prelude::*;
 
 #[test]

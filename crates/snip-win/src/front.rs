@@ -171,8 +171,3 @@ fn exe_name(hwnd: isize) -> String {
             .unwrap_or_default(),
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

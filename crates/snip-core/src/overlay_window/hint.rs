@@ -329,23 +329,3 @@ impl Window {
         Ok(false)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{CrumbGlide, glide_crumb};
-    use crate::fixtures::rect;
-    use snip_geometry::Rect;
-
-    /// The line `k` tenths of the way from `a` to `b`.
-    fn between(a: Rect, b: Rect, k: i32) -> Rect {
-        let mix = |x: i32, y: i32| x + (y - x) * k / 10;
-        rect(
-            mix(a.left, b.left),
-            mix(a.top, b.top),
-            mix(a.right, b.right),
-            mix(a.bottom, b.bottom),
-        )
-    }
-
-    const MONITOR: Rect = rect(0, 0, 1280, 720);
-}

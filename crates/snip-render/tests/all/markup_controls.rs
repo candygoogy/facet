@@ -3,16 +3,13 @@
 
 // Test helpers outside `#[test]` functions unwrap too.
 
-use crate::common::{
-    control_rect, default_accent, ids, inside, on_grey, paint_offscreen, rect, solid_bitmap,
-};
-use snip_draw::{BlurToolLook, PALETTE, ShapeKind, Tool, default_style};
-use snip_geometry::{Mode, Monitor, MonitorId, Point, Size};
+use crate::common::{control_rect, default_accent, ids, inside, on_grey, rect, solid_bitmap};
+use snip_draw::{BlurToolLook, ShapeKind, Tool, default_style};
+use snip_geometry::{Point, Size};
 use snip_render::{
     Backend, Bar, ControlId, ControlState, FlyoutKind, Motion, RecordAction, Renderer,
-    START_OVER_HINT, TextTools, ToolbarKind, assert_picture, capture_bar, crop_toolbar, flyout,
-    flyout_offset, hint_beside, hint_text_width, markup_toolbar, paint_bar, paint_flyout,
-    paint_tooltip, tooltip_above, tooltip_for, write_readme_still,
+    START_OVER_HINT, TextTools, ToolbarKind, assert_picture, crop_toolbar, flyout, hint_beside,
+    markup_toolbar, paint_bar, paint_flyout, paint_tooltip, tooltip_for, write_readme_still,
 };
 
 use snip_render::{Backdrop, Behind, paint_flyout_with, paint_tooltip_with};
@@ -314,26 +311,6 @@ fn a_shadow_outlives_the_picture_it_was_painted_over() {
     paint();
     backdrop.clear();
     assert_eq!(backdrop.shadows_made(), 1, "next picture");
-}
-
-/// How many pixels of the bottom-right corner of `id`'s button (its last 12 DIPs both
-/// ways, at 100 %) differ from the background in `picture`.
-fn corner_marks(
-    picture: &snip_geometry::Bitmap,
-    bar: &Bar,
-    id: ControlId,
-    background: [u8; 4],
-) -> usize {
-    let r = control_rect(bar, id);
-    let mut n = 0;
-    for y in (r.bottom - 12)..r.bottom {
-        for x in (r.right - 12)..r.right {
-            if picture.pixel(x as u32, y as u32) != Some(background) {
-                n += 1;
-            }
-        }
-    }
-    n
 }
 
 /// The pen flyout painted acrylic over `under` (a picture of the whole target), with the

@@ -1711,17 +1711,6 @@ impl WgcCache {
         self.device.take_if(|(kept, _)| kept != current);
     }
 
-    #[cfg(test)]
-    pub(crate) fn probe_device(
-        &mut self,
-        bind: Option<&ID3D11Device>,
-    ) -> Result<Option<ID3D11Device>, CaptureError> {
-        if let Some(device) = bind {
-            self.device(device)?;
-        }
-        Ok(self.device.as_ref().map(|(d, _)| d.clone()))
-    }
-
     fn item(&mut self, screen: &Screen, bounds: Rect) -> Result<GraphicsCaptureItem, CaptureError> {
         let key = screen.handle.0 as isize;
         if let Some((_, _, item)) = self
@@ -2806,25 +2795,6 @@ mod tests {
             *p = [shade, (i % 251) as u8, 255 - shade, 255];
         }
         picture
-    }
-
-    fn two_displays(
-        device: &ID3D11Device,
-        left: Rect,
-        right: Rect,
-    ) -> (Frozen, [snip_geometry::Bitmap; 2]) {
-        let monitors = [(1, left), (2, right)].map(|(id, bounds)| snip_geometry::Monitor {
-            id: MonitorId(id),
-            bounds,
-            scale_percent: 100,
-            hdr: false,
-        });
-        let layout = Layout::new(monitors.into()).unwrap();
-        let pictures = [patterned_picture(left, 21), patterned_picture(right, 190)];
-        (
-            Frozen::from_pictures(device, &layout, &pictures).unwrap(),
-            pictures,
-        )
     }
 
     pub(super) fn check_rows(staged: &Staged, picture: &snip_geometry::Bitmap) {

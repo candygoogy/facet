@@ -5,19 +5,9 @@
 //! role `article`, 8 a dialog, 16 focusable (the rest are notes for a person). The page sits
 //! in [`edge`]'s renderer, so a recording is 1600 × 920 DIP.
 
-use std::path::Path;
-
 use snip_geometry::ZoneLevel;
 
 use super::*;
-
-/// One recorded part.
-pub(super) struct Part {
-    pub parent: i32,
-    pub control: u16,
-    /// Its row in the recording.
-    pub row: usize,
-}
 
 fn recorded_rect(v: &[i64]) -> [i32; 4] {
     if v[4] >= v[6] || v[5] >= v[7] {
@@ -33,14 +23,14 @@ fn recorded_rect(v: &[i64]) -> [i32; 4] {
     ]
 }
 
-/// The recording `text` as a document node for [`edge`], and its parts, read as the page
+/// The recording `text` as a document node for [`edge`], read as the page
 /// reader's walk reads it ([`crate::uia`]): offscreen parts, tiny boxes and tooltips left out with
 /// their subtrees, at most [`crate::uia::MAX_ELEMENTS`] parts and
 /// [`crate::uia::MAX_VISITS`] visits. An offscreen Group under a Document or
 /// under another such wrapper, one of whose first [`crate::uia::PEEK`] children is on screen
 /// with bounds, stays as a wrapper without bounds or type (a body one viewport tall whose
 /// content overflows it), each child looked at a visit, [`crate::uia::PEEKS`] in all.
-pub(super) fn document_of(text: &str, scale: u32) -> (N, Vec<Part>) {
+fn document_of(text: &str, scale: u32) -> N {
     use crate::uia::{MAX_ELEMENTS, MAX_VISITS, PEEK, PEEKS};
     let rows: Vec<Vec<i64>> = text
         .lines()
@@ -56,7 +46,6 @@ pub(super) fn document_of(text: &str, scale: u32) -> (N, Vec<Part>) {
     let offscreen = |i: usize| rows[i][2] & 1 != 0;
     let mut wrapper = vec![false; rows.len()];
     let mut nodes: Vec<(i32, N)> = Vec::new();
-    let mut parts = Vec::new();
     // Recorded index to kept index: what the walk leaves out goes with its subtree.
     let mut kept: Vec<Option<usize>> = Vec::new();
     let (mut visits, mut peeks) = (0usize, PEEKS);
@@ -131,11 +120,6 @@ pub(super) fn document_of(text: &str, scale: u32) -> (N, Vec<Part>) {
                 kids: Vec::new(),
             },
         ));
-        parts.push(Part {
-            parent: parent_kept.map_or(-1, |p| p as i32),
-            control,
-            row: i,
-        });
     }
     // Children back into their parents, last first so each parent is complete when moved.
     let mut slots: Vec<Option<N>> = Vec::with_capacity(nodes.len());
@@ -152,7 +136,7 @@ pub(super) fn document_of(text: &str, scale: u32) -> (N, Vec<Part>) {
     let mut doc = slots[0].take().unwrap();
     doc.control = DOCUMENT;
     doc.rect = RENDERER;
-    (doc, parts)
+    doc
 }
 
 /// A recorded part on screen with bounds.
@@ -161,7 +145,7 @@ fn on_screen(row: &[i64]) -> bool {
 }
 
 fn layout_with(name: &'static str, text: &str, scale: u32) -> Layout {
-    let (doc, _) = document_of(text, scale);
+    let doc = document_of(text, scale);
     Layout {
         name,
         size: [1600, 1000],
@@ -183,20 +167,6 @@ fn page_dip(r: Rect, scale: u32) -> [i32; 4] {
         back(r.right, ORIGIN[0]),
         back(r.bottom, ORIGIN[1]) - RENDERER[1],
     ]
-}
-
-fn write_levels(out: &mut String, tree: &ZoneTree, p: Point, scale: u32, first: bool) -> ZoneLevel {
-    let mut chain = tree.chain(p);
-    let mut level = ZoneLevel::default();
-    let pick = level.build_for_hover(&mut chain, ZoneScale::new(scale), p, first);
-    level.expand_wheel(tree, p, ZoneScale::new(scale), &mut chain);
-    let at = pick.and_then(|z| chain.iter().position(|c| c.rect == z.rect));
-    let _ = write!(out, "{}", at.map_or(-1, |a| a as i32));
-    for z in &chain {
-        let r = page_dip(z.rect, scale);
-        let _ = write!(out, " {} {} {} {} {}", r[0], r[1], r[2], r[3], z.control);
-    }
-    level
 }
 
 /// A recording's name, its text, and points with the rectangle each should light.
@@ -379,131 +349,6 @@ fn reaches(tree: &ZoneTree, v: Rect, p: Point, scale: u32) -> bool {
     chain
         .iter()
         .any(|l| l.rect == v || z.near(&l.rect, &v) && l.rect.contains(p))
-}
-
-fn is_target(control: u16) -> bool {
-    matches!(
-        control,
-        50_000 | 50_002
-            ..=50_005 | 50_007 | 50_011 | 50_013 | 50_019 | 50_024 | 50_029 | 50_031 | 50_035
-    )
-}
-
-/// What its ancestors alone leave of each part of `raw` in `clip`; `None` for nothing.
-fn shown_parts(raw: &[RawPart], clip: Rect) -> Vec<Option<Rect>> {
-    let mut clips: Vec<Option<Rect>> = Vec::with_capacity(raw.len());
-    for (i, part) in raw.iter().enumerate() {
-        let up = match part.parent {
-            None => Some(clip),
-            Some(q) if q < i => clips[q],
-            Some(_) => None,
-        };
-        clips.push(up.filter(|_| !part.skip).and_then(|u| {
-            if part.rect.is_empty() {
-                Some(u)
-            } else {
-                part.rect.intersect(&u)
-            }
-        }));
-    }
-    clips
-}
-
-/// The controls Chromium paints on top somewhere on the 20 DIP grid of `hits` (recorded
-/// parts by grid point, in the rows of the recording) that no such point reaches whole.
-fn painted_but_lost(
-    raw: &[RawPart],
-    rows: &[usize],
-    hits: &[Vec<i64>],
-    clip: Rect,
-    scale: u32,
-) -> Vec<usize> {
-    let z = ZoneScale::new(scale);
-    let mut parts = snip_geometry::clip_parts_to_ancestors(clip, raw, z);
-    crate::uia::filter_web_groups(&mut parts, &[], scale);
-    let tree = ZoneTree::at_scale(clip, parts, z);
-    let shown = shown_parts(raw, clip);
-    // Per control: whether it was reached.
-    let mut seen: std::collections::BTreeMap<usize, bool> = Default::default();
-    for (gy, row) in hits.iter().enumerate() {
-        for (gx, &hit) in row.iter().enumerate() {
-            let at = [10 + gx as i32 * 20, 10 + gy as i32 * 20 + RENDERER[1]];
-            let p = to_point(at, scale);
-            let mut k = usize::try_from(hit)
-                .ok()
-                .and_then(|h| rows.binary_search(&h).ok());
-            while let Some(i) = k.filter(|&i| !is_target(raw[i].control)) {
-                k = raw[i].parent;
-            }
-            let Some(i) = k else { continue };
-            let Some(v) = shown[i].filter(|v| z.large_enough(v) && v.contains(p)) else {
-                continue;
-            };
-            *seen.entry(i).or_default() |= reaches(&tree, v, p, scale);
-        }
-    }
-    seen.into_iter()
-        .filter_map(|(i, got)| (!got).then_some(i))
-        .collect()
-}
-
-/// Whether [`document_of`] keeps what the page reader's walk keeps from the recording
-/// `text`, read through a cache that answers as Edge did: the same parts in the same order
-/// with the same parents and types. Gives the walk's visits.
-fn replay_matches_walk(text: &str, scale: u32) -> Result<usize, String> {
-    let rows: Vec<Vec<i64>> = text
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.split_whitespace().map(|s| s.parse().unwrap()).collect())
-        .collect();
-    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); rows.len()];
-    for (i, v) in rows.iter().enumerate() {
-        if v[0] >= 0 {
-            kids[v[0] as usize].push(i);
-        }
-    }
-    let offscreen = |i: usize| rows[i][2] & 1 != 0;
-    let visits = std::cell::Cell::new(0usize);
-    let walked = crate::uia::walk(
-        &0usize,
-        None,
-        |&i| Some(kids[i].iter().map(|&k| Some(k))),
-        |&i, check_offscreen| {
-            visits.set(visits.get() + 1);
-            if offscreen(i) {
-                if check_offscreen && rows[i][1] == 50_026 {
-                    crate::uia::ReadPart::OffscreenGroup
-                } else {
-                    crate::uia::ReadPart::Skip
-                }
-            } else if rows[i][1] == 50_022 {
-                crate::uia::ReadPart::Skip
-            } else {
-                crate::uia::web_part(rows[i][1] as u16, to_rect(recorded_rect(&rows[i]), scale))
-            }
-        },
-        |&k| {
-            visits.set(visits.get() + 1);
-            on_screen(&rows[k])
-        },
-        || false,
-    )
-    .map_err(|_| "the walk failed".to_string())?;
-    let walked: Vec<(i32, u16)> = walked
-        .parts
-        .iter()
-        .map(|p| (p.parent.map_or(0, |q| q as i32 + 1), p.control))
-        .collect();
-    let (_, parts) = document_of(text, scale);
-    let replayed: Vec<(i32, u16)> = parts[1..].iter().map(|p| (p.parent, p.control)).collect();
-    match walked.iter().zip(&replayed).position(|(a, b)| a != b) {
-        None if walked.len() == replayed.len() => Ok(visits.get()),
-        at => Err(format!(
-            "walk {} parts, replay {}, first difference at {at:?}",
-            walked.len(),
-            replayed.len()
-        )),
-    }
 }
 
 /// One part of a made-up page for [`walked`]: its parent, type, bounds in DIP and whether

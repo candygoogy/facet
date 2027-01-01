@@ -1233,9 +1233,7 @@ mod tests {
         Window, div, prelude::*, px,
     };
 
-    use super::{
-        ButtonKind, PushButton, SWAP_OUT, TRACK_H, TRACK_W, Toggle, knob_geometry, swap_alphas,
-    };
+    use super::{ButtonKind, PushButton, Toggle};
     use crate::widgets::draw;
 
     struct ToggleHost {
@@ -1275,10 +1273,6 @@ mod tests {
         (host, cx)
     }
 
-    fn knob_width(cx: &mut VisualTestContext) -> f32 {
-        f32::from(cx.debug_bounds("sw.knob").expect("switch knob").size.width)
-    }
-
     #[gpui::test]
     fn toggle_label_and_track_are_clickable(cx: &mut TestAppContext) {
         let (host, cx) = toggle(cx, false);
@@ -1300,34 +1294,6 @@ mod tests {
             !cx.read(|cx| host.read(cx).checked),
             "and so does the track"
         );
-    }
-
-    struct ButtonHost;
-
-    impl Render for ButtonHost {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .p_4()
-                .flex()
-                .gap(px(8.0))
-                .child(
-                    PushButton::new("std")
-                        .label("Standard")
-                        .test_selector("btn-std"),
-                )
-                .child(
-                    PushButton::new("acc")
-                        .kind(ButtonKind::Accent)
-                        .label("Accent")
-                        .test_selector("btn-acc"),
-                )
-                .child(
-                    PushButton::new("lnk")
-                        .kind(ButtonKind::Hyperlink)
-                        .label("Reset all")
-                        .test_selector("btn-lnk"),
-                )
-        }
     }
 
     struct GreyingHost {

@@ -299,10 +299,3 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         game_mode.into_any_element(),
     ]
 }
-
-#[cfg(test)]
-mod tests {
-    use snip_settings::Shortcuts;
-
-    use super::active_record_key;
-}

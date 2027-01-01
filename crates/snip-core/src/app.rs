@@ -4256,12 +4256,6 @@ impl App {
         self.captures_started
     }
 
-    /// Whether the next capture's Quick markup toolbar has "Scan text", from the settings in
-    /// use (`[text] enabled`); for tests.
-    pub fn markup_shows_scan_text(&self) -> bool {
-        crate::markup::toolbar_has_scan_text(self.settings.text.enabled)
-    }
-
     /// The overlay, when Core has windows; for tests.
     pub fn overlay(&self) -> Option<&Overlay> {
         self.overlay.as_ref()
@@ -12041,49 +12035,6 @@ mod tests {
         }
     }
 
-    fn a_late_copy(before_the_unlock: bool) {
-        let dir = app_test_path("lock-order");
-        let _ = std::fs::remove_dir_all(&dir);
-        let waiting: Rc<RefCell<Option<CopyDone>>> = Rc::default();
-        let slow = Rc::clone(&waiting);
-        let mut options = Options::headless(Box::new(Values::default()));
-        options.copy_file = Box::new(move |_, done| {
-            slow.replace(Some(done));
-        });
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
-        app.settings.screenshots.preview = true;
-        app.handle_event(Event::CloseOverlay(CloseReason::SessionLocked));
-        let saved = |name: &str| Ending::Saved {
-            path: dir.join(name),
-            thumbnail: None,
-            warning: None,
-            quiet_game: false,
-        };
-        app.show_endings(vec![
-            Ending::Copy {
-                path: dir.join("a.mp4"),
-                temporary: true,
-            },
-            saved("a.mp4"),
-        ]);
-        app.show_endings(vec![saved("b.mp4")]);
-        let answer = waiting.take().expect("the copy was asked for");
-        if !before_the_unlock {
-            app.handle_event(Event::Unlocked);
-        }
-        answer(Ok(()));
-        app.run_pending();
-        if before_the_unlock {
-            app.handle_event(Event::Unlocked);
-        }
-        let (id, _) = app.clip_card().expect("a card");
-        let shown = app.clips.iter().find(|c| c.0 == id).map(|c| c.1.clone());
-        assert_eq!(shown, Some(dir.join("b.mp4")));
-        drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// What the menu keeps for its next opening ends with Core, not with the process: by
     /// then the graphics device can no longer be released safely.
     #[test]
@@ -15179,19 +15130,6 @@ mod tests {
         interrupt_installation(true);
     }
 
-    /// Reads a 1024 x 512 picture back on `renderer`'s device, as a capture does.
-    fn read_a_capture_back(renderer: &Renderer) {
-        let layout = Layout::new(vec![monitor(1, 0, 1024, 512)]).unwrap();
-        let picture = Bitmap::new(snip_geometry::Size { w: 1024, h: 512 });
-        let frozen =
-            snip_capture::Frozen::from_pictures(&renderer.device(), &layout, &[picture]).unwrap();
-        let region = Region::Rect(layout.monitors()[0].bounds);
-        let mut readback = snip_capture::start_read(&frozen, &region).unwrap();
-        while readback.poll().unwrap().is_none() {
-            std::thread::yield_now();
-        }
-    }
-
     /// A clipboard locked by another program: the copy fails after its retries,
     /// and the auto-save `on_read` queued beside it still writes the file; the card says the
     /// copy failed. Headless, with no clipboard: the steps `on_read` takes, minus the copy.
@@ -16276,42 +16214,6 @@ preview_seconds = {preview}
             self.app.shutdown();
             let _ = std::fs::remove_dir_all(&self.dir);
         }
-    }
-
-    fn recover_after_second_copy(returned: bool) {
-        let mut p = SaveProbe::new();
-        let first = p.copy(1);
-        let notice = returned.then(|| {
-            p.app.on_saved(1, disk_full());
-            p.app.show_waiting();
-            let n = p.notices.try_recv().unwrap();
-            assert!(matches!(n.note, PreviewNote::SaveFailed { .. }));
-            n
-        });
-        let second = p.copy(2);
-        if let Some(n) = notice {
-            p.app.on_notification_returned(n);
-        } else {
-            p.app.on_saved(1, disk_full());
-        }
-        p.expect_first_error();
-        assert_eq!(p.app.last.as_ref().unwrap().id, 2);
-        p.app.on_saved(2, SaveOutcome::Saved(p.dir.join("two.png")));
-        assert!(second.upgrade().is_none());
-        assert!(p.app.has_unsaved_picture());
-        p.app.on_preview(1, PreviewAction::SaveElsewhere);
-        let job = p.jobs.try_recv().unwrap().0;
-        assert_eq!(job.capture, 1);
-        assert!(matches!(job.target, SaveTarget::Exact(_)));
-        let outcome = save(job.picture, &job.target, None, |_, _, _| unreachable!());
-        let path = p.dir.join("elsewhere.png");
-        assert_eq!(outcome, SaveOutcome::Saved(path.clone()));
-        let saved = snip_output::encode::decode_png(&std::fs::read(path).unwrap()).unwrap();
-        assert!(saved == *first.upgrade().unwrap());
-        p.app.on_saved(1, outcome);
-        p.expect_no_more();
-        assert!(first.upgrade().is_none());
-        assert!(!p.app.has_unsaved_picture());
     }
 
     #[test]

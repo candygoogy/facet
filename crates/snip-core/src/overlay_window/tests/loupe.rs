@@ -4,7 +4,7 @@
 use snip_render::LensZoom;
 use snip_settings::MagnifierMode;
 
-use super::super::loupe::{CTRL_HINT, CTRL_HOLD, CtrlHold, HINT_TIMES, schedule_lens};
+use super::super::loupe::{CTRL_HINT, CTRL_HOLD, HINT_TIMES};
 use super::*;
 
 /// A hidden overlay over a grey 1280 x 720 screen in `mode`, Quick markup on, the
@@ -490,15 +490,4 @@ fn the_ctrl_hint_shows_on_a_resting_drag_up_to_three_times_and_ctrl_ends_it() {
     assert_eq!(loupe_at(&fresh), Some(at(701, 500)));
     assert_eq!(fresh.take_magnifier_hint_change(), Some(HINT_TIMES));
     CTRL_HELD.set(false);
-}
-
-/// A selection drawn from 300,300 to 700,500 and released: it stands (Quick markup on).
-fn standing(overlay: &mut Overlay) {
-    pointer_drag(overlay, at(300, 300), at(700, 500));
-    settle_frames(overlay);
-}
-
-/// Where Ctrl would show the lens, as the slow pointer reads it.
-fn ctrl_target(overlay: &Overlay) -> Option<Point> {
-    overlay.state.borrow().ctrl_target()
 }

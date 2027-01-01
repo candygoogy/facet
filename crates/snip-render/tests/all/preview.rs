@@ -7,7 +7,6 @@ use snip_geometry::{Bitmap, Rect, Size};
 use snip_render::{
     Backend, Image, PreviewAction, PreviewNote, PreviewView, Renderer, Surface, assert_picture,
     cover, fit_clip_lines, paint_preview, preview_layout, preview_rect, preview_text_fits,
-    thumbnail,
 };
 use snip_win::SaveFailure;
 

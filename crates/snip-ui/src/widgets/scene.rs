@@ -931,7 +931,6 @@ mod tests {
     use std::time::Duration;
 
     use gpui::{Modifiers, TestAppContext, point, px};
-    use snip_settings::ModeName;
 
     use super::{IDLE, PERIOD, STEP, SelectionScene, cached_freeform_paths, freeform_cache_builds};
     use crate::widgets::draw;

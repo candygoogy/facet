@@ -248,12 +248,6 @@ mod tests {
         right: 1920,
         bottom: 1080,
     };
-    const SMALL: Rect = Rect {
-        left: 100,
-        top: 200,
-        right: 260,
-        bottom: 320,
-    };
 
     const ZONE: Rect = Rect {
         left: 100,

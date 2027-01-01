@@ -454,10 +454,6 @@ pub fn e2e(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), String>
 mod tests {
     use super::*;
 
-    fn args(a: &[&str]) -> Vec<String> {
-        a.iter().map(|s| s.to_string()).collect()
-    }
-
     #[test]
     fn shipped_flags_match_the_installer() {
         let script = std::fs::read_to_string(

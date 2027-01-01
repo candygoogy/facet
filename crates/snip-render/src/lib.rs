@@ -36,8 +36,6 @@ mod renderer;
 pub mod window;
 
 pub use backdrop::{DIM_DARK_CENTER, DIM_RGB, dim_edge, dim_for_theme, vignette_t};
-#[cfg(test)]
-pub(crate) use controls::QUICK_LEAVE;
 pub use controls::preview::{
     CLIP_COPY, ClipWarning, MARKUP_AND_SHARE, PICTURE_DESCRIPTION, PREVIEW_BLEND, PreviewAction,
     PreviewBlend, PreviewButton, PreviewLayout, PreviewLooks, PreviewNote, PreviewView,

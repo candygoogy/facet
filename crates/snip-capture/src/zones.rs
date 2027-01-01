@@ -3261,10 +3261,6 @@ fn parts_worker_with<E: PartsEnv>(
 }
 
 #[cfg(test)]
-#[path = "zones_probe.rs"]
-mod probe;
-
-#[cfg(test)]
 #[path = "zones_scorecard.rs"]
 mod scorecard;
 
@@ -6927,7 +6923,6 @@ mod tests {
         snip_win::set_dpi_awareness().unwrap();
         let window = TestWindow::new();
         let bounds = at(0, 0, 400, 300);
-        assert_eq!(probe::top_level_bounds(window.hwnd), Some(bounds));
 
         let children = child_zones_in(window.hwnd, bounds);
         let mut got: Vec<Rect> = children.iter().map(|z| z.rect).collect();

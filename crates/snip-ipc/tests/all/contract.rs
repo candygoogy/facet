@@ -4,13 +4,10 @@
 //! against accidental serde tag or field renames, and verifies framed `[u32 LE][JSON]`
 //! decoding and error reporting.
 
-use std::path::PathBuf;
-
 use serde_json::Value;
 use snip_ipc::{
-    Always, CoreProtocol, IpcError, MAX_FRAME, MicState, PixelRect, Protocol, RecState, RecordJob,
-    Reply, Request, StopReason, Target, VideoProtocol, VideoReply, VideoRequest, decode_reply,
-    decode_request, encode_reply, encode_request, read_frame,
+    Always, CoreProtocol, MicState, Protocol, RecState, Reply, Request, decode_request,
+    encode_reply, encode_request, read_frame,
 };
 use snip_settings::ModeName;
 
@@ -18,16 +15,6 @@ use snip_settings::ModeName;
 fn read_one(mut wire: &[u8]) -> Vec<u8> {
     let body = read_frame(&mut wire).unwrap();
     assert!(wire.is_empty(), "trailing bytes in a single frame");
-    body
-}
-
-#[track_caller]
-fn framed_body(raw: &str) -> Vec<u8> {
-    let len = u32::try_from(raw.len()).unwrap();
-    let mut wire = len.to_le_bytes().to_vec();
-    wire.extend_from_slice(raw.as_bytes());
-    let body = read_one(&wire);
-    assert_eq!(body.as_slice(), raw.as_bytes());
     body
 }
 

@@ -3,53 +3,11 @@
 use proptest::prelude::*;
 use snip_geometry::{Layout, Monitor, MonitorId, Point, Rect};
 
-/// One to four monitors in a row, each with its own size, vertical offset and gap before it,
-/// so they never overlap. Small coordinates keep the brute-force pixel count cheap.
-fn layout() -> impl Strategy<Value = Layout> {
-    prop::collection::vec((1i32..20, 1i32..20, -10i32..10, 0i32..5), 1..=4).prop_filter_map(
-        "monitors in a row never overlap",
-        |specs| {
-            let mut x = -15;
-            let monitors = specs
-                .into_iter()
-                .enumerate()
-                .map(|(i, (w, h, top, gap))| {
-                    x += gap;
-                    let bounds = Rect {
-                        left: x,
-                        top,
-                        right: x + w,
-                        bottom: top + h,
-                    };
-                    x += w;
-                    Monitor {
-                        id: MonitorId(i as u32),
-                        bounds,
-                        scale_percent: 100,
-                        hdr: false,
-                    }
-                })
-                .collect();
-            Layout::new(monitors).ok()
-        },
-    )
-}
-
-fn rect() -> impl Strategy<Value = Rect> {
-    (-30i32..60, -20i32..20, -5i32..60, -5i32..30).prop_map(|(l, t, w, h)| Rect {
-        left: l,
-        top: t,
-        right: l + w,
-        bottom: t + h,
-    })
-}
-
 fn area(r: &Rect) -> u64 {
     u64::from(r.width()) * u64::from(r.height())
 }
 
-proptest! {
-}
+proptest! {}
 
 #[test]
 fn seeded_mixed_scale_negative_rotated_and_tiny_layouts() {

@@ -706,11 +706,9 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    use snip_draw::Redaction;
     use snip_geometry::{Rect, Size};
     use snip_text::{
-        ALL_REDACTIONS_REMOVED, Line, NOTHING_TO_REDACT, SELECTION_REDACTED, SELECTION_UNREDACTED,
-        Word, WordIndex,
+        ALL_REDACTIONS_REMOVED, Line, NOTHING_TO_REDACT, SELECTION_REDACTED, Word, WordIndex,
     };
 
     thread_local! {

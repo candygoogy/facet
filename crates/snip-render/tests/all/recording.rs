@@ -10,12 +10,12 @@ use crate::common::{
 };
 use snip_geometry::{Bitmap, Mode, Point, Rect, Size};
 use snip_render::{
-    Backdrop, Backend, BarAnimations, ControlId, ControlState, DotOpacity, Motion, Painter, RecMic,
+    Backdrop, Backend, ControlId, ControlState, DotOpacity, Motion, Painter, RecMic,
     RecordBarState, RecordBarView, Renderer, StartBarState, Surface, assert_picture, border_rect,
     capture_bar, countdown_frame, countdown_zero, format_elapsed, glide_slot_px, mic_cell,
-    paint_bar, paint_bar_with, paint_border, paint_countdown, paint_mic_cell, paint_record_bar,
-    paint_time_slot, record_bar, record_bar_with_slot, record_dot, record_slot_px, slot_fit_key,
-    slot_glide_share, start_bar, start_size, start_slot_px, time_slot_repaint_ms, tooltip_for,
+    paint_bar, paint_border, paint_countdown, paint_mic_cell, paint_record_bar, paint_time_slot,
+    record_bar, record_bar_with_slot, record_dot, record_slot_px, slot_fit_key, slot_glide_share,
+    start_bar, start_size, start_slot_px, time_slot_repaint_ms, tooltip_for,
 };
 
 const ACCENT: [u8; 4] = [0xd4, 0x78, 0x00, 0xff];

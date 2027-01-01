@@ -498,8 +498,8 @@ mod tests {
         D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
     };
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        D3D11_SUBRESOURCE_DATA, D3D11CreateDevice, ID3D11DeviceContext,
+        D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SUBRESOURCE_DATA, D3D11CreateDevice,
+        ID3D11DeviceContext,
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 

@@ -17,7 +17,7 @@ use snip_render::{
     selection_strip, vignette_t, write_readme_still,
 };
 
-use crate::common::{centre, control_rect, default_accent, paint_offscreen, rect};
+use crate::common::{centre, control_rect, default_accent};
 
 const MONITOR: Rect = Rect {
     left: 0,
@@ -1378,105 +1378,6 @@ fn the_toast_repaints_only_round_itself_and_ends_on_the_bar_as_it_is() {
             },
         );
     }
-}
-
-/// The Scan text scenes' monitor, wide enough for Quick markup's toolbar at 150 %, and the
-/// selection they use: the toolbar fits under it.
-const WIDE: Rect = Rect {
-    left: 0,
-    top: 0,
-    right: 1400,
-    bottom: 600,
-};
-const SCAN_FROM: Point = Point { x: 500, y: 60 };
-const SCAN_TO: Point = Point { x: 1300, y: 260 };
-
-/// [`pattern`] repeated across: a made-up desktop as wide as [`WIDE`].
-fn wide_pattern() -> Bitmap {
-    let one = pattern();
-    let mut b = Bitmap::new(WIDE.size());
-    let (w, wide) = (one.size.w as usize, WIDE.size().w as usize);
-    for y in 0..WIDE.size().h as usize {
-        for x in 0..wide {
-            let from = (y * w + x % w) * 4;
-            let to = (y * wide + x) * 4;
-            b.bgra[to..to + 4].copy_from_slice(&one.bgra[from..from + 4]);
-        }
-    }
-    b
-}
-
-/// The capture overlay at 150 % with a rectangle selected from `from` to `to` and Quick
-/// markup's toolbar beside it, Scan text on, its look `dark`, handed to `f` with the
-/// selection's rectangle.
-fn with_toolbar<T>(
-    dark: bool,
-    from: Point,
-    to: Point,
-    f: impl FnOnce(&Renderer, &Image, &OverlayView<'_>, Rect) -> T,
-) -> T {
-    let monitor = Monitor {
-        id: MonitorId(1),
-        bounds: WIDE,
-        scale_percent: 150,
-        hdr: false,
-    };
-    let layout = Layout::new(vec![monitor.clone()]).unwrap();
-    let mut selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 8);
-    selection.on_pointer(Pointer::Down(from));
-    selection.on_pointer(Pointer::Move(to));
-    selection.on_pointer(Pointer::Up(to));
-    let bar = capture_bar(&monitor, Mode::Rectangle, true, false, false, false);
-    let toolbar = snip_render::markup_toolbar(
-        snip_render::ToolbarKind::Overlay,
-        150,
-        snip_draw::Tool::Select,
-        &snip_draw::default_style(),
-        false,
-        false,
-        snip_render::TextTools::On,
-        snip_render::RecordAction::Hidden,
-    );
-    let sel = Rect {
-        left: from.x,
-        top: from.y,
-        right: to.x + 1,
-        bottom: to.y + 1,
-    };
-    let gap = snip_geometry::dip_to_px(snip_render::TOOLBAR_GAP_DIP, 150);
-    let at = snip_render::place_toolbar(sel, toolbar.rect.size(), WIDE, gap);
-    let strip = toolbar.translate(at.x, at.y);
-    let r = Renderer::new(Backend::Software).unwrap();
-    let image = r.image(&wide_pattern()).unwrap();
-    let backdrop = Backdrop::new(0.6);
-    let view = OverlayView {
-        strip: Some(&strip),
-        dark,
-        accent: default_accent(dark),
-        ..view(&selection, &bar, &monitor, &backdrop, None)
-    };
-    f(&r, &image, &view, sel)
-}
-
-/// Scan text's toast beside the toolbar `strip` next to `selection`, `t` ms after it
-/// appeared: away from the selection, or the other way without room.
-fn toolbar_toast(
-    r: &Renderer,
-    strip: &Bar,
-    selection: Rect,
-    t: u64,
-) -> Option<snip_render::BarToast<'static>> {
-    let message = snip_render::ToastMessage {
-        kind: snip_render::ToastKind::Note,
-        text: "There was no text or QR codes detected",
-    };
-    let text = snip_render::measure_toast_text(r, message.text, 150).unwrap();
-    let side = snip_render::toast_side(strip.rect, Some(selection), WIDE, 150, text);
-    let anchor = snip_render::ToastAnchor {
-        bar: strip.rect,
-        side,
-    };
-    toast_at(r, anchor, message, WIDE, t)
 }
 
 /// The colour picker's overlay at 150 % on the made-up desktop, its bar showing #07C82C,

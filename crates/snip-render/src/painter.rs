@@ -323,11 +323,6 @@ impl SharedFormats {
         (self.layouts.len(), self.passing.len())
     }
 
-    #[cfg(test)]
-    pub(crate) fn passing_layouts(&self) -> Vec<IDWriteTextLayout> {
-        self.passing.iter().map(|e| e.layout.clone()).collect()
-    }
-
     fn layout_list(&mut self, passing: bool) -> &mut Vec<CachedLayout> {
         if passing {
             &mut self.passing

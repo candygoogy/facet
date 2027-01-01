@@ -5,33 +5,8 @@
 
 use snip_render::{BarToast, NO_WINDOWS_TEXT, ToastKind, ToastMessage, ToastSide};
 
-use super::super::extractor::{ToastOn, notice_view, session_toast};
+use super::super::extractor::notice_view;
 use super::*;
-
-/// Whether the toast was dismissed; `None` without one.
-fn toast_dismissed(overlay: &Overlay) -> Option<bool> {
-    let state = overlay.state.borrow();
-    let s = state.session.as_ref()?;
-    s.toast.as_ref().map(|t| t.dismissed.is_some())
-}
-
-/// Whether the toast shows now (coming in, held or fading out).
-fn toast_showing(overlay: &Overlay) -> bool {
-    let state = overlay.state.borrow();
-    let s = state.session.as_ref().unwrap();
-    session_toast(s, s.toast.as_ref(), &state.layout, Instant::now()).is_some()
-}
-
-/// Shows a toast beside the bar `on` and lets it come in.
-fn show_a_toast(overlay: &mut Overlay, on: ToastOn) {
-    overlay
-        .state
-        .borrow_mut()
-        .show_toast(ToastKind::Done, "Text copied".into(), on);
-    settle_frames(overlay);
-    assert_eq!(toast_dismissed(overlay), Some(false));
-    assert!(toast_showing(overlay));
-}
 
 /// A hidden overlay in Window mode with no window to pick, with Windows' "Animation
 /// effects" as `animations`.

@@ -1,10 +1,7 @@
 //! Focused headless edge-case tests for Frame and Spotlight in `app`.
 
 use super::*;
-use snip_draw::frame::{Background, Frame};
-use snip_geometry::frame::Shape as FrameShape;
-use snip_geometry::{Point, PointF, Rect, Size};
-use snip_output::ClipError;
+use snip_geometry::{Point, PointF, Size};
 use snip_render::ControlId;
 use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};

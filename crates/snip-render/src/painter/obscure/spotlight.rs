@@ -838,7 +838,6 @@ mod tests {
     use super::*;
     use crate::{Backend, Renderer};
     use snip_geometry::Bitmap;
-    use std::sync::Arc;
 
     fn on_both_backends(check: impl Fn(&Renderer)) {
         for requested in [Backend::Software, Backend::Hardware] {

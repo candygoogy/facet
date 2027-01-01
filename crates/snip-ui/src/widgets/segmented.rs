@@ -406,7 +406,7 @@ fn label_opacity(open: f32) -> f32 {
 mod tests {
     use gpui::{Context, IntoElement, Render, TestAppContext, Window, div, prelude::*};
 
-    use super::{MOVE, Segment, Segmented, THUMB_SELECTOR, label_opacity};
+    use super::{MOVE, Segment, Segmented, THUMB_SELECTOR};
     use crate::widgets::draw;
 
     const SEGMENTS: [&str; 3] = ["seg-a", "seg-b", "seg-c"];

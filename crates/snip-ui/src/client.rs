@@ -665,14 +665,6 @@ mod tests {
         dir
     }
 
-    const FILE: &str = "# my settings\n\
-                        [screenshots]\n\
-                        auto_save = false # kept off\n\
-                        future_key = \"from a newer Facet\"\n\
-                        \n\
-                        [general]\n\
-                        tray_icon = false\n";
-
     impl CoreLink for FakeCore {
         fn send(&self, request: Request) -> Result<Reply, IpcError> {
             let click = matches!(request, Request::SettingsStatus(_));

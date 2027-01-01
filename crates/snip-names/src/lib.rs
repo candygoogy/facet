@@ -575,8 +575,6 @@ pub fn wide(name: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Foundation::{CloseHandle, GetLastError};
-    use windows::Win32::System::Threading::CreateMutexW;
 
     #[test]
     fn the_name_is_the_files_whatever_its_case_or_slashes() {

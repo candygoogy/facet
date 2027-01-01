@@ -1137,8 +1137,6 @@ fn poll_unactivated(inner: &mut Inner, hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snip_render::accelerate;
-    use std::time::Duration;
 
     /// A menu Windows refused the foreground still closes on a
     /// click elsewhere; a press on the menu itself, or nothing, keeps it.

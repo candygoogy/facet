@@ -868,22 +868,6 @@ mod tests {
         assert!(m.knobs.is_empty());
     }
 
-    fn pen() -> Flyout {
-        let r = |right, bottom| Rect {
-            left: 0,
-            top: 0,
-            right,
-            bottom,
-        };
-        super::super::flyout(
-            FlyoutKind::Pen,
-            r(40, 40),
-            r(800, 600),
-            100,
-            &Style::default(),
-        )
-    }
-
     #[test]
     fn nothing_runs_with_animations_off() {
         let t0 = Instant::now();

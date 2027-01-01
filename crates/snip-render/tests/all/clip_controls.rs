@@ -4,14 +4,13 @@
 
 // Test helpers outside `#[test]` functions unwrap too.
 
-use crate::common::{control_rect, mica, paint_offscreen, rect, window_accent as accent};
+use crate::common::{mica, paint_offscreen, rect, window_accent as accent};
 use snip_geometry::{Bitmap, Size};
 use snip_render::{
-    Backdrop, Backend, CLIP_DELETE_FOR_GOOD, ClipBarState, ClipLook, Control, ControlId,
-    ControlState, DialogContent, GifPanelState, Image, Motion, Painter, Renderer, TimelineView,
-    assert_picture, clip_bar, content_dialog, gif_panel, gif_too_long_dialog, paint_clip_bar,
-    paint_content_dialog, paint_gif_panel, paint_gif_too_long_dialog, paint_tooltip, timeline_bar,
-    tooltip_above, volume_flyout,
+    Backdrop, Backend, ClipBarState, ClipLook, Control, ControlId, ControlState, DialogContent,
+    GifPanelState, Image, Motion, Painter, Renderer, TimelineView, assert_picture, clip_bar,
+    content_dialog, gif_panel, paint_clip_bar, paint_content_dialog, paint_gif_panel,
+    paint_tooltip, timeline_bar, tooltip_above, volume_flyout,
 };
 
 /// Everything at rest.
@@ -296,20 +295,6 @@ fn clip_gif_panel_pictures() {
         paint_gif_panel(p, &idle_panel, &idle, &look);
         paint_gif_panel(p, &panel, &copying, &look);
     });
-}
-
-fn paint_clip_background(p: &mut Painter<'_>, image: &Image) {
-    // The video behind, so the smoke shows.
-    p.bitmap(
-        image,
-        rect(0, 0, 12, 54),
-        snip_geometry::RectF {
-            left: 16.0,
-            top: 16.0,
-            right: 584.0,
-            bottom: 336.0,
-        },
-    );
 }
 
 /// The editor's unsaved-changes question: the same content dialog with three buttons and

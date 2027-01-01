@@ -693,8 +693,3 @@ pub fn counter_at(path: &Path, t: Ticks) -> Result<Option<u64>, MediaError> {
     }
     Ok(None)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

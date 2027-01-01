@@ -7,20 +7,16 @@ use std::time::{Duration, Instant};
 
 use snip_geometry::Size;
 use snip_geometry::video::even_size;
-use snip_media::marks::read_counter;
-use snip_media::{GraphicsDevice, Source, SourceEvent, SourceFrame};
+use snip_media::{GraphicsDevice, Source, SourceEvent};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_STAGING,
-};
+use windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC;
 use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, SW_MINIMIZE, SW_RESTORE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, ShowWindow,
     WM_CLOSE,
 };
 
 use crate::DESKTOP;
-use crate::pattern_program::{client_zone, patterns, window_target};
+use crate::pattern_program::{patterns, window_target};
 
 /// The window's outer size (DWM's frame bounds, without the invisible resize borders).
 fn window_outer_size(hwnd: HWND) -> Size {
@@ -30,34 +26,6 @@ fn window_outer_size(hwnd: HWND) -> Size {
         .unwrap()
         .bounds
         .size()
-}
-
-/// The frame's pixels, top-down BGRA, and the row stride.
-fn pixels(g: &GraphicsDevice, f: &SourceFrame) -> (Vec<u8>, usize) {
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    // SAFETY: a plain getter on a live texture.
-    unsafe { f.texture.GetDesc(&mut desc) };
-    desc.Usage = D3D11_USAGE_STAGING;
-    desc.BindFlags = 0;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-    desc.MiscFlags = 0;
-    let mut staging = None;
-    // SAFETY: the description is valid; the map is undone below.
-    unsafe {
-        g.device()
-            .CreateTexture2D(&desc, None, Some(&mut staging))
-            .unwrap();
-        let staging = staging.unwrap();
-        let ctx = g.device().GetImmediateContext().unwrap();
-        ctx.CopyResource(&staging, &f.texture);
-        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-        ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m))
-            .unwrap();
-        let len = m.RowPitch as usize * desc.Height as usize;
-        let out = std::slice::from_raw_parts(m.pData.cast::<u8>(), len).to_vec();
-        ctx.Unmap(&staging, 0);
-        (out, m.RowPitch as usize)
-    }
 }
 
 /// The next event other than a frame, waiting up to `limit`.

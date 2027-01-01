@@ -126,8 +126,6 @@ use crate::win_input::{
 mod cases_tests;
 mod frame;
 mod keys;
-#[cfg(test)]
-mod measure;
 mod narrator;
 #[cfg(test)]
 mod output_tests;
@@ -2191,13 +2189,6 @@ impl Editor {
         self.state
             .try_borrow()
             .is_ok_and(|s| s.markup.flyout.is_some() && s.flyout_scene.is_some())
-    }
-
-    /// Whether the flyout showing is still opening (it fades in and slides).
-    pub fn flyout_opening(&self) -> bool {
-        self.state
-            .try_borrow()
-            .is_ok_and(|s| s.flyout_reveal().is_some())
     }
 
     /// The window point (client pixels) over picture pixel `at`.
@@ -8672,7 +8663,7 @@ mod tests {
     use snip_ocr::QrHit;
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SendMessageW};
+    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
         Rect {
@@ -9979,6 +9970,26 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_step_replaces_a_copy_still_on_the_graphics_card() {
+        let e = auto_copying();
+        let mut s = e.state.borrow_mut();
+        redact_step(&mut s, redaction(20.0));
+        let first = s.flattened().unwrap();
+        assert!(s.copy_back.is_some());
+        redact_step(&mut s, redaction(120.0));
+        poll_until_sent(&mut s);
+        let sent = pictures();
+        assert_eq!(sent.len(), 1, "the older picture never comes");
+        assert_eq!(*sent[0], *s.flattened().unwrap());
+        assert_ne!(*sent[0], *first);
+        // Nothing more follows: the clipboard's answer lets the next step go.
+        for _ in 0..3 {
+            s.poll_copy();
+        }
+        assert!(pictures().is_empty());
+    }
+
+    #[test]
     fn closing_or_losing_the_device_drops_a_copy_on_its_way() {
         let e = auto_copying();
         {
@@ -10622,42 +10633,11 @@ mod tests {
         .unwrap()
     }
 
-    /// The toast's clock moved back by `by`, as if it had appeared (and was dismissed)
-    /// that much earlier.
-    fn toast_earlier(e: &Editor, by: Duration) {
-        let mut s = e.state.borrow_mut();
-        let t = s.toast.as_mut().unwrap();
-        t.since -= by;
-        t.dismissed = t.dismissed.map(|d| d - by);
-    }
-
     /// A pen stroke from `a` to `b`, window pixels.
     fn stroke(e: &Editor, a: Point, b: Point) {
         send(e, WM_LBUTTONDOWN, MK_LBUTTON, a);
         send(e, WM_MOUSEMOVE, MK_LBUTTON, b);
         send(e, WM_LBUTTONUP, 0, b);
-    }
-
-    /// Each panel's glass kept shows what a new one would, and a panel that shows has one.
-    fn assert_glass_fresh(s: &State, what: &str) {
-        let pinned = s.markup.pinned_format().and_then(|f| s.sample_area(f.rect));
-        for (panel, area, kept) in [
-            ("flyout", s.scene_area(), &s.flyout_scene),
-            ("format bar", pinned, &s.pinned_scene),
-            ("toast", s.toast_scene_area(), &s.toast_scene),
-            ("picker", s.picker_scene_area(), &s.picker_scene),
-        ] {
-            let Some(area) = area else { continue };
-            let kept = kept
-                .as_ref()
-                .unwrap_or_else(|| panic!("{what}: no glass for the {panel}"));
-            assert_eq!(kept.area(), area, "{what}: the {panel}'s glass");
-            let new = s.scene_under(area).unwrap().read_back().unwrap();
-            assert!(
-                kept.target.read_back().unwrap().bgra == new.bgra,
-                "{what}: the {panel}'s glass shows an old picture"
-            );
-        }
     }
 
     /// With the caption tool active, click `at` and type `text`.
@@ -10667,34 +10647,6 @@ mod tests {
             send(e, WM_CHAR, usize::from(c), Point { x: 1, y: 0 });
         }
         assert!(e.state.borrow().markup.editing_label());
-    }
-
-    /// A caption under the format bar, its text selected; where it was clicked.
-    fn selected_caption(e: &Editor) -> Point {
-        click(e, ControlId::AddText);
-        let bar = e.state.borrow().scene_area().unwrap();
-        let near = Point {
-            x: (bar.left + bar.right) / 2,
-            y: bar.bottom - 12,
-        };
-        write_at(e, near, "hello");
-        let mut s = e.state.borrow_mut();
-        let _ = s.markup.label_key(0x41, true, false, false);
-        s.schedule();
-        near
-    }
-
-    /// An editor with a caption's menu open, which holds the format bar open.
-    fn caption_menu_editor() -> Editor {
-        let e = acrylic_editor(pattern(1600, 2000), false);
-        let near = selected_caption(&e);
-        let inside = Point {
-            x: near.x + 4,
-            y: near.y + 8,
-        };
-        send(&e, WM_RBUTTONUP, 0, inside);
-        assert!(e.state.borrow().markup.pinned_format().is_some());
-        e
     }
 
     #[test]
@@ -11094,14 +11046,6 @@ mod tests {
             .collect();
         assert!(marked.len() <= 1, "{marked:?}");
         marked.first().copied()
-    }
-
-    /// The check's clock moved on by `ms`, as if that much time had passed.
-    fn check_later(e: &Editor, ms: u64) {
-        e.state
-            .borrow_mut()
-            .copied
-            .age_by(Duration::from_millis(ms));
     }
 
     #[test]
@@ -12380,13 +12324,6 @@ mod tests {
         text.lines()
             .filter(|l| !l.starts_with('#') && !l.starts_with("window,"))
             .map(|l| l.split(',').collect())
-    }
-
-    fn markup_intervals(text: &str) -> Vec<&str> {
-        trace_rows(text)
-            .filter(|r| r.get(2).copied() == Some("markup"))
-            .filter_map(|r| r.get(11).copied())
-            .collect()
     }
 
     // Advance the pacer's clock by hand so the timing is independent of test speed.

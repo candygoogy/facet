@@ -182,8 +182,6 @@ enum Work {
     Forget,
     /// The renderer changed devices. Drop its old WinRT wrapper on this thread.
     KeepDevice(ID3D11Device),
-    #[cfg(test)]
-    Inspect(Box<dyn FnOnce(&mut WgcCache) + Send>),
 }
 
 static WORKER: OnceLock<Option<Sender<Work>>> = OnceLock::new();
@@ -250,8 +248,6 @@ fn run(rx: Receiver<Work>) {
         match work {
             Work::Forget => cache = WgcCache::default(),
             Work::KeepDevice(current) => cache.keep_device(&current),
-            #[cfg(test)]
-            Work::Inspect(check) => check(&mut cache),
             Work::Clean(waiting) => {
                 let Some((mut slot, job)) = begin(waiting) else {
                     continue;

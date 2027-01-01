@@ -9,47 +9,14 @@ use std::time::Duration;
 use std::time::Instant;
 
 use snip_geometry::{Bitmap, RectF, Size};
-use snip_ocr::{Done, Job, read_qr, recognise, submit};
+use snip_ocr::{Done, Job, recognise, submit};
 use snip_render::{Backend, Renderer, TextAlign, TextStyle, UI_FONT};
-
-/// Made-up lines.
-const LINES: [&str; 3] = [
-    "Quiet maple orchards hum softly",
-    "Seven blue lanterns drift past",
-    "Order 4821 ships on Tuesday",
-];
 
 fn white(size: Size) -> Bitmap {
     Bitmap {
         size,
         bgra: vec![255; size.w as usize * size.h as usize * 4],
     }
-}
-
-/// `LINES` in black, 24 points (32 px at 100 %), on a white 1200×300 picture.
-fn three_lines() -> Bitmap {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let mut t = r.offscreen(Size { w: 1200, h: 300 }).unwrap();
-    let mut p = t.begin().unwrap();
-    p.clear([255, 255, 255, 255]);
-    let style = TextStyle {
-        family: UI_FONT,
-        size: 32.0,
-        weight: 400,
-        align: TextAlign::Start,
-    };
-    for (i, line) in LINES.iter().enumerate() {
-        let top = 20.0 + i as f32 * 90.0;
-        let rect = RectF {
-            left: 40.0,
-            top,
-            right: 1160.0,
-            bottom: top + 80.0,
-        };
-        p.text(line, rect, &style, [0, 0, 0, 255]);
-    }
-    p.finish().unwrap();
-    t.read_back().unwrap()
 }
 
 /// "Hello" in black, 24 points, on white, cut just below its lowest ink so the letters

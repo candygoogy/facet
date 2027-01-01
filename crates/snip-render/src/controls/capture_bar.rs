@@ -637,8 +637,8 @@ pub fn selection_strip(monitor: &Monitor, selection: Rect) -> Bar {
 mod tests {
     use snip_geometry::{Mode, Monitor, MonitorId, Rect};
 
-    use super::{capture_bar, extractor_bar};
-    use crate::controls::{ControlId, ControlState, access_keys};
+    use super::capture_bar;
+    use crate::controls::ControlId;
 
     fn monitor() -> Monitor {
         Monitor {

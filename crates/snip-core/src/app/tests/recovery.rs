@@ -1425,16 +1425,6 @@ impl SaveProbe {
     }
 }
 
-/// Waits until nothing holds `picture`: a worker that has given its answer may still be on
-/// its way out with a reference.
-fn wait_until_released(picture: &std::sync::Weak<Bitmap>) {
-    let end = Instant::now() + Duration::from_secs(10);
-    while picture.strong_count() != 0 {
-        assert!(Instant::now() < end, "the picture is still held");
-        std::thread::yield_now();
-    }
-}
-
 #[test]
 fn only_the_newest_failed_pictures_stay_whole() {
     let mut p = SaveProbe::new();

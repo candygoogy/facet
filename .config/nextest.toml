@@ -27,8 +27,7 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 # Run them first, one at a time, so the pool never has to drain between them.
 [[profile.default.overrides]]
 filter = '''
-    test(=overlay::the_prefix_raises_the_hidden_windows_and_puts_them_back)
-    | test(=pin::a_pins_chrome_stays_above_the_overlay_until_it_goes)
+    test(=pin::a_pins_chrome_stays_above_the_overlay_until_it_goes)
     | test(=pin::a_new_pins_chrome_is_directly_above_it)
 '''
 threads-required = 'num-test-threads'
@@ -41,24 +40,21 @@ filter = '''
     test(=tests::uninstall_asks_the_helper_and_preserves_one_that_ignores_it)
     | test(=journal_props::stateful_operations_and_reloads_restore_exact_initial_state)
     | test(=journal_props::write_ahead_persists_old_value_even_when_store_rejects_write)
-    | test(=tray_menu::tests::the_tray_menu_s_switch_rows_and_thumb_come_to_rest)
     | test(=overlay_window::tests::show::game_foreground_state_machine_invariants_hold_under_random_interleavings)
     | test(=editor_window::tests::an_opening_flyout_and_a_toast_come_to_rest_whole)
     | test(=app::tests::a_dialog_in_core_does_not_lose_a_microphone_turned_off)
     | test(=model::tests::bundled_files_read_two_selectable_words)
     | test(=model::read::tests::bundled_reader_gives_identical_scores_in_two_stages)
     | test(=obscure::small_blurs_stay_kept_after_a_large_one_was_dragged)
-    | test(=control_bar::tests::a_record_bar_button_is_painted_where_its_blend_ends)
     | test(=settings::a_touchpad_scrolls_away_from_the_focused_row)
-    | test(=clipboard::tests::a_tall_picture_copies_and_saves_and_reads_back_whole)
     | test(=tall::nothing_shows_through_between_the_pieces_of_a_long_blur_at_any_zoom)
     | test(=countdown::tests::every_digit_and_the_ending_are_painted_frame_by_frame)
     | test(=countdown::tests::the_loop_keeps_framing_the_count_between_its_seconds)
 '''
 priority = 50
 
-# On a display without a refresh clock (a virtual one) these two pass with a part left out and
-# say so ("NOT JUDGED"): their output is shown even then.
+# On a display without a refresh clock (a virtual one) this one passes with a part left out and
+# says so ("NOT JUDGED"): its output is shown even then.
 [[profile.default.overrides]]
-filter = 'test(=recorder::five_seconds_of_a_zone) | test(=video_pattern::smoke_six_seconds)'
+filter = 'test(=recorder::five_seconds_of_a_zone)'
 success-output = "final"

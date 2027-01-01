@@ -1,7 +1,6 @@
 //! Presses, drags and right-clicks on the selection.
 
 use super::*;
-use snip_render::MarksSet;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_LEFT;
 
 #[test]

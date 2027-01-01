@@ -2,8 +2,7 @@
 
 use proptest::prelude::*;
 
-use crate::common::{settings, shortcut};
-use snip_settings::{Shortcut, parse, read, set_value, to_toml};
+use snip_settings::{parse, read};
 
 proptest! {
     #[test]

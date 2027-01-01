@@ -244,12 +244,3 @@ pub(crate) fn name(key: u32) -> String {
     };
     named.to_owned()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ms(n: u64) -> Duration {
-        Duration::from_millis(n)
-    }
-}

@@ -92,8 +92,6 @@ pub use marks_motion::{
     SelectionMotion, Spring, ZoneLineView, appear_curves, appear_out_px, marks_leave,
 };
 pub use menu::{BarResponse, CaptionCommand, Menu, MenuKey, TextMenuItem, TextMenuKind, text_menu};
-#[cfg(test)]
-pub(crate) use motion::QUICK_LEAVE;
 pub use motion::{
     Appear, Appearing, BAR, BLEND, BORDER, BarAnimations, Blend, CLOSE, COMMAND_MENU_OPEN,
     Category, ChipAnimations, DIALOG, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, HintOpacity, LOUPE,

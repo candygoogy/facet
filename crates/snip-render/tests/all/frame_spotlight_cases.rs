@@ -2,18 +2,15 @@
 
 use std::sync::Arc;
 
-use crate::common::{control_rect, rect, solid_bitmap};
+use crate::common::{rect, solid_bitmap};
 use snip_draw::frame::{Background, Frame};
 use snip_draw::spotlight::{Light, Spotlight};
-use snip_draw::{Blur, BlurLook, Document, Object, Redaction, Tool, default_style};
+use snip_draw::{Blur, BlurLook, Document, Object, Redaction};
 use snip_geometry::frame::wallpaper::{Position, Wallpaper};
 use snip_geometry::frame::{Layout, Ratio, Shape};
-use snip_geometry::{Bitmap, Point, RectF, Region, Size, dip_to_px};
+use snip_geometry::{Bitmap, Point, RectF, Region, Size};
 use snip_render::frame::{Picture, Prepared, compose, preview};
-use snip_render::{
-    Backend, ControlId, FlyoutKind, FrameItem, FramePanel, FrameSlider, RecordAction, Renderer,
-    SpotItem, SpotPanel, TextTools, ToolbarKind, command_row, flatten, flyout, markup_toolbar,
-};
+use snip_render::{Backend, Renderer, flatten};
 
 fn wallpaper_bg(size: Size, bgra: [u8; 4], blur: u8) -> Background {
     let area = rect(0, 0, size.w as i32, size.h as i32);

@@ -11,24 +11,16 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyView, AppContext as _, Context, Entity, IntoElement, Modifiers, ParentElement as _,
-    PlatformTextSystem, Render, ScrollDelta, ScrollEvent, Styled as _, TestAppContext,
-    TestDispatcher, VisualTestContext, Window, div, point, px,
+    AnyView, AppContext as _, Context, Entity, IntoElement, ParentElement as _, PlatformTextSystem,
+    Render, Styled as _, TestAppContext, TestDispatcher, VisualTestContext, Window, div, px,
 };
 use snip_ui::client::SettingsStore;
 use snip_ui::main_window::{MainWindow, View};
-use snip_ui::{Open, Page, home};
+use snip_ui::{Open, Page};
 
 use crate::common::{FakeCore, Quiet};
-
-/// One refresh of the user's 240 Hz screen.
-const FRAME: Duration = Duration::from_nanos(4_166_667);
-
-/// How many times each scenario runs in one process; the figures are over all of them.
-const REPEATS: usize = 3;
 
 fn settings_file() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
@@ -214,91 +206,4 @@ fn narrow_settings_keep_room_for_instructions() {
         }
         assert!(misplaced.is_empty(), "{misplaced:?}");
     });
-}
-
-/// A frame's time, and whether an animation asked for it (a frame drawn only because input
-/// came in may have had nothing to redraw in the program).
-type Frame = (Duration, bool);
-
-/// One refresh: the clock moves on, then a frame is drawn if one was asked for (or `input`
-/// came in), its time pushed to `out`.
-fn tick(cx: &mut VisualTestContext, input: bool, out: &mut Vec<Frame>) {
-    cx.executor().advance_clock(FRAME);
-    cx.run_until_parked();
-    let took = cx.update(|window, cx| {
-        let asked = window.simulate_next_frame(cx);
-        if asked == 0 && !input {
-            return None;
-        }
-        let start = Instant::now();
-        window.draw(cx).clear(cx);
-        Some((start.elapsed(), asked > 0))
-    });
-    out.extend(took);
-}
-
-/// Refreshes until nothing has asked for a frame for a while.
-fn settle(cx: &mut VisualTestContext, out: &mut Vec<Frame>) {
-    for _ in 0..120 {
-        tick(cx, false, out);
-    }
-}
-
-/// The pointer from `from` to `to` (DIPs), one move every second refresh (the user's 125 Hz
-/// mouse), `steps` moves.
-fn sweep(
-    cx: &mut VisualTestContext,
-    from: (f32, f32),
-    to: (f32, f32),
-    steps: usize,
-    out: &mut Vec<Frame>,
-) {
-    for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        let at = point(
-            px(from.0 + (to.0 - from.0) * t),
-            px(from.1 + (to.1 - from.1) * t),
-        );
-        cx.simulate_mouse_move(at, None, Modifiers::default());
-        tick(cx, true, out);
-        tick(cx, false, out);
-    }
-}
-
-/// Prints the figures of all frames, then of those an animation asked for.
-fn report_frames(name: &str, frames: &[Frame]) {
-    let mut all: Vec<Duration> = frames.iter().map(|f| f.0).collect();
-    report(name, &mut all);
-    let mut animated: Vec<Duration> = frames.iter().filter(|f| f.1).map(|f| f.0).collect();
-    report(&format!("{name}_animated"), &mut animated);
-}
-
-fn report(name: &str, frames: &mut [Duration]) {
-    frames.sort_unstable();
-    let n = frames.len();
-    if n == 0 {
-        println!("frames {name}: none");
-        return;
-    }
-    let at = |q: f64| frames[((n as f64 - 1.0) * q).round() as usize].as_secs_f64() * 1e6;
-    let over = frames.iter().filter(|f| **f > FRAME).count();
-    println!(
-        "frames {name}: n={n} p50_us={:.0} p95_us={:.0} max_us={:.0} over_4.17ms={over}",
-        at(0.5),
-        at(0.95),
-        at(1.0)
-    );
-}
-
-fn show(cx: &mut VisualTestContext, main: &Entity<MainWindow>, view: View) {
-    cx.update(|window, cx| main.update(cx, |m, cx| m.show(view, window, cx)));
-}
-
-/// Refreshes `n` times with nothing happening: how many frames were asked for.
-fn idle_frames(cx: &mut VisualTestContext, n: usize) -> usize {
-    let mut out = Vec::new();
-    for _ in 0..n {
-        tick(cx, false, &mut out);
-    }
-    out.len()
 }

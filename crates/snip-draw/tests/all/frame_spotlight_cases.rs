@@ -1,10 +1,9 @@
 //! Focused edge-case tests for Frame and Spotlight in `snip-draw`.
 
-use snip_draw::frame::{Background, Frame, accent};
-use snip_draw::spotlight::{Light, Spotlight};
-use snip_draw::{Document, Object, PictureChange, Redaction};
-use snip_geometry::frame::{Layout, Ratio, Shape};
-use snip_geometry::{Point, Rect, RectF, Size};
+use snip_draw::Document;
+use snip_draw::frame::{Background, Frame};
+use snip_geometry::frame::{Ratio, Shape};
+use snip_geometry::{Rect, Size};
 
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
     Rect {

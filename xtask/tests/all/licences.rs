@@ -139,5 +139,4 @@ fn allow_list_matches_the_spec() {
     assert_eq!(ALLOWED, expected);
 }
 
-proptest! {
-}
+proptest! {}

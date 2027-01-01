@@ -2,12 +2,9 @@
 
 // Test helpers outside `#[test]` functions unwrap too.
 
-use std::sync::mpsc;
-use std::time::Duration;
-
 use qrcodegen::{QrCode, QrCodeEcc};
 use snip_geometry::{Bitmap, Rect, Size};
-use snip_ocr::{Done, Job, QrHit, read_qr, submit};
+use snip_ocr::{QrHit, read_qr};
 
 const WHITE: [u8; 4] = [255; 4];
 const BLACK: [u8; 4] = [0, 0, 0, 255];

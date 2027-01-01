@@ -4,8 +4,7 @@
 use proptest::prelude::*;
 use snip_core::{Command, name_from_mode, parse_command};
 use snip_geometry::Mode;
-use snip_settings::ModeName;
-use snip_win::screenclip::{ClipKind, ClipRequest, parse_screenclip_uri};
+use snip_win::screenclip::{ClipKind, ClipRequest};
 
 fn mode_strategy() -> impl Strategy<Value = Mode> {
     prop_oneof![
@@ -27,45 +26,6 @@ fn mode_text(m: Mode) -> &'static str {
 
 fn valid_delay() -> impl Strategy<Value = u8> {
     prop_oneof![Just(3u8), Just(5), Just(10)]
-}
-
-fn any_arg_token() -> impl Strategy<Value = String> {
-    prop_oneof![
-        prop::sample::select(vec![
-            "capture",
-            "record",
-            "pause",
-            "resume",
-            "quit",
-            "home",
-            "settings",
-            "uninstall-cleanup",
-            "screenclip",
-            "on",
-            "off",
-            "status",
-            "--uri",
-            "--delay",
-            "-ToastActivated",
-            "-Embedding",
-            "/Embedding",
-            "rectangle",
-            "window",
-            "full-screen",
-            "freeform",
-            "3",
-            "5",
-            "10",
-            "0",
-            "99",
-            "ms-screenclip:///?source=HotKey",
-            "ms-screenclip://capture/video?delayInSeconds=5",
-            "ms-screenclip://discover?clippingMode=Window",
-        ])
-        .prop_map(str::to_owned),
-        "ms-screenclip:\\PC{0,24}",
-        "\\PC{0,24}",
-    ]
 }
 
 fn valid_command_and_args() -> impl Strategy<Value = (Command, Vec<String>)> {
@@ -161,19 +121,6 @@ fn valid_command_and_args() -> impl Strategy<Value = (Command, Vec<String>)> {
         });
 
     prop_oneof![capture, record, link]
-}
-
-fn flip_ascii_case(s: &str, mask: u32) -> String {
-    s.chars()
-        .enumerate()
-        .map(|(i, c)| {
-            if (mask >> (i % 32)) & 1 == 1 {
-                c.to_ascii_uppercase()
-            } else {
-                c.to_ascii_lowercase()
-            }
-        })
-        .collect()
 }
 
 proptest! {

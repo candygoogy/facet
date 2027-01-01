@@ -1383,7 +1383,6 @@ fn form() -> Layout {
 //
 // Modelled, not recorded: each follows the public control types of its kind of app (UI
 // Automation control types, ARIA roles of an Electron app), never one app's own tree.
-// A probe of the real apps is `zone_probe_front_app` in `zones_probe.rs`.
 
 const DATA_ITEM: u16 = 50_029;
 const SLIDER: u16 = 50_015;

@@ -346,10 +346,7 @@ mod tests {
         prelude::*, px,
     };
 
-    use super::{
-        NAV_ITEM_GAP, NavItem, NavPill, NavSelection, PILL_LEAD, PILL_TRAIL, item_top,
-        nav_bar_durations,
-    };
+    use super::{NAV_ITEM_GAP, NavItem, NavPill, NavSelection};
     use crate::widgets::draw;
     use crate::widgets::icon::Tile;
 

@@ -13,7 +13,6 @@ use snip_ipc::{Reply, Request};
 use snip_ui::client::SettingsStore;
 use snip_ui::main_window::{MainWindow, View};
 use snip_ui::settings::{BACK_SELECTOR, nav_selector, page_selector, setting_selector};
-use snip_ui::widgets::drill::{self, Drill, Pose};
 use snip_ui::{Open, Page, home};
 
 use crate::common::{self, FakeCore, Quiet, click, draw, leak, status};
@@ -251,14 +250,6 @@ fn each_view_keeps_its_own_size(cx: &mut TestAppContext) {
     show(cx, &main, View::Settings);
     settle(cx);
     assert_eq!(window_size(cx), chosen, "Settings as the user left it");
-}
-
-fn pose(opacity: f32, offset_y: f32) -> Pose {
-    Pose { opacity, offset_y }
-}
-
-fn close(a: Pose, b: Pose) -> bool {
-    (a.opacity - b.opacity).abs() < 1e-3 && (a.offset_y - b.offset_y).abs() < 1e-3
 }
 
 /// Settings cards hold their settled 1000-DIP layout width and single-row height throughout the

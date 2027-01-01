@@ -1789,10 +1789,6 @@ mod tests {
         std::fs::remove_dir_all(dir)
     }
 
-    fn kept() -> bool {
-        KEPT.lock().unwrap().kept.is_some()
-    }
-
     #[test]
     fn direct_and_queued_gif_frames_keep_the_same_bytes_and_delays() {
         let encode = |order: [usize; 6]| {

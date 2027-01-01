@@ -665,19 +665,3 @@ fn footer_note(p: &Palette) -> impl gpui::Element {
         .text_color(p.text_secondary)
         .child(UNDONE)
 }
-
-#[cfg(test)]
-mod tests {
-    use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext, px, size};
-
-    use super::{FirstRunPage, INTRO, TITLE, UNDONE, footer_note, header_intro, header_title};
-    use crate::client::{SettingsStore, Tell};
-    use crate::theme::palette;
-    use crate::widgets::a11y::inspect_node;
-    use crate::widgets::draw;
-
-    struct Quiet;
-    impl Tell for Quiet {
-        fn tell(&self, _: snip_ipc::Request) {}
-    }
-}

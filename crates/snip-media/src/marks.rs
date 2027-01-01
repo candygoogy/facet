@@ -132,8 +132,3 @@ pub fn read_stripe(bgra: &[u8], stride: usize, width: u32) -> bool {
     )
     .is_some_and(|m| m >= 128)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

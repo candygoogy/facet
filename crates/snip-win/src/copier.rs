@@ -651,7 +651,7 @@ pub fn with_overlapping_copies(test: impl FnOnce()) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::panic::catch_unwind;
+
     use std::sync::atomic::AtomicU8;
     use std::sync::mpsc::channel;
     use std::time::Duration;
@@ -806,17 +806,6 @@ mod tests {
                 "expected copy helpers to stay free while background helpers are busy, got {used}"
             );
         }
-    }
-
-    // The task panic is caught, but dropping its payload can still unwind out of run().
-    fn fail_during_cleanup(_: usize) {
-        struct Payload;
-        impl Drop for Payload {
-            fn drop(&mut self) {
-                panic!("cleanup failed");
-            }
-        }
-        std::panic::panic_any(Payload);
     }
 
     thread_local! {

@@ -1,6 +1,5 @@
 use snip_draw::Object;
 use snip_geometry::{MonitorId, RectF};
-use snip_render::tooltip_for;
 use snip_text::{
     ALL_REDACTIONS_REMOVED, NOTHING_TO_REDACT, SELECTION_REDACTED, SELECTION_UNREDACTED,
 };
@@ -8,12 +7,10 @@ use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::WindowsAndMessaging::{WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
 
-use super::fade::{entrance_curve, exit_curve, fades_out, over_opacity};
-use super::paint::{marks_times, present_decision};
-use super::scan::qr_outline;
+use super::fade::exit_curve;
+use super::paint::present_decision;
 use super::*;
-use crate::markup::Strip;
-use crate::text_actions::{DRAG_TO_SELECT, redacted_rects};
+use crate::text_actions::redacted_rects;
 
 mod access_keys;
 mod bar_away;
@@ -40,7 +37,6 @@ mod scan;
 mod selection;
 mod session_mode;
 mod show;
-mod strip_cursor;
 mod toolbar_keys;
 mod zones;
 
@@ -51,21 +47,6 @@ fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
         right,
         bottom,
     }
-}
-
-fn strip(placed_for: Rect, hidden: bool) -> Strip {
-    let layout = Layout::new(vec![Monitor {
-        id: MonitorId(1),
-        bounds: rect(0, 0, 1920, 1080),
-        scale_percent: 100,
-        hdr: false,
-    }])
-    .unwrap();
-    let mut m = Markup::new(layout.virtual_bounds(), default_style());
-    m.place_toolbar(&layout, placed_for);
-    let mut s = m.toolbar.unwrap();
-    s.hidden = hidden;
-    s
 }
 
 const AT: Rect = Rect {
@@ -92,13 +73,6 @@ impl RefusingForeground {
         Self {
             reads: Default::default(),
             fallback: GAME,
-        }
-    }
-
-    fn switch_during_backoff(other: isize) -> Self {
-        Self {
-            reads: [GAME; 3].into(),
-            fallback: other,
         }
     }
 }
@@ -266,18 +240,6 @@ impl Overlay {
         state.take_foreground_on_helper = prev_helper;
     }
 
-    /// The open capture bar's Snip and Record switch: `None` without one, else whether it
-    /// is on its Record side.
-    pub(crate) fn video_switch_for_tests(&self) -> Option<bool> {
-        let state = self.state.borrow();
-        let s = state.session.as_ref()?;
-        s.bar
-            .controls
-            .iter()
-            .find(|c| c.id == ControlId::Video)
-            .map(|c| c.state == ControlState::Checked)
-    }
-
     /// Installs test foreground and helper-dispatch hooks on the overlay for `app.rs` tests.
     pub(crate) fn set_foreground_hooks_for_tests(
         &mut self,
@@ -426,10 +388,6 @@ fn affinity(hwnd: HWND) -> u32 {
         windows::Win32::UI::WindowsAndMessaging::GetWindowDisplayAffinity(hwnd, &mut value)
     };
     value
-}
-
-fn has(flags: SET_WINDOW_POS_FLAGS, flag: SET_WINDOW_POS_FLAGS) -> bool {
-    flags.0 & flag.0 == flag.0
 }
 
 /// Two software pictures that change only when their monitor is waited for.

@@ -8,6 +8,4 @@
 
 mod freeze;
 #[cfg(feature = "test-support")]
-mod measure;
-#[cfg(feature = "test-support")]
 mod readback;

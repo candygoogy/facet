@@ -2545,42 +2545,4 @@ mod tests {
         assert!(bar.tip_frame(&renderer, hover_at).is_ok());
         assert!(!bar.tip_stale);
     }
-
-    /// A bar at rest on its hidden window, a second and a bit into the recording, and when.
-    fn resting_bar(renderer: &Renderer, immediate: bool) -> (ControlBar, Instant) {
-        let mut bar = hidden_bar(renderer, ZONE, initial_state(), DARK);
-        bar.present_immediate = immediate;
-        let t0 = Instant::now();
-        bar.show(t0);
-        let mut ms = 0;
-        while ms <= 1_100 {
-            let t = t0 + Duration::from_millis(ms);
-            if bar.needs_frame(t) {
-                assert!(bar.frame(renderer, t, ms, 0.0).is_ok());
-            }
-            ms += 20;
-        }
-        assert!(!bar.needs_frame(t0 + Duration::from_millis(ms)));
-        (bar, t0 + Duration::from_millis(ms))
-    }
-
-    /// The pointer goes onto Stop.
-    fn hover_stop(bar: &mut ControlBar) {
-        let stop = bar.bar.controls.iter().find(|c| c.id == ControlId::RecStop);
-        let r = stop.map(|c| c.rect).unwrap_or_default();
-        assert!(bar.bar.hover(Some(Point {
-            x: (r.left + r.right) / 2,
-            y: (r.top + r.bottom) / 2,
-        })));
-        bar.stale = true;
-    }
-
-    /// One frame at `now`, if the bar asks for one: whether it painted.
-    fn asked_frame(bar: &mut ControlBar, renderer: &Renderer, now: Instant) -> Option<bool> {
-        bar.needs_frame(now).then(|| {
-            let due = bar.slot_due;
-            assert!(bar.frame(renderer, now, 0, 0.0).is_ok());
-            bar.slot_due != due
-        })
-    }
 }

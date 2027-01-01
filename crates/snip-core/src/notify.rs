@@ -529,12 +529,6 @@ impl Kept {
     fn holds_whole(&self) -> bool {
         matches!(self.picture, Picture::Whole(_))
     }
-
-    /// Whether it holds exactly the PNG `png` (tests).
-    #[cfg(test)]
-    fn holds_png(&self, png: &Arc<Vec<u8>>) -> bool {
-        matches!(&self.picture, Picture::Decode(Decode { from: Source::Png(p), .. }) if Arc::ptr_eq(p, png))
-    }
 }
 
 /// The last [`KEPT`] captures that had a notification, oldest first.

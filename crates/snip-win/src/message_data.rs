@@ -222,8 +222,8 @@ pub fn dpi_change(wp: WPARAM, lp: LPARAM) -> Option<DpiChange> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Foundation::LRESULT;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, MINMAXINFO};
+
+    use windows::Win32::UI::WindowsAndMessaging::MINMAXINFO;
 
     static READ_ONLY: RECT = RECT {
         left: 1,

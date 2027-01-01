@@ -915,8 +915,6 @@ pub fn frame_message(hwnd: HWND, msg: u32) -> Option<LRESULT> {
 mod tests {
     use super::*;
 
-    const M: Motion = CARD_MOTION;
-
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
     }

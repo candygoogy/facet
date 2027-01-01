@@ -479,14 +479,6 @@ fn on_a_variable_refresh_display_a_drag_s_move_presents_once_the_swap_chain_can_
     settle_frames(&mut overlay);
 }
 
-fn whole_screen_window(bounds: Rect) -> Vec<WindowInfo> {
-    vec![WindowInfo {
-        id: 1,
-        bounds,
-        title: "pattern".to_owned(),
-    }]
-}
-
 fn side_by_side() -> Vec<WindowInfo> {
     left_and_right(rect(0, 0, 640, 720), rect(640, 0, 1280, 720))
 }
@@ -708,30 +700,6 @@ fn full_screen_with_quick_markup_copies_on_enter_at_once() {
     settle_frames(&mut overlay);
     assert!(overlay.state.borrow_mut().on_key(VK_RETURN.0, NO_MODS));
     assert_eq!(copied(&mut overlay), Some(Region::Rect(bounds)));
-}
-
-fn hovering_left_window() -> Overlay {
-    let bounds = rect(0, 0, 1280, 720);
-    let (mut overlay, layout) = hidden_overlay(bounds, true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    let windows = vec![
-        WindowInfo {
-            id: 1,
-            bounds: rect(0, 0, 480, 720),
-            title: "left".to_owned(),
-        },
-        WindowInfo {
-            id: 2,
-            bounds: rect(480, 0, 960, 720),
-            title: "middle".to_owned(),
-        },
-    ];
-    overlay.show(frozen, windows, Mode::Window, true).unwrap();
-    POINTER.with(|p| p.set(Some(at(100, 100))));
-    overlay.state.borrow_mut().pointer_now = test_pointer;
-    overlay.state.borrow_mut().on_move(at(100, 100), false);
-    overlay.state.borrow_mut().paint().unwrap();
-    overlay
 }
 
 /// A pointer watch that leaves any window of these tests within [`HOVER_AHEAD`]: at 1000 px

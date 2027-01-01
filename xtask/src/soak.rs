@@ -36,9 +36,3 @@ pub(super) const COMMAND: Harness = Harness {
     ],
     values: &["--hours", "--interval-minutes"],
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::to_strings as args;
-}

@@ -1,11 +1,9 @@
 //! Property tests for magnetic edge snapping (`snip_geometry::magnetic`).
 
-use std::time::{Duration, Instant};
-
 use proptest::prelude::*;
 use snip_geometry::{
-    Point, Rect, SAMPLE_LEN_DIP, SLOW_SPEED_DIP_PER_S, SNAP_REACH_DIP, SnapAxes, SnapGate,
-    SnapResult, StartSnapResult, dip_to_px, luma_bgra, snap_edges_on, snap_start_point,
+    Point, Rect, SAMPLE_LEN_DIP, SNAP_REACH_DIP, SnapAxes, dip_to_px, snap_edges_on,
+    snap_start_point,
 };
 
 #[derive(Debug, Clone)]
@@ -93,39 +91,6 @@ fn scene_and_query() -> impl Strategy<Value = SceneQuery> {
                 },
             )
     })
-}
-
-#[derive(Debug, Clone)]
-enum GateOp {
-    BeginDrag {
-        x: i32,
-        y: i32,
-        dt_ms: u64,
-    },
-    Move {
-        dx: i32,
-        dy: i32,
-        dt_ms: u64,
-        scale: u32,
-    },
-    Nudge {
-        dx: i32,
-        dy: i32,
-        dt_ms: u64,
-    },
-    EndDrag {
-        dt_ms: u64,
-    },
-}
-
-fn gate_op() -> impl Strategy<Value = GateOp> {
-    let scale = prop_oneof![Just(100u32), Just(125), Just(150), Just(200), Just(300)];
-    prop_oneof![
-        1 => (-500..=500, -500..=500, 0u64..=40).prop_map(|(x, y, dt_ms)| GateOp::BeginDrag { x, y, dt_ms }),
-        5 => (-120..=120, -120..=120, 0u64..=40, scale).prop_map(|(dx, dy, dt_ms, scale)| GateOp::Move { dx, dy, dt_ms, scale }),
-        2 => (-5..=5, -5..=5, 0u64..=40).prop_map(|(dx, dy, dt_ms)| GateOp::Nudge { dx, dy, dt_ms }),
-        1 => (0u64..=40).prop_map(|dt_ms| GateOp::EndDrag { dt_ms }),
-    ]
 }
 
 proptest! {

@@ -1,7 +1,7 @@
 //! The Text extractor on the overlay: Win+Shift+T's rectangle, its text
 //! recognised when the drag ends. The recogniser is the stand-in of the scan tests.
 
-use super::super::extractor::{Extraction, GLOW_HELD, shows_at};
+use super::super::extractor::{GLOW_HELD, shows_at};
 use super::*;
 
 /// A hidden Text extractor overlay with `options`, text on (the stand-in recogniser), with

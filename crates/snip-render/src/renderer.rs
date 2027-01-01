@@ -490,13 +490,6 @@ impl Renderer {
         self.shared_formats.borrow().counts()
     }
 
-    #[cfg(test)]
-    pub(crate) fn passing_layout_ptrs(
-        &self,
-    ) -> Vec<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout> {
-        self.shared_formats.borrow().passing_layouts()
-    }
-
     /// The backend in use: `Software` after a fallback from `Hardware`.
     pub fn backend(&self) -> Backend {
         // A device supplied by the video helper can also be WARP.
@@ -1290,10 +1283,6 @@ impl Renderer {
             window,
             surface: None,
             signals_taken: 0,
-            #[cfg(any(test, feature = "test-support"))]
-            signals_held_back: false,
-            #[cfg(any(test, feature = "test-support"))]
-            signal_waited_for: false,
             #[cfg(any(test, feature = "test-support"))]
             immediate_presents: 0,
             #[cfg(any(test, feature = "test-support"))]
@@ -2925,12 +2914,6 @@ pub struct Target {
     pub(crate) pending: Option<WinError>,
     /// How many frame signals [`Target::frame_ready`] has taken.
     signals_taken: u64,
-    /// A test holds the signals back: [`Target::frame_ready`] finds none.
-    #[cfg(any(test, feature = "test-support"))]
-    signals_held_back: bool,
-    /// A test waited for a signal, which the next [`Target::frame_ready`] takes.
-    #[cfg(any(test, feature = "test-support"))]
-    signal_waited_for: bool,
     /// How many `SyncInterval = 0` swap-chain presents completed on this target.
     #[cfg(any(test, feature = "test-support"))]
     immediate_presents: u64,
@@ -2962,12 +2945,6 @@ impl Target {
     #[cfg(feature = "test-support")]
     pub fn kept(&self) -> (usize, usize) {
         (self.res.scratch.free_count(), self.res.ink.len())
-    }
-
-    /// How many blur scratch bitmaps it has made, for tests.
-    #[cfg(feature = "test-support")]
-    pub fn scratch_made(&self) -> usize {
-        self.res.scratch.created()
     }
 
     /// How many blur results it has made, for tests that check they are kept.
@@ -3367,16 +3344,6 @@ impl Target {
             return false;
         };
         let mut ready = false;
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            if self.signals_held_back {
-                return false;
-            }
-            if std::mem::take(&mut self.signal_waited_for) {
-                ready = true;
-                self.signals_taken += 1;
-            }
-        }
         // The object counts the frames the display took; frames painted without waiting
         // (such as immediate presents under VRR) can stack multiple credits on retirement.
         // Drain up to 64 rounds (breaks immediately on the first WAIT_TIMEOUT, so fixed-rate
@@ -3396,26 +3363,6 @@ impl Target {
     /// a caller that compares it before and after a call knows whether that call took one.
     pub fn signals_taken(&self) -> u64 {
         self.signals_taken
-    }
-
-    /// With `on`, [`Target::frame_ready`] finds no signal whatever the display does, so a test
-    /// of a swap chain without one does not depend on when the last frame retires.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn hold_signals_back(&mut self, on: bool) {
-        self.signals_held_back = on;
-    }
-
-    /// Waits up to a minute for the display to take a frame. Leaves the signal for
-    /// [`Target::frame_ready`]. False on timeout or for a target without pacing.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn wait_for_signal(&mut self) -> bool {
-        let Some(h) = self.frame_waitable() else {
-            return false;
-        };
-        // SAFETY: a live handle owned by this target.
-        let received = unsafe { WaitForSingleObject(h, 60_000) } == WAIT_OBJECT_0;
-        self.signal_waited_for |= received;
-        received
     }
 
     /// How many `SyncInterval = 0` swap-chain presents completed on this target.
@@ -4055,11 +4002,6 @@ pub(crate) fn begin_time(now: i64, freq: i64, rate: (u32, u32), frames_ago: u32)
 }
 
 #[cfg(test)]
-mod vignette_tests {
-    use super::*;
-}
-
-#[cfg(test)]
 mod software_tests {
     use super::*;
 
@@ -4099,13 +4041,4 @@ mod software_tests {
         assert!(!try_adapter(&r, Some(false)).unwrap());
         assert_eq!(requests.get(), 3);
     }
-}
-
-#[cfg(test)]
-mod begin_tests {
-}
-
-#[cfg(test)]
-mod copy_rows_tests {
-    use super::*;
 }

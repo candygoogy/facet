@@ -694,7 +694,6 @@ pub fn paint_tooltip_tabular(
 #[cfg(test)]
 mod tests {
     use snip_geometry::Size;
-    use windows::core::Interface;
 
     use super::*;
     use crate::contrast::NIGHT_SKY;

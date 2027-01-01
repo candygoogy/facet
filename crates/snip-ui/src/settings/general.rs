@@ -434,10 +434,3 @@ fn notifications(model: &Entity<Model>, cx: &App) -> AnyElement {
         )
         .into_any_element()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::NOT_RUNNING_LINE;
-    use super::{HeroState, summary_status};
-    use crate::home::NOT_RUNNING_TITLE;
-}

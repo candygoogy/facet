@@ -6,7 +6,7 @@
 use crate::common::{monitor, p, paint_offscreen, rect};
 use snip_draw::{
     Blur, BlurLook, Color, Document, Object, Shape, ShapeKind, blur_block, blur_feather,
-    blur_sigma, pixel_block,
+    pixel_block,
 };
 use snip_geometry::{
     Bitmap, Layout, Mode, Point, PointF, Pointer, Rect, RectF, Region, Selection, Size,
@@ -80,19 +80,6 @@ fn varied(size: Size) -> Bitmap {
                 255,
             ];
             b.bgra[at..at + 4].copy_from_slice(&px);
-        }
-    }
-    b
-}
-
-/// Black and white pixels, one pixel each.
-fn checkerboard(size: Size) -> Bitmap {
-    let mut b = Bitmap::new(size);
-    for y in 0..size.h {
-        for x in 0..size.w {
-            let v = if (x + y) % 2 == 0 { 255 } else { 0 };
-            let at = ((y * size.w + x) * 4) as usize;
-            b.bgra[at..at + 4].copy_from_slice(&[v, v, v, 255]);
         }
     }
     b

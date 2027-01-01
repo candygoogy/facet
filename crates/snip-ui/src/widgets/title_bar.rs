@@ -732,40 +732,6 @@ impl RenderOnce for TitleBar {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{
-        Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
-        TestAppContext, Window, div, px,
-    };
-
-    use super::{
-        CAPTION_BUTTON_HEIGHT, CAPTION_BUTTON_WIDTH, CAPTION_CLOSE_SELECTOR, CAPTION_MAX_SELECTOR,
-        CAPTION_MIN_SELECTOR, NAV_BUTTON_HEIGHT, NAV_BUTTON_WIDTH, TITLE_BAR_HEIGHT,
-        TITLE_BAR_SELECTOR, TRAILING_GAP, TitleBar, snap_px,
-    };
-
-    struct BarHost {
-        resizable: bool,
-        with_back: bool,
-        with_trailing: bool,
-    }
-
-    impl Render for BarHost {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let mut bar = TitleBar::new("test-bar", "Settings").resizable(self.resizable);
-            if self.with_back {
-                bar = bar.back("Back", "test-back", |_, _, _| {});
-            }
-            if self.with_trailing {
-                bar = bar.trailing(
-                    div()
-                        .w(px(32.0))
-                        .h(px(NAV_BUTTON_HEIGHT))
-                        .debug_selector(|| "test-trailing".into()),
-                );
-            }
-            div().w(px(1000.0)).h(px(200.0)).child(bar)
-        }
-    }
 
     #[test]
     fn a11y_high_contrast_inactive_title_bar_keeps_full_opacity() {

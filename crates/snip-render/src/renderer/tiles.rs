@@ -298,17 +298,6 @@ impl super::Image {
             *tiles.pending.borrow_mut() = Some(Upload { row: j, task });
         }
     }
-
-    /// The row of tiles made ahead for no painting yet, for tests.
-    #[cfg(feature = "test-support")]
-    pub fn row_ahead(&self) -> Option<usize> {
-        self.tiles
-            .as_ref()?
-            .pending
-            .borrow()
-            .as_ref()
-            .map(|job| job.row)
-    }
 }
 
 /// The bytes of `b` that a tile holding `col`, `row` reads: its `h` rows a full row of `b`

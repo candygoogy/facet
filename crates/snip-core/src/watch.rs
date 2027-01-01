@@ -300,19 +300,9 @@ fn wait_object(n: u32) -> windows::Win32::Foundation::WAIT_EVENT {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::windows::fs::OpenOptionsExt;
-    use std::path::PathBuf;
 
     const A: &str = "[general]\npaused = false\n";
     const B: &str = "[general]\npaused = true\n";
-
-    fn settings_file(tag: &str, text: &str) -> PathBuf {
-        let file = std::env::current_exe()
-            .unwrap()
-            .with_file_name(format!("watch-{tag}-{}.toml", std::process::id()));
-        std::fs::write(&file, text).unwrap();
-        file
-    }
 
     #[test]
     fn shutdown_wakes_a_watcher_parked_for_a_retry() {

@@ -7,9 +7,9 @@
 use crate::common::{centre, control_rect, ids, inside, monitor, on_grey, rect};
 use snip_geometry::{Bitmap, Mode, Point, Size};
 use snip_render::{
-    Backdrop, Backend, Bar, BarResponse, ColorFormat, ControlId, ControlState, MAGNIFIER_CELLS,
-    Magnifier, Renderer, ToolKeys, assert_picture, capture_bar, cells_around, color_picker_bar,
-    format_hex, magnifier, paint_bar, paint_magnifier, tooltip_for,
+    Backdrop, Backend, Bar, BarResponse, ColorFormat, ControlId, ControlState, Renderer, ToolKeys,
+    assert_picture, capture_bar, color_picker_bar, magnifier, paint_bar, paint_magnifier,
+    tooltip_for,
 };
 
 // ---------- values ----------
@@ -84,17 +84,6 @@ fn magnifier_picture() {
 }
 
 // ---------- More tools ----------
-
-fn full_bar() -> Bar {
-    capture_bar(
-        &monitor(rect(0, 0, 1920, 1080), 100),
-        Mode::Rectangle,
-        true,
-        false,
-        false,
-        false,
-    )
-}
 
 // ---------- the picker's bar ----------
 

@@ -42,10 +42,3 @@ pub(super) const COMMAND: Harness = Harness {
     switches: &[],
     values: &["--seconds", "--countdown-runs"],
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::e2e::Options;
-    use crate::to_strings as args;
-}

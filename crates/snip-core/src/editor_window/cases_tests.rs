@@ -12,7 +12,7 @@ use snip_settings::frame::{Look, Style as FrameChoices};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, mpsc};
 use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageW, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE, WM_THEMECHANGED,
+    SendMessageW, WM_DPICHANGED, WM_SETTINGCHANGE, WM_THEMECHANGED,
 };
 
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {

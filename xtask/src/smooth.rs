@@ -76,10 +76,3 @@ pub(super) const COMMAND: Harness = Harness {
     switches: &["--split", "--no-recorder", "--unfocused"],
     values: &["--only"],
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::e2e::Options;
-    use crate::to_strings as args;
-}

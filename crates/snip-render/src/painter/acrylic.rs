@@ -1536,25 +1536,6 @@ mod tests {
         blend: true,
     };
 
-    const SMALL_PANEL: Rect = Rect {
-        left: 8,
-        top: 8,
-        right: 56,
-        bottom: 40,
-    };
-    const PANEL_HOLE: [PointF; 4] = [
-        PointF { x: 12.0, y: 12.0 },
-        PointF { x: 30.0, y: 12.0 },
-        PointF { x: 30.0, y: 30.0 },
-        PointF { x: 12.0, y: 30.0 },
-    ];
-
-    fn small_panel(r: &Renderer) -> (crate::Image, crate::Target) {
-        let mut bmp = Bitmap::new(Size { w: 64, h: 64 });
-        bmp.bgra.fill(0x80);
-        (r.image(&bmp).unwrap(), r.offscreen(bmp.size).unwrap())
-    }
-
     #[test]
     fn large_high_sigma_acrylic_downscales_and_keeps_clipped_parity() {
         let r = Renderer::new(Backend::Software).unwrap();

@@ -6,8 +6,8 @@ use crate::common::{paint_offscreen, rect};
 use snip_geometry::{Bitmap, Size};
 use snip_render::{
     Backend, ColorFormat, Painter, Renderer, Surface, ToastColour, ToastKind, ToastLayout,
-    ToastMessage, ToastSays, ToastView, assert_picture, paint_toast, paint_toast_surface,
-    toast_layout, toast_message_width, toast_rect, toast_text_width,
+    ToastMessage, ToastSays, ToastView, assert_picture, paint_toast, toast_layout,
+    toast_message_width, toast_rect, toast_text_width,
 };
 
 #[test]

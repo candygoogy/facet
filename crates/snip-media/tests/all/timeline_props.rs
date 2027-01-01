@@ -1,8 +1,6 @@
 //! Properties of the timeline maths and the marks.
 
 use proptest::prelude::*;
-use snip_geometry::Size;
-use snip_media::marks::{MARKS_MIN, draw_marks, read_counter, read_stripe};
 use snip_media::*;
 
 proptest! {

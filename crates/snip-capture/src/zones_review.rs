@@ -87,7 +87,6 @@ fn browser(kids: Vec<N>) -> Layout {
 
 const TAB_RECT: [i32; 4] = [400, 80, 700, 133];
 const TOOLBAR_ROW: [i32; 4] = [400, 80, 1000, 133];
-const CLOSE: [i32; 4] = [940, 90, 980, 122];
 
 /// A title at one end of a navigation strip, with more links beside it.
 fn in_menu(title: N) -> N {

@@ -56,13 +56,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, EnumChildWindows, EnumWindows, GA_ROOT, GUI_INMENUMODE,
     GUITHREADINFO, GW_OWNER, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetDlgCtrlID,
-    GetForegroundWindow, GetGUIThreadInfo, GetParent, GetSystemMetrics, GetWindow,
-    GetWindowDisplayAffinity, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    HWND_MESSAGE, HWND_TOPMOST, IsWindowVisible, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetCursorPos, SetForegroundWindow,
-    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_GETTEXT, WM_NULL,
-    WM_SETTEXT, WindowFromPoint,
+    GetForegroundWindow, GetGUIThreadInfo, GetParent, GetSystemMetrics, GetWindow, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, HWND_MESSAGE, HWND_TOPMOST, IsWindowVisible, MSG,
+    PM_NOREMOVE, PeekMessageW, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SendMessageTimeoutW, SetCursorPos, SetForegroundWindow, SetWindowPos, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_GETTEXT, WM_NULL, WM_SETTEXT, WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR, w};
 
@@ -828,14 +827,6 @@ pub fn extended_frame_bounds(hwnd: isize) -> Option<[i32; 4]> {
     }
     .ok()?;
     Some([r.left, r.top, r.right, r.bottom])
-}
-
-/// The window's display affinity (`GetWindowDisplayAffinity`).
-pub fn window_display_affinity(hwnd: isize) -> Option<u32> {
-    let mut affinity = 0u32;
-    // SAFETY: `affinity` is a live local.
-    unsafe { GetWindowDisplayAffinity(HWND(hwnd as *mut _), &mut affinity) }.ok()?;
-    Some(affinity)
 }
 
 /// Whether `hwnd`'s GUI thread is currently in menu mode (`GUI_INMENUMODE`).
@@ -1678,11 +1669,6 @@ mod tests {
     }
 
     use super::*;
-
-    /// Windows' mapping of a normalised coordinate back to a pixel offset.
-    fn pixel(value: i32, size: i32) -> i64 {
-        i64::from(value) * i64::from(size) / 65536
-    }
 
     #[test]
     fn sampling_this_process_gives_plausible_figures() {

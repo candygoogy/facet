@@ -92,14 +92,6 @@ impl HighlightLine {
         self.pieces.as_ref().and_then(snip_render::ZoneLine::placed)
     }
 
-    /// Whether its template is painted and ready to place without drawing.
-    #[cfg(test)]
-    pub(super) fn prepared(&self) -> bool {
-        self.pieces
-            .as_ref()
-            .is_some_and(snip_render::ZoneLine::is_painted)
-    }
-
     /// Whether what it shows is painted again at the next frame.
     #[cfg(test)]
     pub(super) fn repaints(&self) -> bool {
@@ -273,10 +265,4 @@ impl Window {
         }
         Ok(false)
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::fixtures::rect;
 }

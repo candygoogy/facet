@@ -194,19 +194,3 @@ fn paint_dialog(p: &mut Painter<'_>, bar: &Bar, content: &DialogContent, look: &
         paint_text_button(p, c, label, scale, i == 0, look);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const THREE: DialogContent = DialogContent {
-        title: "Title",
-        message: "Message",
-        lines: 1,
-        buttons: &[
-            (ControlId::DialogPrimary, "Save"),
-            (ControlId::DialogSecondary, "Don't save"),
-            (ControlId::DialogClose, "Cancel"),
-        ],
-    };
-}

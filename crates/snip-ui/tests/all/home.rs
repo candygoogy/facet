@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use gpui::{
     Bounds, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Pixels, TestAppContext,
-    VisualTestContext, Window, point, px, size,
+    VisualTestContext, Window, point, px,
 };
 use snip_ipc::{IpcError, Reply, Request};
 use snip_settings::ModeName;

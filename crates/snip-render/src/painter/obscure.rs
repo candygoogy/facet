@@ -264,15 +264,9 @@ impl Scratch {
     }
 
     /// How many scratch bitmaps were made.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn created(&self) -> usize {
         self.created
-    }
-
-    /// How many pictures' block means are kept.
-    #[cfg(test)]
-    pub(crate) fn means_kept(&self) -> usize {
-        self.means.len()
     }
 
     /// How many drawings blew pixelations up.
@@ -2058,7 +2052,6 @@ pub(super) fn effect(ctx: &ID2D1DeviceContext, id: &GUID) -> windows::core::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snip_draw::BlurLook;
 
     fn r(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
         Rect {
@@ -2114,19 +2107,6 @@ mod tests {
         assert!(scratch.results.is_empty());
         assert_eq!(scratch.result_pixels, 0);
         p.finish().unwrap();
-    }
-
-    fn b(look: BlurLook, strength: u8) -> Blur {
-        Blur {
-            rect: RectF {
-                left: 10.5,
-                top: 20.0,
-                right: 99.2,
-                bottom: 60.0,
-            },
-            look,
-            strength,
-        }
     }
 }
 

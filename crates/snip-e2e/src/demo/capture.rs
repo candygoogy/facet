@@ -648,8 +648,3 @@ pub(crate) fn write_png(path: &Path, size: Size, rgba: &[u8]) -> Result<(), Stri
         .and_then(|mut w| w.write_image_data(rgba))
         .map_err(|e| format!("{}: {e}", path.display()))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

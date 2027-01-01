@@ -361,13 +361,4 @@ mod tests {
         assert_eq!(rect(90, 90, 120, 120).clamp_to(&b), rect(70, 70, 100, 100));
         assert_eq!(rect(-50, 0, 150, 10).clamp_to(&b), rect(0, 0, 100, 10));
     }
-
-    fn rf(left: f32, top: f32, right: f32, bottom: f32) -> RectF {
-        RectF {
-            left,
-            top,
-            right,
-            bottom,
-        }
-    }
 }

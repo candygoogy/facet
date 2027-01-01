@@ -16,8 +16,7 @@ use std::process::Command;
 pub const HIDDEN_SAFE: &str = "\
     test(=renderer::window_targets_present) \
     | test(=window::toast_host::tests::a_newer_toast_takes_the_window_where_it_is_and_a_capture_clears_it_at_once) \
-    | test(=preview_window::tests::times_out_with_exactly_one_dismissed) \
-    | test(=preview_window::tests::a_newer_card_takes_the_window_where_it_is_and_a_capture_clears_it_at_once)";
+    | test(=preview_window::tests::times_out_with_exactly_one_dismissed)";
 
 /// The packages that hold the tests of [`HIDDEN_SAFE`].
 pub(super) const PACKAGES: &[&str] = &["snip-render", "snip-core"];

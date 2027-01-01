@@ -809,7 +809,7 @@ fn wide_path(p: &Path) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encode::decode_png;
+
     use crate::encode::tests::pattern;
     use snip_settings::ImageFormat;
     use std::path::{Path, PathBuf};

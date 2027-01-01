@@ -173,11 +173,6 @@ impl Swap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-
-    fn ms(n: u64) -> Duration {
-        Duration::from_millis(n)
-    }
 
     /// With "Animation effects" off the change is a plain swap: prepared under, revealed,
     /// then the old window hides as it hands over.

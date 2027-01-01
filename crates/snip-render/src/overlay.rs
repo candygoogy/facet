@@ -3531,11 +3531,6 @@ struct ExtractorPrint {
 }
 
 impl Footprint {
-    /// Whether the frame shows the selection's outline pulse (at a strength above 0).
-    pub fn shows_flash(&self) -> bool {
-        self.flash.is_some()
-    }
-
     /// Whether the frame is the exit's: no bars, labels or marks.
     pub fn shows_exit(&self) -> bool {
         self.whole.exiting

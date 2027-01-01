@@ -1891,28 +1891,6 @@ mod tests {
         )
     }
 
-    fn during_preparation(menu: bool) {
-        let (shared, got) = card_state(false, SHARE_RECT, HWND::default(), None);
-        clicked(&shared, PreviewAction::Share);
-        let card = Preview::of(Rc::clone(&shared));
-        let (release, stalled) = mpsc::channel::<()>();
-        let job = snip_win::share::Job::start(std::sync::Arc::new(|| {}), move |_| {
-            let _ = stalled.recv_timeout(Duration::from_secs(5));
-            Err(WinError::new("stall", windows::Win32::Foundation::E_FAIL.0))
-        })
-        .unwrap();
-        card.set_share(Some(job));
-        if menu {
-            let _ = sharing::pause(&shared);
-        } else {
-            clicked(&shared, PreviewAction::Share);
-        }
-        shared.hwnd.take();
-        drop(release);
-        assert!(shared.share.borrow().is_some());
-        assert_eq!(*got.borrow(), [PreviewAction::Share]);
-    }
-
     #[test]
     fn share_keeps_the_card_and_resumes_after_failure_without_a_window() {
         for animate in [false, true] {

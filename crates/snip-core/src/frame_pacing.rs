@@ -821,25 +821,6 @@ mod tests {
     use super::*;
     use crate::fixtures::sample;
 
-    fn times(signal: Option<Instant>, messages: u32, handling_us: u64) -> FrameTimes {
-        FrameTimes {
-            signal,
-            messages,
-            handling: Duration::from_micros(handling_us),
-            paint: Duration::from_micros(300),
-            present: Duration::from_micros(100),
-            commit: Duration::from_micros(50),
-        }
-    }
-
-    #[track_caller]
-    fn worst_gap(d: &DragFrames) -> GapBreakdown {
-        let Some(gap) = d.summary().and_then(|s| s.worst_gap) else {
-            unreachable!("expected a timed gap")
-        };
-        gap
-    }
-
     /// A sample: present `present` shown by refresh `refresh`, 4.2 ms of ticks each.
     fn at(present: u32, refresh: u32) -> Option<SwapSample> {
         sample(present, refresh, i64::from(refresh) * 42_000)
@@ -873,9 +854,5 @@ mod tests {
             (c.refreshes, c.new_frames, c.missed, c.worst_gap),
             (5, 3, 2, 3)
         );
-    }
-
-    fn ms(n: u64) -> Duration {
-        Duration::from_millis(n)
     }
 }

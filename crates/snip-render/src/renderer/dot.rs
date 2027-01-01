@@ -341,8 +341,3 @@ impl Target {
         d.shown.then_some(d.opacity).flatten()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

@@ -168,12 +168,3 @@ pub fn paint_extractor_glow(p: &mut Painter<'_>, r: Rect, glow: &ExtractorGlow, 
 pub fn glow_reach_px(scale: u32) -> i32 {
     dip_to_px(GLOW_WIDEST_DIP, scale) + 2
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ms(v: u64) -> Duration {
-        Duration::from_millis(v)
-    }
-}

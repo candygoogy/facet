@@ -2783,14 +2783,6 @@ mod tests {
         assert!(read_picture::<&[u8]>(|| Ok(None), || Ok(None), || Ok(None)).is_err());
     }
 
-    fn counting() -> (Reply, Receiver<Result<(), ClipError>>) {
-        let (tx, rx) = mpsc::channel();
-        let reply = Reply(Some(Box::new(move |r, _| {
-            let _ = tx.send(r);
-        })));
-        (reply, rx)
-    }
-
     /// Reference pixels for [`DibBlock::of`], applying `unpremultiply` to every pixel
     /// in bottom-up row order. The header is not under test.
     fn dibv5_reference(b: &Bitmap) -> Vec<u8> {

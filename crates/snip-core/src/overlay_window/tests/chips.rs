@@ -259,12 +259,6 @@ fn chips_of_codes_that_come_late_show_when_they_come() {
     settle_frames(&mut overlay);
 }
 
-/// The bars' motion at `at`, as the overlay's last frame took it.
-fn motion_at(overlay: &Overlay, at: Instant) -> snip_render::Motion {
-    let state = overlay.state.borrow();
-    state.session.as_ref().unwrap().motion.motion(at)
-}
-
 /// One scan survives leaving Scan text to draw. Reopening it, undo, redo
 /// and switching the pen rule must use the current drawing, without a rescan.
 #[test]

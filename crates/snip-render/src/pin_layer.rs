@@ -663,8 +663,3 @@ pub(crate) fn compositor_animation(
 ) -> windows::core::Result<IDCompositionAnimation> {
     lerp_animation(device, curve, 0.0, 1.0)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

@@ -55,20 +55,3 @@ pub fn leave_out_of_captures_unless(hwnd: HWND, show_chrome: bool) -> bool {
     // SAFETY: a plain call; a window of another thread or process only makes it fail.
     unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_ok()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GetWindowDisplayAffinity, WDA_NONE, WINDOW_EX_STYLE,
-        WS_POPUP,
-    };
-    use windows::core::w;
-
-    fn affinity(hwnd: HWND) -> u32 {
-        let mut a = 0u32;
-        // SAFETY: our own window; `a` is a live local.
-        let _ = unsafe { GetWindowDisplayAffinity(hwnd, &mut a) };
-        a
-    }
-}

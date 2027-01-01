@@ -255,8 +255,3 @@ impl Drop for Owned {
         let _ = unsafe { CloseHandle(self.0) };
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

@@ -74,34 +74,12 @@ impl SelectionOutline {
             .is_some_and(snip_render::SelectionLine::is_painted)
     }
 
-    /// Whether its base and dash templates are painted for `thin`.
-    #[cfg(test)]
-    pub(super) fn prepared_for(&self, thin: bool) -> bool {
-        self.pieces.as_ref().is_some_and(|p| p.is_painted_for(thin))
-    }
-
     /// How many paint passes repainted any template surface (including tiny base), for tests.
     #[cfg(test)]
     pub(super) fn paints(&self) -> u32 {
         self.pieces
             .as_ref()
             .map_or(0, snip_render::SelectionLine::paints)
-    }
-
-    /// How many times the standard base template was repainted, for tests.
-    #[cfg(test)]
-    pub(super) fn base_paints(&self) -> u32 {
-        self.pieces
-            .as_ref()
-            .map_or(0, snip_render::SelectionLine::base_paints)
-    }
-
-    /// How many times the dash strips were repainted, for tests.
-    #[cfg(test)]
-    pub(super) fn dash_paints(&self) -> u32 {
-        self.pieces
-            .as_ref()
-            .map_or(0, snip_render::SelectionLine::dash_paints)
     }
 
     /// Whether any template surface, target, or visual group is still allocated, for tests.

@@ -503,18 +503,6 @@ impl ZoneHover {
         }
     }
 
-    /// How many occlusion results are cached.
-    #[cfg(test)]
-    pub(super) fn cached(&self) -> usize {
-        self.occlude_cache.len()
-    }
-
-    /// The pace of the pointer with no button held.
-    #[cfg(test)]
-    pub(super) fn pace(&self) -> &Pace {
-        &self.pace
-    }
-
     /// Warm, following the pointer at any speed.
     pub(super) fn following(&self) -> bool {
         self.warm

@@ -459,28 +459,3 @@ fn triple(v: &[f64]) -> String {
         fmt(pct(v, 1.0))
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const CORE: &str = "\
-2026-12-09T23:00:00.000000Z  INFO utc_ms=1796857200000 capture{id=1}: overlay: shown, step by step setup_ms=9.0 show_windows_ms=9.0 take_foreground_ms=9.0 paint_ms=9.0 present_ms=9.0 total_ms=99.0 activation=Focused activated_in_show=false foreground_on_helper=false
-2026-12-09T23:00:00.000100Z  INFO utc_ms=1796857200000 capture{id=1}: capture: overlay shown hook_ms=0.03 shown_ms=99.0 warm_sessions=0 activation=Focused
-2026-12-10T12:00:00.001000Z  INFO utc_ms=1796904000001 warm-up: duplication sessions made ahead sessions=1 monitors=1 made_ms=1.0
-2026-12-10T12:00:00.209000Z  INFO utc_ms=1796904000209 capture{id=2}: overlay: shown, step by step setup_ms=0.7 show_windows_ms=4.4 take_foreground_ms=0.1 paint_ms=1.0 present_ms=0.3 total_ms=6.6 first_frame_ms=6.5 first_frame_early=true activation=Focused activated_in_show=true foreground_on_helper=false
-2026-12-10T12:00:00.210000Z  INFO utc_ms=1796904000210 capture{id=2}: capture: overlay shown hook_ms=0.03 shown_ms=10.0 warm_sessions=1 activation=Focused
-2026-12-10T12:00:01.000000Z  INFO utc_ms=1796904001000 capture: after confirm read_ms=1.0 copy_ms=2.0
-2026-12-10T12:00:01.380000Z  INFO utc_ms=1796904001380 notification: shown capture=2 built_ms=10.0 state_first=2 state=5 waited_ms=360.0 show_ms=6.0 after_clipboard_ms=380.0 bytes=1
-2026-12-10T12:00:01.300000Z  INFO utc_ms=1796904001300 transient animation what=\"toast\" frames=61 ms=250.0 longest_gap_ms=4.5
-2026-12-10T12:00:02.000000Z  WARN utc_ms=1796904002000 transient: the toast's hold timer did not wake the loop; it leaves now
-2026-12-10T12:00:30.012000Z  INFO utc_ms=1796904030012 capture{id=3}: overlay: shown, step by step setup_ms=0.8 show_windows_ms=2.0 take_foreground_ms=6.0 paint_ms=1.2 present_ms=0.5 total_ms=11.0 activation=Focused activated_in_show=false foreground_on_helper=false
-2026-12-10T12:00:30.012000Z  INFO utc_ms=1796904030012 capture{id=3}: capture: overlay shown hook_ms=0.03 shown_ms=12.0 warm_sessions=1 activation=Focused
-";
-
-    const HELPER: &str = "\
-2026-12-10T13:09:00.100000Z  INFO utc_ms=1796908140100 clip: player opened ms=242 ok=true
-2026-12-10T13:09:00.110000Z  INFO utc_ms=1796908140110 clip: first frame, playable ms=253 since_stop_ms=370
-2026-12-10T13:09:00.400000Z  INFO clip: open traced frames=78 longest_gap_ms=189.5 playable=true
-";
-}

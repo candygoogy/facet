@@ -5,30 +5,6 @@ use snip_geometry::{
     Layout, Mode, Monitor, MonitorId, Point, Pointer, Rect, Region, Selection, WindowInfo,
 };
 
-fn layout() -> Layout {
-    let monitor = |id, left, top, right, bottom| Monitor {
-        id: MonitorId(id),
-        bounds: Rect {
-            left,
-            top,
-            right,
-            bottom,
-        },
-        scale_percent: 100,
-        hdr: false,
-    };
-    // A gap below the right monitor, and one monitor at negative coordinates.
-    let monitors = vec![
-        monitor(1, 0, 0, 3840, 2160),
-        monitor(2, 3840, 0, 5760, 1080),
-        monitor(3, -1920, 500, 0, 1580),
-    ];
-    match Layout::new(monitors) {
-        Ok(layout) => layout,
-        Err(e) => unreachable!("fixed layout is valid: {e:?}"),
-    }
-}
-
 fn windows() -> Vec<WindowInfo> {
     let window = |id, left, top, right, bottom| WindowInfo {
         id,
@@ -47,24 +23,6 @@ fn windows() -> Vec<WindowInfo> {
     ]
 }
 
-fn mode() -> impl Strategy<Value = Mode> {
-    prop_oneof![
-        Just(Mode::Rectangle),
-        Just(Mode::Window),
-        Just(Mode::FullScreen),
-        Just(Mode::Freeform),
-    ]
-}
-
-fn pointer() -> impl Strategy<Value = Pointer> {
-    let point = (-4000i32..8000, -1000i32..3500).prop_map(|(x, y)| Point { x, y });
-    prop_oneof![
-        3 => point.clone().prop_map(Pointer::Move),
-        1 => point.clone().prop_map(Pointer::Down),
-        1 => point.prop_map(Pointer::Up),
-    ]
-}
-
 fn bounds_of(region: &Region) -> Rect {
     match region {
         Region::Rect(r) => *r,
@@ -72,8 +30,7 @@ fn bounds_of(region: &Region) -> Rect {
     }
 }
 
-proptest! {
-}
+proptest! {}
 
 #[test]
 fn seeded_selection_invariants_across_negative_mixed_rotated_and_tiny_screens() {

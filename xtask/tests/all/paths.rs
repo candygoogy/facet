@@ -1,6 +1,6 @@
 //! Tests for `xtask::paths`.
 
-use xtask::paths::{scan_bytes, scan_text};
+use xtask::paths::scan_text;
 
 #[test]
 fn detects_case_insensitive_forward_and_back_slashes_and_ignores_clean_lines() {

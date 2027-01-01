@@ -2181,20 +2181,6 @@ fn settles_on(overlay: &mut Overlay, step: &str, want: Option<Rect>) {
     assert_eq!(line(overlay), want.map(|r| (r, 1.0)), "{step}");
 }
 
-/// Each edge of `r` lies between those of `a` and `b`: on its way from one to the other
-/// (sampled a refresh ahead, it has set off already).
-#[track_caller]
-fn assert_between(r: Rect, a: Rect, b: Rect, step: &str) {
-    let within = |v: i32, x: i32, y: i32| v >= x.min(y) && v <= x.max(y);
-    assert!(
-        within(r.left, a.left, b.left)
-            && within(r.top, a.top, b.top)
-            && within(r.right, a.right, b.right)
-            && within(r.bottom, a.bottom, b.bottom),
-        "{step}: {r:?} not between {a:?} and {b:?}"
-    );
-}
-
 /// Through settling, flight, Space and exit, at most one line may show, on the
 /// window's zone line alone (the marks show nothing of it), and once a fade is over nothing
 /// left where a line was. After the exit and the hide, nothing shows and no pixels are kept.
@@ -2850,16 +2836,6 @@ fn space_with_nothing_lit_lights_the_zone_under_the_pointer_then_mutes() {
     assert_eq!(lit(&overlay), None, "the next press mutes");
     overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
     assert_eq!(lit(&overlay), Some(button()), "and the next brings it back");
-}
-
-fn hint_expiry(overlay: &Overlay) -> Instant {
-    overlay
-        .state
-        .borrow()
-        .session
-        .as_ref()
-        .and_then(|s| s.hint.as_ref().map(|(_, until)| *until))
-        .unwrap()
 }
 
 fn bar_scale(overlay: &Overlay) -> u32 {

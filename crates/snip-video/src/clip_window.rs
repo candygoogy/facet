@@ -83,7 +83,7 @@ pub(crate) use temp_work::{
 #[cfg(test)]
 use trimming::{
     PendingTrim, apply_now, drag_trim, kept_of, min_kept_frames, place_trimmed, report_trim,
-    strip_frames, trimmed_path_with, trimming_text,
+    strip_frames,
 };
 use trimming::{
     TrimEdit, TrimEnd, TrimJob, exact_ms, focus_lead_for, is_handle, seek_frame_at,
@@ -1019,11 +1019,6 @@ impl OpenTrace {
 
     fn due(&self) -> Option<Instant> {
         self.since.map(|s| s + OPEN_TRACE)
-    }
-
-    #[cfg(test)]
-    fn running(&self) -> bool {
-        self.since.is_some()
     }
 
     /// A frame at `now`; the summary once the traced time is over.

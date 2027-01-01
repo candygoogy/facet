@@ -654,22 +654,6 @@ pub(crate) fn paint_badge_face(
     }
 }
 
-/// The whole badge as it shows over a desktop: its depth (with `depth`) and its face.
-#[cfg(test)]
-fn paint_badge_art(
-    p: &mut Painter<'_>,
-    side: i32,
-    look: (bool, bool),
-    colours: ([u8; 4], [u8; 4]),
-    depth: bool,
-    scale_percent: u32,
-) {
-    if depth {
-        paint_badge_depth(p, side, look.0, scale_percent);
-    }
-    paint_badge_face(p, look, colours, scale_percent);
-}
-
 /// The colour of the glyph on the pin's badge over `accent` (premultiplied BGRA): black or
 /// white, whichever contrasts more, as WinUI's TextOnAccentFillColorPrimary.
 pub fn text_on_accent(accent: [u8; 4]) -> [u8; 4] {
@@ -2432,47 +2416,6 @@ fn move_to(visual: &IDCompositionVisual, x: f32, y: f32) -> windows::core::Resul
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-
-    /// A hidden window for the compositor's tests, never shown; destroyed with the thread.
-    pub(crate) fn hidden_window() -> isize {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
-        };
-        // SAFETY: a plain popup of the predefined STATIC class, without WS_VISIBLE.
-        unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
-                windows::core::w!("STATIC"),
-                windows::core::w!(""),
-                WS_POPUP,
-                0,
-                0,
-                100,
-                100,
-                None,
-                None,
-                None,
-                None,
-            )
-        }
-        .unwrap()
-        .0 as isize
-    }
-
-    /// The close button of a pin of `pin` at `scale_percent`, small as it would be from the
-    /// start.
-    fn button_at(pin: Size, scale_percent: u32) -> Option<Rect> {
-        pin_close_button(pin, scale_percent, pin_small(pin, scale_percent, false))
-    }
-
-    fn whole_of(size: Size) -> Rect {
-        Rect {
-            left: 0,
-            top: 0,
-            right: size.w as i32,
-            bottom: size.h as i32,
-        }
-    }
 
     /// The label goes under the pin, inside its bottom edge near the monitor's bottom, above
     /// a pin too low for that, and never past the monitor's sides.

@@ -4255,20 +4255,6 @@ mod tests {
         }
     }
 
-    /// A feed whose posts would all fit in the empty layer over them, but not its column.
-    fn feed_under_a_layer() -> (Rect, Vec<RawPart>) {
-        let doc = web_rect(0, 80, 1600, 1000);
-        let mut page = vec![
-            raw_part(doc, None, 50_030),
-            raw_part(web_rect(200, 80, 800, 1000), Some(0), 50_026),
-            raw_part(web_rect(200, 220, 800, 440), Some(1), 50_026),
-            raw_part(web_rect(200, 448, 800, 660), Some(1), 50_026),
-            raw_part(web_rect(810, 80, 1100, 1000), Some(0), 50_026),
-        ];
-        page.push(raw_part(web_rect(20, 100, 1580, 960), Some(0), 50_026));
-        (doc, page)
-    }
-
     #[test]
     fn a_header_s_buttons_stay_lit_over_the_content_that_scrolls_under_it() {
         // A chat: the header stays on top, though the content under it comes later in the

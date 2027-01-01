@@ -991,7 +991,6 @@ mod crash_test {
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
     use super::*;
 

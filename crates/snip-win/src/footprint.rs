@@ -164,8 +164,3 @@ pub fn snapshot() -> String {
     out.push('\n');
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

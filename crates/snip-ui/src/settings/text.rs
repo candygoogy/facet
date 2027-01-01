@@ -148,8 +148,3 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         );
     vec![summary(m, enabled), recognition.into_any_element()]
 }
-
-#[cfg(test)]
-mod tests {
-    use super::Languages;
-}

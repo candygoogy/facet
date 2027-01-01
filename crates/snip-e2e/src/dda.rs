@@ -357,8 +357,3 @@ pub(crate) fn copy_pitched_rows(src: &[u8], size: Size, pitch: usize) -> Vec<u8>
     }
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

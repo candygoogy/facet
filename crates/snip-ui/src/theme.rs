@@ -609,13 +609,6 @@ mod tests {
     use super::*;
     use crate::widgets::a11y::contrast_ratio;
 
-    /// `#AARRGGBB` of a colour.
-    fn to_argb(c: Hsla) -> u32 {
-        let rgba = Rgba::from(c);
-        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
-        (byte(rgba.a) << 24) | (byte(rgba.r) << 16) | (byte(rgba.g) << 8) | byte(rgba.b)
-    }
-
     #[test]
     fn a11y_all_themes_meet_wcag_contrast() {
         use crate::widgets::a11y::windows_contrast_themes;

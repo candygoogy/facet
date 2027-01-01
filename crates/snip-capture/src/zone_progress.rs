@@ -422,7 +422,6 @@ impl WindowProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn only_accepted_pairs_supply_rectangle_levels() {

@@ -209,8 +209,3 @@ impl Motion {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

@@ -117,8 +117,3 @@ fn profile_dir(exe: &Path) -> Option<&Path> {
             .is_some_and(|n| n == "debug" || n == "release")
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

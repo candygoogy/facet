@@ -7,10 +7,10 @@ use crate::common::{control_rect, mica, on_grey, paint_offscreen, rect, window_a
 use snip_draw::{Tool, default_style};
 use snip_geometry::{Bitmap, Rect, Size};
 use snip_render::{
-    Backend, Bar, Behind, ColorFormat, ControlId, ControlState, CropLook, FlyoutKind, Image,
-    Motion, Painter, RecordAction, Renderer, TextMenuKind, TextTools, ToolbarKind, assert_picture,
-    command_row, command_row_min_width, crop_toolbar, flyout, markup_toolbar, menu_keys,
-    paint_canvas_faded, paint_command_row, paint_crop_with, paint_flyout, paint_picture_edge_faded,
+    Backend, Bar, ControlId, ControlState, CropLook, FlyoutKind, Motion, Painter, RecordAction,
+    Renderer, TextTools, ToolbarKind, assert_picture, command_row, command_row_min_width,
+    crop_toolbar, flyout, markup_toolbar, paint_canvas_faded, paint_command_row, paint_crop_with,
+    paint_flyout, paint_picture_edge_faded,
 };
 
 fn editor_bar(scale: u32) -> Bar {
@@ -287,31 +287,6 @@ fn stripes() -> Bitmap {
     stripes
 }
 
-/// Paints what the editor shows under its panels at 150 %, as its window paints it for
-/// their acrylic: Mica (a flat colour here), the canvas and the picture high in it, so the
-/// toast lies over it; `mark` (if any) a red square drawn on it, as an edit.
-/// The window is as wide as `canvas` and ends at its bottom edge.
-fn editor_canvas_in(
-    p: &mut snip_render::Painter<'_>,
-    image: &snip_render::Image,
-    dark: bool,
-    mark: Option<Rect>,
-    canvas: Rect,
-) {
-    let picture = rect(315, 96, 765, 321);
-    p.clear(mica(dark));
-    paint_canvas_faded(p, canvas, picture, 1.0, dark, 150);
-    p.bitmap(
-        image,
-        rect(0, 0, 300, 150),
-        snip_geometry::RectF::from(picture),
-    );
-    paint_picture_edge_faded(p, picture, 1.0, 150);
-    if let Some(m) = mark {
-        p.fill_rect(snip_geometry::RectF::from(m), [0x30, 0x30, 0xe0, 0xff]);
-    }
-}
-
 /// The editor's toast saying `says`, `ms` after it appeared, under its command row at
 /// 150 %.
 fn editor_toast_at(
@@ -332,74 +307,7 @@ fn editor_toast_at(
     snip_render::bar_toast(anchor, message, text, CANVAS_150, 150, since, None, true)
 }
 
-/// The picture under the editor's acrylic is fixed throughout a toast or picker sequence.
-fn under_panels(r: &Renderer, image: &Image, dark: bool, canvas: Rect) -> Image {
-    let mut scene = r
-        .offscreen(rect(0, 0, canvas.right, canvas.bottom).size())
-        .unwrap();
-    let mut p = scene.begin().unwrap();
-    editor_canvas_in(&mut p, image, dark, None, canvas);
-    p.finish().unwrap();
-    scene.as_image()
-}
-
-fn behind(image: &Image) -> Behind<'_> {
-    Behind {
-        image,
-        origin: snip_geometry::Point { x: 0, y: 0 },
-    }
-}
-
-/// The editor's client area at 150 % for the colour picker's pictures.
-const EDITOR_PICK_150: Size = Size { w: 1080, h: 540 };
-
 // ---------- Where flyouts open in small windows ----------
-
-/// Each flyout the command row's buttons open, with the button it hangs from.
-fn row_flyouts(row: &Bar) -> Vec<(FlyoutKind, Rect)> {
-    let at = |id| control_rect(row, id);
-    vec![
-        (FlyoutKind::Pen, at(ControlId::Pen)),
-        (FlyoutKind::Highlighter, at(ControlId::Highlighter)),
-        (FlyoutKind::Eraser, at(ControlId::Eraser)),
-        (
-            FlyoutKind::Shapes(snip_draw::ShapeKind::Rectangle),
-            at(ControlId::Shapes),
-        ),
-        (FlyoutKind::OutlineColors, at(ControlId::Shapes)),
-        (FlyoutKind::FillColors, at(ControlId::Shapes)),
-        (FlyoutKind::Blur, at(ControlId::Blur)),
-        (FlyoutKind::Zoom, at(ControlId::Zoom)),
-        (
-            FlyoutKind::More {
-                save: true,
-                pin: true,
-            },
-            at(ControlId::More),
-        ),
-        (
-            FlyoutKind::Redact {
-                emails: true,
-                phones: false,
-            },
-            at(ControlId::RedactOptions),
-        ),
-    ]
-}
-
-fn text_row(scale: u32, width: i32) -> Bar {
-    let bar = markup_toolbar(
-        ToolbarKind::Editor,
-        scale,
-        Tool::Pen,
-        &default_style(),
-        true,
-        false,
-        TextTools::On,
-        RecordAction::Hidden,
-    );
-    command_row(&bar, width)
-}
 
 /// The shared rule where a flyout cannot keep its margins: one about as wide as the window
 /// is centred in it; one wider starts at its left edge; one too tall for either side of its

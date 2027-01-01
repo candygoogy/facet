@@ -11,16 +11,13 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use snip_capture::Frozen;
 use snip_core::{App, Command, Options, TrayIcon, UiWindow};
-use snip_geometry::Bitmap;
-use snip_settings::{Edit, FirstRun};
+use snip_settings::Edit;
 use snip_win::{Journal, RegistryStore, Store, TrayCommand, Trigger};
-use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
+use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegDeleteKeyW, RegDeleteTreeW, RegOpenKeyExW,
 };
-use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 use windows::core::PCWSTR;
 
 /// A settings file and a data folder of their own for one test, under the target folder.
@@ -322,19 +319,6 @@ fn quit_keeps_windows_settings_changed() {
     drop(app);
     assert_eq!(store.read(KEY, VALUE).as_deref(), Some("0"));
     assert!(store.read(RUN, "Facet").is_some());
-}
-
-/// One grey picture per monitor.
-fn pictures(layout: &snip_geometry::Layout) -> Vec<Bitmap> {
-    layout
-        .monitors()
-        .iter()
-        .map(|m| {
-            let mut b = Bitmap::new(m.bounds.size());
-            b.bgra.fill(0x80);
-            b
-        })
-        .collect()
 }
 
 /// A tray factory that makes no icon: it counts the icons made and removed, keeps the

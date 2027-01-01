@@ -228,19 +228,3 @@ impl RenderOnce for DelayDial {
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn reset_cache() {
-        DIAL_CACHE.with(|cell| *cell.borrow_mut() = DialCache::new());
-    }
-
-    fn cache_lengths() -> (usize, usize) {
-        DIAL_CACHE.with(|cell| {
-            let c = cell.borrow();
-            (c.rings.len(), c.inners.len())
-        })
-    }
-}
