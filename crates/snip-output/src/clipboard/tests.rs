@@ -679,7 +679,7 @@ fn a_picture_that_never_comes_wakes_the_copy_waiting_for_it() {
         assert!(!wait.timed_out(), "the copy waits for its whole time");
         drop(state);
     });
-    assert!(receiver.recv_timeout(Duration::ZERO).is_none());
+    assert!(receiver.is_closed(), "the copy goes back to waiting");
 }
 
 /// A block whose rows were written straight (bottom-up, as a read back writes them) is

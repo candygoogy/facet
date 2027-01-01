@@ -647,6 +647,8 @@ mod tests {
     fn removing_one_object_of_a_group_leaves_the_others() {
         let mut d = doc();
         let group = d.add_many([dot(1.0, 1.0), dot(2.0, 1.0), dot(3.0, 1.0)]);
+        assert_eq!(ids(&d), group);
+        assert!(group[0] != group[1] && group[1] != group[2] && group[0] != group[2]);
         assert!(d.remove(group[1]));
         assert_eq!(ids(&d), [group[0], group[2]]);
         let left: Vec<_> = d.objects().map(|(_, o)| o.clone()).collect();

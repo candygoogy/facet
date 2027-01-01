@@ -316,6 +316,7 @@ mod tests {
         write(&s, b"....");
         assert_eq!(seek(&s, 4, STREAM_SEEK_SET), 4);
         write(&s, b"ABCD");
+        assert_eq!(seek(&s, 0, STREAM_SEEK_CUR), 8);
         assert_eq!(seek(&s, 0, STREAM_SEEK_END), 8);
         assert!(!path.exists(), "no file before it is attached");
         handle.attach(&path).unwrap();
