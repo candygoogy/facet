@@ -1,6 +1,6 @@
 //! Placing bars and buttons. Pure.
 
-use snip_geometry::{Point, Rect, Size, dip_to_px};
+use snip_geometry::{Monitor, Point, Rect, Size, dip_to_px};
 
 use super::{Control, ControlId, Menu};
 
@@ -58,6 +58,26 @@ impl Metrics {
 pub(crate) struct Group {
     pub(crate) controls: Vec<(Control, f32)>,
     pub(crate) track: bool,
+}
+
+pub(super) fn group(controls: Vec<(Control, f32)>) -> Group {
+    Group {
+        controls,
+        track: false,
+    }
+}
+
+pub(super) fn one_button(button: Control) -> Group {
+    group(vec![(button, BUTTON_DIP)])
+}
+
+pub(super) fn top_row(groups: Vec<Group>, monitor: &Monitor) -> (Rect, Vec<Control>) {
+    const TOP_DIP: f32 = 16.0;
+    let b = monitor.bounds;
+    let scale = monitor.scale_percent;
+    let centre_x = b.left + (b.right - b.left) / 2;
+    let top = b.top + dip_to_px(TOP_DIP, scale);
+    row(groups, scale, centre_x, top)
 }
 
 /// Lays out `groups` of controls in a bar centred horizontally on `centre_x` with its top

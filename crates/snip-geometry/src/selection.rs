@@ -1,5 +1,6 @@
 //! The selection state machine: what the pointer and keys do while the overlay is open.
 
+use crate::rect::{clamp_axis, saturate};
 use crate::{ClosedPath, FreeformPath, Layout, Point, Rect};
 
 /// How a zone is chosen.
@@ -213,10 +214,7 @@ impl Selection {
     /// The handle being dragged while the selected rectangle is resized or moved
     /// ([`Handle::Body`]); `None` otherwise.
     pub fn adjusting(&self) -> Option<Handle> {
-        match self.phase {
-            Phase::Adjusting { handle, .. } => Some(handle),
-            _ => None,
-        }
+        self.adjusting_state().map(|(handle, ..)| handle)
     }
 
     /// The handle being dragged, the press origin, and the original rectangle before the
@@ -611,13 +609,11 @@ impl Selection {
         );
         let left = i64::from(m.left) + (i64::from(m.width()) - w) / 2;
         let top = i64::from(m.top) + (i64::from(m.height()) - h) / 2;
-        let clamp_i32 =
-            |v: i64| i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX });
         let rect = Rect {
-            left: clamp_i32(left),
-            top: clamp_i32(top),
-            right: clamp_i32(left + w),
-            bottom: clamp_i32(top + h),
+            left: saturate(left),
+            top: saturate(top),
+            right: saturate(left + w),
+            bottom: saturate(top + h),
         }
         .clamp_to(&vb);
         self.revision += 1;
@@ -1033,16 +1029,18 @@ impl Selection {
 /// Moves `rect` by `(dx, dy)` and clamps it inside `bounds` in `i64`, preserving its size
 /// even when `dx` or `dy` would saturate `i32` addition.
 fn move_clamped(rect: Rect, dx: i32, dy: i32, bounds: Rect) -> Rect {
-    let span = |start: i32, end: i32| if end > start { end.abs_diff(start) } else { 0 };
-    let clamp_i32 = |v: i64| i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX });
-    let axis = |start: i32, len: u32, delta: i32, min: i32, max: i32| -> (i32, i32) {
-        let len = i64::from(len).min(i64::from(span(min, max)));
-        let latest = (i64::from(max) - len).max(i64::from(min));
-        let new_start = (i64::from(start) + i64::from(delta)).clamp(i64::from(min), latest);
-        (clamp_i32(new_start), clamp_i32(new_start + len))
-    };
-    let (left, right) = axis(rect.left, rect.width(), dx, bounds.left, bounds.right);
-    let (top, bottom) = axis(rect.top, rect.height(), dy, bounds.top, bounds.bottom);
+    let (left, right) = clamp_axis(
+        i64::from(rect.left) + i64::from(dx),
+        rect.width(),
+        bounds.left,
+        bounds.right,
+    );
+    let (top, bottom) = clamp_axis(
+        i64::from(rect.top) + i64::from(dy),
+        rect.height(),
+        bounds.top,
+        bounds.bottom,
+    );
     Rect {
         left,
         top,

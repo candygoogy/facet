@@ -181,7 +181,9 @@ pub(super) fn page(model: &Entity<Model>, cx: &mut App) -> Vec<AnyElement> {
                 .kind(ButtonKind::Hyperlink)
                 .label("View licences")
                 .setting_selector("about.licences")
-                .on_click(move |_, _, cx| open_licences(&model, cx)),
+                .on_click(move |_, _, cx| {
+                    open_path(&model, cx, licences, |m| &mut m.licences_note)
+                }),
         )
     };
     let logs = {
@@ -195,7 +197,9 @@ pub(super) fn page(model: &Entity<Model>, cx: &mut App) -> Vec<AnyElement> {
                     .kind(ButtonKind::Hyperlink)
                     .label("Open log folder")
                     .setting_selector("about.logs")
-                    .on_click(move |_, _, cx| open_logs(&model, cx)),
+                    .on_click(move |_, _, cx| {
+                        open_path(&model, cx, logs_dir, |m| &mut m.logs_note)
+                    }),
             )
     };
     vec![
@@ -230,62 +234,42 @@ fn copy_version(model: &Entity<Model>, cx: &mut App) {
 }
 
 /// Core's log folder: the data folder's `logs`.
-fn logs_dir() -> Option<PathBuf> {
-    data_dir().map(|d| d.join("logs"))
+fn logs_dir() -> Result<PathBuf, SharedString> {
+    match data_dir().map(|d| d.join("logs")) {
+        Some(dir) if dir.is_dir() => Ok(dir),
+        Some(_) => Err("No logs yet".into()),
+        None => Err("The log folder is unknown".into()),
+    }
 }
 
-fn open_logs(model: &Entity<Model>, cx: &mut App) {
+fn licences() -> Result<PathBuf, SharedString> {
+    let file = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join(LICENCES_FILE)));
+    match file {
+        Some(file) if file.is_file() => Ok(file),
+        _ => Err(format!("{LICENCES_FILE} isn\u{2019}t beside facet-ui.exe").into()),
+    }
+}
+
+fn open_path(
+    model: &Entity<Model>,
+    cx: &mut App,
+    find: fn() -> Result<PathBuf, SharedString>,
+    note: fn(&mut Model) -> &mut Option<SharedString>,
+) {
     let model = model.downgrade();
     cx.spawn(async move |cx| {
-        let dir = cx
-            .background_executor()
-            .spawn(async {
-                match logs_dir() {
-                    Some(dir) if dir.is_dir() => Ok(dir),
-                    Some(_) => Err("No logs yet"),
-                    None => Err("The log folder is unknown"),
-                }
-            })
-            .await;
-        let note = match dir {
-            Ok(dir) => {
-                cx.update(|cx| cx.open_with_system(&dir));
+        let path = cx.background_executor().spawn(async move { find() }).await;
+        let message = match path {
+            Ok(path) => {
+                cx.update(|cx| cx.open_with_system(&path));
                 None
             }
             Err(msg) => Some(msg),
         };
         let _ = model.update(cx, |m, cx| {
-            m.logs_note = note.map(SharedString::from);
-            cx.notify();
-        });
-    })
-    .detach();
-}
-
-fn open_licences(model: &Entity<Model>, cx: &mut App) {
-    let model = model.downgrade();
-    cx.spawn(async move |cx| {
-        let file = cx
-            .background_executor()
-            .spawn(async {
-                let file = std::env::current_exe()
-                    .ok()
-                    .and_then(|exe| Some(exe.parent()?.join(LICENCES_FILE)));
-                match file {
-                    Some(file) if file.is_file() => Ok(file),
-                    _ => Err(format!("{LICENCES_FILE} isn\u{2019}t beside facet-ui.exe")),
-                }
-            })
-            .await;
-        let note = match file {
-            Ok(file) => {
-                cx.update(|cx| cx.open_with_system(&file));
-                None
-            }
-            Err(msg) => Some(msg),
-        };
-        let _ = model.update(cx, |m, cx| {
-            m.licences_note = note.map(SharedString::from);
+            *note(m) = message;
             cx.notify();
         });
     })

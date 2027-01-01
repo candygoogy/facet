@@ -48,7 +48,7 @@ impl Mark {
             .map(|(x, y)| PointF { x, y });
         // It is outside when there is a gap along the normal of one of its sides.
         let next = corners.iter().cycle().skip(1);
-        touch(&self.area(), r)
+        self.area().overlaps(r)
             && corners.iter().zip(next).all(|(p, q)| {
                 let (nx, ny) = (p.y - q.y, q.x - p.x);
                 let along = |c: PointF| c.x * nx + c.y * ny;
@@ -119,11 +119,11 @@ impl Ink {
     pub fn over(doc: &Document, area: RectF) -> Ink {
         let mut marks = Vec::new();
         for (_, o) in doc.objects() {
-            if !solid_line(o) || !touch(&bounds(o), &area) {
+            if !solid_line(o) || !bounds(o).overlaps(&area) {
                 continue;
             }
             let mut add = |mark: Mark| {
-                if touch(&mark.area(), &area) {
+                if mark.area().overlaps(&area) {
                     marks.push(mark);
                 }
             };
@@ -193,7 +193,7 @@ impl Ink {
             .iter()
             .zip(self.marks.chunks(RUN))
             .any(|(run, marks)| {
-                touch(run, area) && marks.iter().any(|m| counts(m) && m.reaches(area))
+                run.overlaps(area) && marks.iter().any(|m| counts(m) && m.reaches(area))
             })
     }
 
@@ -203,12 +203,12 @@ impl Ink {
         // Column, and from where to where.
         let mut parts: Vec<(usize, f32, f32)> = Vec::new();
         for (run, marks) in self.runs.iter().zip(self.marks.chunks(RUN)) {
-            if !touch(run, &area) {
+            if !run.overlaps(&area) {
                 continue;
             }
             for mark in marks {
                 let m = mark.area();
-                if !touch(&m, &area) {
+                if !m.overlaps(&area) {
                     continue;
                 }
                 // A negative number becomes 0.
@@ -239,11 +239,6 @@ impl Ink {
     }
 }
 
-/// Whether the two areas share more than an edge.
-fn touch(a: &RectF, b: &RectF) -> bool {
-    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
-}
-
 /// The lines of a stroke `2 * reach` wide through `points`, as `snip-render` paints it: chunk
 /// by chunk, each a curve from the middle of one segment to the middle of the next with the
 /// point between as its control, its first and last half-segments straight.
@@ -256,7 +251,7 @@ fn stroke(points: &[PointF], reach: f32, area: &RectF, add: &mut impl FnMut(Mark
         let end = (start + INK_CHUNK).min(points.len() - 1);
         let chunk = &points[start..=end];
         start = end;
-        if !touch(&around(chunk.iter().copied()).grow(reach), area) {
+        if !around(chunk.iter().copied()).grow(reach).overlaps(area) {
             continue;
         }
         let mut at = chunk[0];

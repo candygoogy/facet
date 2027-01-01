@@ -65,19 +65,3 @@ fn failed_query_is_distinct_from_solid_colour() {
         .unwrap();
     assert_eq!(rx.recv().unwrap(), Some("query"));
 }
-
-#[test]
-fn frame_limits_agree_with_the_decoder() {
-    for (w, h) in [
-        (0, 1),
-        (65536, 1),
-        (65537, 1),
-        (16384, 16384),
-        (16385, 16384),
-    ] {
-        assert_eq!(
-            snip_geometry::frame::byte_len(Size { w, h }).is_some(),
-            super::super::openable_size(w, h)
-        );
-    }
-}

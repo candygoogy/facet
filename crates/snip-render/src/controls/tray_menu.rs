@@ -27,8 +27,8 @@ use super::ControlState;
 use super::flyout::{slider_parts, thumb_centre_px};
 use super::looks::thumb_centre_dip;
 use super::paint::{
-    SWITCH_TRACK_DIP, SwitchLook, acrylic_layers, fade, glyph, mix as mix_premultiplied,
-    paint_keycaps, paint_slider, paint_switch, theme,
+    SWITCH_TRACK_DIP, SwitchLook, acrylic_layers, blend as mix, fade, glyph,
+    mix as mix_premultiplied, paint_keycaps, paint_slider, paint_switch, theme,
 };
 use super::slider::Slider;
 use crate::controls::preview::Surface;
@@ -734,12 +734,7 @@ pub fn paint_tray_menu(p: &mut Painter<'_>, view: &TrayMenuView<'_>) {
     let t = theme(view.dark);
     let scale = m.scale_percent;
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
-    let whole = RectF {
-        left: 0.0,
-        top: 0.0,
-        right: m.size.w as f32,
-        bottom: m.size.h as f32,
-    };
+    let whole = RectF::from(m.size);
     let radius = px(RADIUS);
     let contrast = super::paint::contrast_surface(p, whole, radius, scale);
     match view.surface {
@@ -988,14 +983,6 @@ fn paint_opacity(p: &mut Painter<'_>, view: &TrayMenuView<'_>, r: RectF, ink: [u
     };
     let percent = m.content.pin_opacity.unwrap_or(100);
     p.text(&format!("{percent}%"), value, &style, ink);
-}
-
-/// `a` to `b` by `t`, each channel.
-fn mix(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
-    let t = t.clamp(0.0, 1.0);
-    std::array::from_fn(|i| {
-        (f32::from(a[i]) + (f32::from(b[i]) - f32::from(a[i])) * t).round() as u8
-    })
 }
 
 #[cfg(test)]

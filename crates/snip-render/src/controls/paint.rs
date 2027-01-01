@@ -294,15 +294,26 @@ pub(crate) fn panel(
     p: &mut Painter<'_>,
     rest: Rect,
     scale: u32,
-    dark: bool,
+    t: &Theme,
     radius_dip: f32,
     backdrop: &Backdrop,
     under: Option<&Under<'_>>,
 ) {
-    let t = theme(dark);
     let r = RectF::from(rest);
     let radius = dip_to_px(radius_dip, scale) as f32;
     p.soft_shadow(backdrop, r, radius, &shadow_layers(t.shadow, scale), 1.0);
+    panel_face(p, r, radius, rest, t, scale, under);
+}
+
+fn panel_face(
+    p: &mut Painter<'_>,
+    r: RectF,
+    radius: f32,
+    rest: Rect,
+    t: &Theme,
+    scale: u32,
+    under: Option<&Under<'_>>,
+) {
     let sigma = t.acrylic.blur_dip * scale as f32 / 100.0;
     let acrylic = under.is_some_and(|u| p.acrylic(u, r, radius, rest, &t.acrylic, sigma));
     if !acrylic {
@@ -406,6 +417,15 @@ pub(crate) fn shadow_layers<const N: usize>(dips: [ShadowDip; N], scale: u32) ->
 pub(crate) fn glyph(p: &mut Painter<'_>, c: char, r: RectF, style: &TextStyle, color: [u8; 4]) {
     let mut buf = [0u8; 4];
     p.text(c.encode_utf8(&mut buf), r, style, color);
+}
+
+/// `a` turning into `b` at `k` (0.0 to 1.0), channel by channel.
+pub(super) fn blend(a: [u8; 4], b: [u8; 4], k: f32) -> [u8; 4] {
+    let k = k.clamp(0.0, 1.0);
+    std::array::from_fn(|i| {
+        let (x, y) = (f32::from(a[i]), f32::from(b[i]));
+        (x + (y - x) * k).round() as u8
+    })
 }
 
 /// `a` turning into `b` at `t` (0.0 to 1.0), mixed with premultiplied alpha so a colour
@@ -592,6 +612,10 @@ pub(crate) fn labelled_fill(cell: RectF, scale: u32) -> RectF {
     cell.grow(-(dip_to_px(LABELLED_INSET_DIP, scale) as f32))
 }
 
+fn button_label_style(scale: u32) -> TextStyle {
+    TextStyle::ui(dip_to_px(LABEL_DIP, scale) as f32, 400, TextAlign::Start)
+}
+
 /// A labelled button's insides in `r` (Start, Stop) at `scale`: `icon` and `label` centred
 /// together, [`START_GAP_DIP`] apart, in `ink`.
 pub(crate) fn paint_labelled_insides(
@@ -609,12 +633,7 @@ pub(crate) fn paint_labelled_insides(
         weight: 400,
         align: TextAlign::Center,
     };
-    let label_style = TextStyle {
-        family: UI_FONT,
-        size: px(LABEL_DIP),
-        weight: 400,
-        align: TextAlign::Start,
-    };
+    let label_style = button_label_style(scale);
     let (icon_w, gap) = (px(ICON_DIP), px(START_GAP_DIP));
     let label_w = p.text_width(label, &label_style).ceil();
     let left = (((r.left + r.right) - (icon_w + gap + label_w)) / 2.0).round();
@@ -673,13 +692,7 @@ pub fn paint_bar_with(
     backdrop: &Backdrop,
     behind: Option<Behind<'_>>,
 ) {
-    let under = behind.map(|b| Under {
-        image: b.image,
-        origin: b.origin,
-        backdrop,
-        dim: 0.0,
-        hole: &[],
-    });
+    let under = behind.map(|b| b.under(backdrop));
     paint_main_bar(
         p,
         bar,
@@ -701,6 +714,18 @@ pub fn bar_appearing(
     e: Option<Entrance>,
     paint: impl FnOnce(&mut Painter<'_>),
 ) {
+    bar_appearing_within(p, None, scale_percent, e, paint)
+}
+
+/// Like [`bar_appearing`], bounding the opacity layer to `bounds` (the bar's panel and
+/// shadow/menu reach) so Direct2D allocates a panel-sized layer instead of a full-target one.
+pub(crate) fn bar_appearing_within(
+    p: &mut Painter<'_>,
+    bounds: Option<RectF>,
+    scale_percent: u32,
+    e: Option<Entrance>,
+    paint: impl FnOnce(&mut Painter<'_>),
+) {
     match e {
         None => paint(p),
         Some(e) if e.opacity <= 0.0 => {}
@@ -712,33 +737,8 @@ pub fn bar_appearing(
                 p.translate(0.0, dy, paint);
             } else {
                 p.translate(0.0, dy, |p| {
-                    let bounds = RectF::from(p.area_shown().unwrap_or_default());
-                    p.opacity_within(bounds, e.opacity.clamp(0.0, 1.0), paint);
-                });
-            }
-        }
-    }
-}
-
-/// Like [`bar_appearing`], bounding the opacity layer to `bounds` (the bar's panel and
-/// shadow/menu reach) so Direct2D allocates a panel-sized layer instead of a full-target one.
-fn bar_appearing_within(
-    p: &mut Painter<'_>,
-    bounds: RectF,
-    scale_percent: u32,
-    e: Option<Entrance>,
-    paint: impl FnOnce(&mut Painter<'_>),
-) {
-    match e {
-        None => paint(p),
-        Some(e) if e.opacity <= 0.0 => {}
-        Some(e) => {
-            let slide = dip_to_px(TOOLBAR_SLIDE_DIP, scale_percent) as f32;
-            let dy = -((1.0 - e.slide.clamp(0.0, 1.0)) * slide).round();
-            if e.opacity >= 1.0 {
-                p.translate(0.0, dy, paint);
-            } else {
-                p.translate(0.0, dy, |p| {
+                    let bounds =
+                        bounds.unwrap_or_else(|| RectF::from(p.area_shown().unwrap_or_default()));
                     p.opacity_within(bounds, e.opacity.clamp(0.0, 1.0), paint);
                 });
             }
@@ -751,29 +751,14 @@ fn bar_layer_bounds(bar: &Bar, motion: &Motion) -> RectF {
     let mut r = RectF::from(bar.rect);
     if let Some(morph) = motion.bar_morph.as_ref().filter(|mo| mo.of(bar)) {
         let p = morph.panel(bar);
-        r = RectF {
-            left: r.left.min(p.left),
-            top: r.top.min(p.top),
-            right: r.right.max(p.right),
-            bottom: r.bottom.max(p.bottom),
-        };
+        r = r.union(&p);
     }
     if bar.menu.open {
         let m = RectF::from(bar.menu.rect);
-        r = RectF {
-            left: r.left.min(m.left),
-            top: r.top.min(m.top),
-            right: r.right.max(m.right),
-            bottom: r.bottom.max(m.bottom),
-        };
+        r = r.union(&m);
     } else if let Some((ghost, _)) = &motion.menu_ghost {
         let m = RectF::from(ghost.rect);
-        r = RectF {
-            left: r.left.min(m.left),
-            top: r.top.min(m.top),
-            right: r.right.max(m.right),
-            bottom: r.bottom.max(m.bottom),
-        };
+        r = r.union(&m);
     }
     r.grow(dip_to_px(PANEL_LAYER_REACH_DIP, bar.scale_percent) as f32)
 }
@@ -794,7 +779,7 @@ pub(crate) fn paint_main_bar(
 ) {
     if let Some((ghost, e)) = &motion.bar_ghost {
         let bounds = bar_layer_bounds(ghost, &Motion::SETTLED);
-        bar_appearing_within(p, bounds, ghost.scale_percent, Some(*e), |p| {
+        bar_appearing_within(p, Some(bounds), ghost.scale_percent, Some(*e), |p| {
             paint_bar_moving(
                 p,
                 ghost,
@@ -811,9 +796,15 @@ pub(crate) fn paint_main_bar(
         return;
     }
     let bounds = bar_layer_bounds(bar, motion);
-    bar_appearing_within(p, bounds, bar.scale_percent, motion.bar_entrance, |p| {
-        paint_bar_moving(p, bar, dark, accent, focus, motion, backdrop, under);
-    });
+    bar_appearing_within(
+        p,
+        Some(bounds),
+        bar.scale_percent,
+        motion.bar_entrance,
+        |p| {
+            paint_bar_moving(p, bar, dark, accent, focus, motion, backdrop, under);
+        },
+    );
 }
 
 /// [`paint_bar`] at a moment of `motion`: the menu revealed from its top while it opens,
@@ -832,18 +823,16 @@ pub(crate) fn paint_bar_moving(
     under: Option<&Under<'_>>,
 ) {
     Painting {
-        bar,
-        t: theme(dark),
-        dark,
-        accent: crate::contrast::accent(accent),
         focus,
         motion,
-        backdrop,
         under,
-        with_panel: true,
-        clusters_only: false,
-        glyph_fade: None,
-        mark_reach: None,
+        ..Painting::new(
+            bar,
+            theme(dark),
+            dark,
+            crate::contrast::accent(accent),
+            backdrop,
+        )
     }
     .paint(p);
 }
@@ -861,18 +850,17 @@ pub fn paint_command_row(
 ) {
     let backdrop = Backdrop::new(0.0);
     Painting {
-        bar,
-        t: theme(dark),
-        dark,
-        accent: crate::contrast::accent(accent),
         focus,
         motion,
-        backdrop: &backdrop,
-        under: None,
         with_panel: false,
         clusters_only: true,
-        glyph_fade: None,
-        mark_reach: None,
+        ..Painting::new(
+            bar,
+            theme(dark),
+            dark,
+            crate::contrast::accent(accent),
+            &backdrop,
+        )
     }
     .paint(p);
 }
@@ -900,23 +888,34 @@ pub(crate) struct Insides<'a> {
 }
 
 impl<'a> Insides<'a> {
+    pub(super) fn settled(dark: bool, accent: [u8; 4]) -> Self {
+        Self {
+            dark,
+            accent,
+            focus: None,
+            motion: Motion::settled(),
+            glyph_fade: None,
+            mark_reach: None,
+        }
+    }
+
     fn painting<'v>(&self, bar: &'v Bar, backdrop: &'v Backdrop) -> Painting<'v>
     where
         'a: 'v,
     {
         Painting {
-            bar,
-            t: theme(self.dark),
-            dark: self.dark,
-            accent: crate::contrast::accent(self.accent),
             focus: self.focus,
             motion: self.motion,
-            backdrop,
-            under: None,
             with_panel: false,
-            clusters_only: false,
             glyph_fade: self.glyph_fade,
             mark_reach: self.mark_reach,
+            ..Painting::new(
+                bar,
+                theme(self.dark),
+                self.dark,
+                crate::contrast::accent(self.accent),
+                backdrop,
+            )
         }
     }
 }
@@ -939,13 +938,10 @@ pub(crate) fn paint_bar_button(p: &mut Painter<'_>, bar: &Bar, id: ControlId, lo
     painting.button(p, c, &painting.icon_style());
 }
 
-/// The mark under switched-on button `button` at `scale_percent`: [`MARK_DIP`]'s 12 by 3
-/// DIPs, 3 DIPs from the bottom, centred; `reach` (0.0 to 1.0) widens it on both sides
-/// towards [`MARK_REACH_DIP`].
-pub(crate) fn mark_rect(button: RectF, reach: f32, scale_percent: u32) -> RectF {
+fn mark_rect(button: RectF, reach: f32, scale_percent: u32, narrow: f32, wide: f32) -> RectF {
     let px = |dip: f32| dip_to_px(dip, scale_percent) as f32;
-    let (rest, h, from_bottom) = (px(MARK_DIP.0), px(MARK_DIP.1), px(MARK_DIP.2));
-    let w = rest + reach.clamp(0.0, 1.0) * (px(MARK_REACH_DIP) - rest);
+    let (rest, h, from_bottom) = (px(narrow), px(MARK_DIP.1), px(MARK_DIP.2));
+    let w = rest + reach * (px(wide) - rest);
     let centre = ((button.left + button.right) / 2.0).round();
     RectF {
         left: centre - w / 2.0,
@@ -1016,18 +1012,14 @@ fn paint_morph_panel(
         to.rect
     };
     let painter = Painting {
-        bar: to,
-        t: theme(dark),
-        dark,
-        accent: crate::contrast::accent(accent),
-        focus: None,
-        motion: &Motion::SETTLED,
-        backdrop,
         under,
-        with_panel: true,
-        clusters_only: false,
-        glyph_fade: None,
-        mark_reach: None,
+        ..Painting::new(
+            to,
+            theme(dark),
+            dark,
+            crate::contrast::accent(accent),
+            backdrop,
+        )
     };
     painter.morphing_panel(p, panel, wide, (wide_bar.width(), wide_bar.height()));
     painter.px(SHADOW_REACH_DIP)
@@ -1055,7 +1047,7 @@ fn paint_faded_bar(
     });
 }
 
-fn morph_alphas(t: f32) -> (f32, f32) {
+pub(super) fn morph_alphas(t: f32) -> (f32, f32) {
     let t = t.clamp(0.0, 1.0);
     (
         (1.0 - t * 2.1).clamp(0.0, 1.0),
@@ -1103,14 +1095,7 @@ pub(crate) fn paint_record_morph(
         let to_dx = panel.right - to.rect.right as f32;
         let to_dy = panel.top - to.rect.top as f32;
 
-        let from_look = Insides {
-            dark,
-            accent,
-            focus: None,
-            motion: &Motion::SETTLED,
-            glyph_fade: None,
-            mark_reach: None,
-        };
+        let from_look = Insides::settled(dark, accent);
 
         paint_faded_bar(
             p,
@@ -1160,14 +1145,7 @@ pub(crate) fn paint_strip_morph(
     let to_dx = (panel_cx - to_cx).round();
     let to_dy = panel.top - to.rect.top as f32;
 
-    let look = Insides {
-        dark,
-        accent,
-        focus: None,
-        motion: &Motion::SETTLED,
-        glyph_fade: None,
-        mark_reach: None,
-    };
+    let look = Insides::settled(dark, accent);
 
     p.clip(panel, |p| {
         paint_faded_bar(
@@ -1207,6 +1185,31 @@ struct Painting<'v> {
     mark_reach: Option<(ControlId, f32)>,
 }
 
+impl<'v> Painting<'v> {
+    fn new(
+        bar: &'v Bar,
+        t: &'v Theme,
+        dark: bool,
+        accent: [u8; 4],
+        backdrop: &'v Backdrop,
+    ) -> Self {
+        Self {
+            bar,
+            t,
+            dark,
+            accent,
+            focus: None,
+            motion: Motion::settled(),
+            backdrop,
+            under: None,
+            with_panel: true,
+            clusters_only: false,
+            glyph_fade: None,
+            mark_reach: None,
+        }
+    }
+}
+
 impl Painting<'_> {
     fn px(&self, dip: f32) -> f32 {
         dip_to_px(dip, self.bar.scale_percent) as f32
@@ -1215,26 +1218,15 @@ impl Painting<'_> {
     /// An acrylic panel (opaque without `under`): its shadow, its fill and its inner
     /// edge.
     fn panel(&self, p: &mut Painter<'_>, rest: Rect) {
-        let t = self.t;
-        let scale = self.bar.scale_percent;
-        let r = RectF::from(rest);
-        let radius = self.px(BAR_RADIUS_DIP);
-        p.soft_shadow(
+        panel(
+            p,
+            rest,
+            self.bar.scale_percent,
+            self.t,
+            BAR_RADIUS_DIP,
             self.backdrop,
-            r,
-            radius,
-            &shadow_layers(t.shadow, scale),
-            1.0,
+            self.under,
         );
-        let sigma = t.acrylic.blur_dip * scale as f32 / 100.0;
-        let acrylic = self
-            .under
-            .is_some_and(|u| p.acrylic(u, r, radius, rest, &t.acrylic, sigma));
-        if !acrylic {
-            p.fill_round_rect(r, radius, t.solid);
-        }
-        let w = edge_px(t, scale);
-        p.stroke_round_rect(r.grow(-w / 2.0), radius - w / 2.0, w, t.stroke);
     }
 
     fn paint(&self, p: &mut Painter<'_>) {
@@ -1265,12 +1257,7 @@ impl Painting<'_> {
             p.fill_rect(line, t.divider);
         }
 
-        let icon_style = TextStyle {
-            family: ICON_FONT,
-            size: self.px(ICON_DIP),
-            weight: 400,
-            align: TextAlign::Center,
-        };
+        let icon_style = self.icon_style();
         for c in &bar.controls {
             self.button(p, c, &icon_style);
         }
@@ -1417,15 +1404,7 @@ impl Painting<'_> {
             };
             p.soft_shadow_sized(self.backdrop, whole, shadow_size, radius, &layers, 1.0);
         });
-        let sigma = t.acrylic.blur_dip * scale as f32 / 100.0;
-        let acrylic = self
-            .under
-            .is_some_and(|u| p.acrylic(u, r, radius, backdrop_area, &t.acrylic, sigma));
-        if !acrylic {
-            p.fill_round_rect(r, radius, t.solid);
-        }
-        let w = edge_px(t, scale);
-        p.stroke_round_rect(r.grow(-w / 2.0), radius - w / 2.0, w, t.stroke);
+        panel_face(p, r, radius, backdrop_area, t, scale, self.under);
     }
 
     /// The switch's raised look over `r`, `a` of it (0.0 to 1.0): its shadow, its fill,
@@ -1558,26 +1537,21 @@ impl Painting<'_> {
                 .motion
                 .ink_fade(c.id)
                 .map_or(color, |(old, k)| mix(old, color, k));
-            let (narrow, wide) = (self.px(10.0), self.px(16.0));
-            let (w, h, from_bottom) = (
-                narrow + (wide - narrow) * selected,
-                self.px(MARK_DIP.1),
-                self.px(MARK_DIP.2),
-            );
-            let centre = ((r.left + r.right) / 2.0).round();
-            let mark = RectF {
-                left: centre - w / 2.0,
-                top: r.bottom - from_bottom - h,
-                right: centre + w / 2.0,
-                bottom: r.bottom - from_bottom,
-            };
+            let mark = mark_rect(r, selected, self.bar.scale_percent, 10.0, 16.0);
+            let h = self.px(MARK_DIP.1);
             p.fill_round_rect(mark, h / 2.0, color);
         } else if shown.mark[3] > 0 {
             let reach = self
                 .mark_reach
                 .filter(|(id, _)| *id == c.id)
                 .map_or(0.0, |(_, k)| k);
-            let mark = mark_rect(r, reach, self.bar.scale_percent);
+            let mark = mark_rect(
+                r,
+                reach.clamp(0.0, 1.0),
+                self.bar.scale_percent,
+                MARK_DIP.0,
+                MARK_REACH_DIP,
+            );
             let h = mark.bottom - mark.top;
             p.fill_round_rect(mark, h / 2.0, shown.mark);
         }
@@ -1772,12 +1746,7 @@ impl Painting<'_> {
     ) {
         let t = self.t;
         let r = RectF::from(c.rect);
-        let label_style = TextStyle {
-            family: UI_FONT,
-            size: self.px(LABEL_DIP),
-            weight: 400,
-            align: TextAlign::Start,
-        };
+        let label_style = button_label_style(self.bar.scale_percent);
         let raise = self.px(ITEM_LABEL_RAISE_DIP);
         // An ink of each look, blending from the old look's as the button does.
         let blend = self.motion.blend(c.id);
@@ -1887,12 +1856,7 @@ impl Painting<'_> {
     fn menu(&self, p: &mut Painter<'_>, menu: &Menu, icon_style: &TextStyle) {
         let t = self.t;
         self.panel(p, menu.rect);
-        let label_style = TextStyle {
-            family: UI_FONT,
-            size: self.px(LABEL_DIP),
-            weight: 400,
-            align: TextAlign::Start,
-        };
+        let label_style = button_label_style(self.bar.scale_percent);
         let radius = self.px(BUTTON_RADIUS_DIP);
         for item in &menu.items {
             let r = RectF::from(item.rect);
@@ -2429,18 +2393,14 @@ fn accessibility_picker_uses_highlight_text_for_the_value_and_format() {
         let mut p = target.begin().unwrap();
         p.clear(palette.window);
         Painting {
-            bar: &bar,
-            t: &contrast_theme(palette),
-            dark: false,
-            accent: palette.highlight,
-            focus: None,
-            motion: &Motion::SETTLED,
-            backdrop: &backdrop,
-            under: None,
             with_panel: false,
-            clusters_only: false,
-            glyph_fade: None,
-            mark_reach: None,
+            ..Painting::new(
+                &bar,
+                &contrast_theme(palette),
+                false,
+                palette.highlight,
+                &backdrop,
+            )
         }
         .paint(&mut p);
         p.finish().unwrap();

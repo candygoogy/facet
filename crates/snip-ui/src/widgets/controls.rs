@@ -5,6 +5,7 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use super::scrollbar::lerp;
 use crate::theme::{Palette, RADIUS_CONTROL, TypeRamp as _, palette};
 use crate::widgets::DebugSelector;
 use crate::widgets::a11y::A11yExt as _;
@@ -121,10 +122,6 @@ pub(crate) fn keyed_focus(id: &ElementId, window: &mut Window, cx: &mut App) -> 
         })
         .read(cx)
         .clone()
-}
-
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
 }
 
 /// A link among words: accent text, underlined under the pointer, as wide as its words.
@@ -246,12 +243,14 @@ impl AnimF32 {
         self.start.is_none() && (self.to - target).abs() <= f32::EPSILON
     }
 
-    fn current_at(&self, duration: Duration, ease: fn(f32) -> f32, now: Instant) -> f32 {
+    fn current_at(&mut self, duration: Duration, ease: fn(f32) -> f32, now: Instant) -> f32 {
         let Some(start) = self.start else {
             return self.to;
         };
         let elapsed = now.saturating_duration_since(start);
         if elapsed >= duration || duration.is_zero() {
+            self.from = self.to;
+            self.start = None;
             return self.to;
         }
         let t = ease((elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0));
@@ -280,17 +279,7 @@ impl AnimF32 {
             self.start = Some(now);
             return (cur, true);
         }
-        if let Some(start) = self.start {
-            let elapsed = now.saturating_duration_since(start);
-            if elapsed >= duration || duration.is_zero() {
-                self.from = self.to;
-                self.start = None;
-                return (self.to, false);
-            }
-            let t = ease((elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0));
-            return (lerp(self.from, self.to, t), true);
-        }
-        (self.to, false)
+        (self.current_at(duration, ease, now), self.start.is_some())
     }
 }
 

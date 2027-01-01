@@ -262,7 +262,7 @@ fn centre_y(r: &RectF) -> f32 {
 }
 
 /// True when `a` and `b` overlap by more than half of the smaller.
-fn same_place(a: &RectF, b: &RectF) -> bool {
+pub(super) fn same_place(a: &RectF, b: &RectF) -> bool {
     let w = a.right.min(b.right) - a.left.max(b.left);
     let h = a.bottom.min(b.bottom) - a.top.max(b.top);
     let area = |r: &RectF| (r.right - r.left) * (r.bottom - r.top);

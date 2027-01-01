@@ -10,14 +10,12 @@ use std::sync::Arc;
 use snip_geometry::design::menu::COMMAND_WIDTH;
 use snip_geometry::{Mode, Monitor, Rect, dip_to_px};
 
+use super::layout::{BUTTON_DIP, Group, MENU_WIDTH_DIP, group, menu, menu_at, one_button, top_row};
 #[cfg(feature = "test-support")]
-use super::layout::place_toolbar;
-use super::layout::{BUTTON_DIP, Group, MENU_WIDTH_DIP, menu, menu_at, row};
+use super::layout::{place_toolbar, row};
 use super::magnifier::ColorFormat;
 use super::{Bar, CaptionCommand, Control, ControlId, ControlState, Menu, TextMenuItem, ToolKeys};
 
-/// Space between the top of the monitor and the bar, in DIPs.
-const TOP_DIP: f32 = 16.0;
 /// Width of the mode drop-down button (icon and chevron), in DIPs.
 pub(crate) const DROPDOWN_DIP: f32 = 56.0;
 /// Width of the non-interactive red-dot "Record" badge shown on the capture bar when
@@ -283,7 +281,7 @@ pub(crate) fn control(id: ControlId, state: ControlState) -> Control {
     }
 }
 
-fn checked_if(on: bool) -> ControlState {
+pub(super) fn checked_if(on: bool) -> ControlState {
     if on {
         ControlState::Checked
     } else {
@@ -327,10 +325,6 @@ pub fn capture_bar(
     .map(|id| control(id, normal_or_disabled(id)))
     .to_vec();
 
-    let group = |controls| Group {
-        controls,
-        track: false,
-    };
     let switch = Group {
         controls: if video_available {
             vec![
@@ -382,18 +376,11 @@ pub fn capture_bar(
         Vec::new()
     });
     let dropdown = group(vec![(mode_menu, DROPDOWN_DIP)]);
-    let close = group(vec![(close, BUTTON_DIP)]);
+    let close = one_button(close);
 
     let b = monitor.bounds;
     let scale = monitor.scale_percent;
-    let centre_x = b.left + (b.right - b.left) / 2;
-    let top = b.top + dip_to_px(TOP_DIP, scale);
-    let (rect, controls) = row(
-        vec![badge, dropdown, switch, tools, more, close],
-        scale,
-        centre_x,
-        top,
-    );
+    let (rect, controls) = top_row(vec![badge, dropdown, switch, tools, more, close], monitor);
     let more_menu = controls
         .iter()
         .find(|c| c.id == ControlId::MoreTools)
@@ -478,10 +465,6 @@ pub fn extractor_bar(
     words: bool,
     can_return: bool,
 ) -> Bar {
-    let group = |controls| Group {
-        controls,
-        track: false,
-    };
     let copy_all = if words {
         ControlState::Normal
     } else {
@@ -489,10 +472,7 @@ pub fn extractor_bar(
     };
     let mut groups = Vec::new();
     if can_return {
-        groups.push(group(vec![(
-            control(ControlId::Back, ControlState::Normal),
-            BUTTON_DIP,
-        )]));
+        groups.push(one_button(control(ControlId::Back, ControlState::Normal)));
     }
     groups.push(group(vec![
         (
@@ -511,25 +491,9 @@ pub fn extractor_bar(
         control(ControlId::CopyAllText, copy_all),
         BUTTON_DIP,
     )]));
-    groups.push(group(vec![(
-        control(ControlId::Close, ControlState::Normal),
-        BUTTON_DIP,
-    )]));
-    let b = monitor.bounds;
-    let scale = monitor.scale_percent;
-    let centre_x = b.left + (b.right - b.left) / 2;
-    let top = b.top + dip_to_px(TOP_DIP, scale);
-    let (rect, controls) = row(groups, scale, centre_x, top);
-    Bar {
-        rect,
-        menu: Menu::none(),
-        menu_aside: None,
-        controls,
-        scale_percent: scale,
-        mode: Mode::Rectangle,
-        ink: Vec::new(),
-        tool_keys: None,
-    }
+    groups.push(one_button(control(ControlId::Close, ControlState::Normal)));
+    let (rect, controls) = top_row(groups, monitor);
+    super::clip_bar::plain_bar(rect, controls, monitor.scale_percent)
 }
 
 /// Width of the colour value on the picker's bar (a swatch and the value's text), per
@@ -577,16 +541,9 @@ pub fn color_picker_bar_for(
     } else {
         ControlState::Normal
     };
-    let group = |controls| Group {
-        controls,
-        track: false,
-    };
     let mut groups = Vec::with_capacity(4);
     if can_return {
-        groups.push(group(vec![(
-            control(ControlId::Back, ControlState::Normal),
-            BUTTON_DIP,
-        )]));
+        groups.push(one_button(control(ControlId::Back, ControlState::Normal)));
     }
     groups.extend([
         group(vec![
@@ -600,16 +557,10 @@ pub fn color_picker_bar_for(
             control(ControlId::CopyOnClick, checked_if(copy_on_click)),
             BUTTON_DIP,
         )]),
-        group(vec![(
-            control(ControlId::Close, ControlState::Normal),
-            BUTTON_DIP,
-        )]),
+        one_button(control(ControlId::Close, ControlState::Normal)),
     ]);
-    let b = monitor.bounds;
     let scale = monitor.scale_percent;
-    let centre_x = b.left + (b.right - b.left) / 2;
-    let top = b.top + dip_to_px(TOP_DIP, scale);
-    let (rect, controls) = row(groups, scale, centre_x, top);
+    let (rect, controls) = top_row(groups, monitor);
     let items = [
         (ControlId::FormatHex, format == ColorFormat::Hex),
         (ControlId::FormatRgb, format == ColorFormat::Rgb),

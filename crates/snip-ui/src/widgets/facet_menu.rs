@@ -981,6 +981,10 @@ pub(crate) fn render_surface(
     let scrollable = content_h > MAX_LIST_H;
     let slot_keys = slot.clone();
     let slot_out = slot.clone();
+    let close_outside = move |_: &gpui::MouseDownEvent, window: &mut Window, cx: &mut App| {
+        slot_out.update(cx, |s, _| s.close());
+        window.refresh();
+    };
     let disabled: Vec<bool> = item_meta.iter().map(|(d, _, _)| *d).collect();
 
     let surface_stroke = match metrics {
@@ -1068,12 +1072,7 @@ pub(crate) fn render_surface(
     let body = if scrollable {
         div()
             .relative()
-            .when(!leaving, |this| {
-                this.on_mouse_down_out(move |_, window, cx| {
-                    slot_out.update(cx, |s, _| s.close());
-                    window.refresh();
-                })
-            })
+            .when(!leaving, |this| this.on_mouse_down_out(close_outside))
             .child(SmoothScroll::new(
                 ElementId::from((id.clone(), "scroll")),
                 &menu_scroll,
@@ -1085,13 +1084,8 @@ pub(crate) fn render_surface(
             ))
             .into_any_element()
     } else {
-        body.when(!leaving, |this| {
-            this.on_mouse_down_out(move |_, window, cx| {
-                slot_out.update(cx, |s, _| s.close());
-                window.refresh();
-            })
-        })
-        .into_any_element()
+        body.when(!leaving, |this| this.on_mouse_down_out(close_outside))
+            .into_any_element()
     };
 
     let surface = match opening {

@@ -10,7 +10,7 @@ use crate::theme::{TypeRamp as _, palette};
 use crate::widgets::DebugSelector;
 use crate::widgets::controls::{focus_ring, shows_focus};
 use crate::widgets::icon::{Tile, glyph};
-use crate::widgets::motion::{REVEAL, faded, hover_state, set_hover, settle, transition};
+use crate::widgets::motion::{REVEAL, faded, glide, hover_state, set_hover, transition};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, ClickEvent, ElementId, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
@@ -132,17 +132,12 @@ impl RenderOnce for NavItem {
         let hovered = *hover.read(cx);
         // The chosen item sits over `NavSelection`'s `p.subtle` card; hovering it adds a subtle
         // tint lift (skipped in High Contrast where `NavSelection` is already opaque highlight).
-        let rest_or_hover = match (selected, hovered) {
-            (false, false) => p.subtle_hover.opacity(0.0),
-            (false, true) => p.subtle_hover,
-            (true, false) => p.subtle_hover.opacity(0.0),
-            (true, true) => {
-                if p.high_contrast {
-                    p.subtle_hover.opacity(0.0)
-                } else {
-                    p.subtle_pressed
-                }
-            }
+        let rest_or_hover = if !hovered || (selected && p.high_contrast) {
+            p.subtle_hover.opacity(0.0)
+        } else if selected {
+            p.subtle_pressed
+        } else {
+            p.subtle_hover
         };
         let fill = faded(&self.id, "nav-fill", rest_or_hover, window, cx);
         let pressed_fill = p.subtle_pressed;
@@ -238,7 +233,7 @@ impl RenderOnce for NavSelection {
         let top: f32 = transition(
             ElementId::from("nav-selection-top"),
             item_top(self.index),
-            settle(PILL),
+            glide(PILL),
             window,
             cx,
         );
@@ -300,14 +295,14 @@ impl RenderOnce for NavPill {
         let top: f32 = transition(
             ElementId::from("nav-pill-top"),
             rest_top,
-            settle(top_span),
+            glide(top_span),
             window,
             cx,
         );
         let bot: f32 = transition(
             ElementId::from("nav-pill-bot"),
             rest_bot,
-            settle(bot_span),
+            glide(bot_span),
             window,
             cx,
         );

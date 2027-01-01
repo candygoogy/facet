@@ -96,14 +96,14 @@ fn reduction(area: Rect) -> u32 {
 
 fn set_dim(matrix: &ID2D1Effect, dim: f32) -> windows::core::Result<()> {
     let k = 1. - dim / 100.;
-    let values = [
+    let values: [f32; 20] = [
         k, 0., 0., 0., 0., k, 0., 0., 0., 0., k, 0., 0., 0., 0., 1., 0., 0., 0., 0.,
     ];
     set(
         matrix,
         D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0,
         D2D1_PROPERTY_TYPE_MATRIX_5X4,
-        &floats20(&values),
+        values.map(f32::to_ne_bytes).as_flattened(),
     )
 }
 
@@ -356,14 +356,10 @@ impl SpotlightLayer {
         } else {
             4
         };
-        let source = Rect {
-            left: core.left - margin,
-            top: core.top - margin,
-            right: core.right + margin,
-            bottom: core.bottom + margin,
-        }
-        .intersect(&self.crop)
-        .ok_or(E_UNEXPECTED)?;
+        let source = core
+            .grow(margin)
+            .intersect(&self.crop)
+            .ok_or(E_UNEXPECTED)?;
         let origin = Point {
             x: source.left,
             y: source.top,
@@ -606,29 +602,7 @@ impl SpotlightLayer {
         }
         // Isolate COPY from the canvas or Frame behind transparent artwork.
         // Leave the four bands outside the lights out of that layer.
-        let band = Rect {
-            top: bounds.top,
-            bottom: bounds.bottom,
-            ..part
-        };
-        for r in [
-            Rect {
-                bottom: bounds.top,
-                ..part
-            },
-            Rect {
-                top: bounds.bottom,
-                ..part
-            },
-            Rect {
-                right: bounds.left,
-                ..band
-            },
-            Rect {
-                left: bounds.right,
-                ..band
-            },
-        ] {
+        for r in crate::overlay::bands_around(part, Some(bounds)) {
             if !r.is_empty() {
                 paint(p, r.into(), veil);
             }

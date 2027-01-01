@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use snip_geometry::design::motion as table;
 use snip_geometry::{Rect, RectF, Region, Selection, Zone, ZoneKind, dip_to_px};
 
-use super::motion::{CLOSE, TOOLBAR_SLIDE, popup_slide};
+use super::motion::{CLOSE, TOOLBAR_SLIDE, linear, popup_slide};
 use crate::easing::{CubicCurve, CubicPiece, decelerate};
 
 /// How long a mark takes to fade in or out, linear; the handles' opacity as they grow, and
@@ -1268,10 +1268,6 @@ impl SelectionAnimations {
             || (!matches!(self.truth, Truth::Hover(_)) && self.flying(now).is_some());
         (motion, running)
     }
-}
-
-fn linear(t: f32) -> f32 {
-    t.clamp(0.0, 1.0)
 }
 
 /// How long the dim outside the editor's crop rectangle takes to come in, on decelerate,

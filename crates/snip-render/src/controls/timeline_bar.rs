@@ -203,6 +203,16 @@ impl TimelineBar {
     }
 }
 
+fn animated_size(dip: f32, rest: &[f32], scale: u32) -> (f32, bool) {
+    let settled = rest.iter().any(|&d| (dip - d).abs() < 1e-4);
+    let value = if settled {
+        dip_to_px(dip, scale) as f32
+    } else {
+        dip * scale as f32 / 100.0
+    };
+    (value, settled)
+}
+
 fn paint_track(
     p: &mut Painter<'_>,
     t: &TimelineBar,
@@ -213,13 +223,7 @@ fn paint_track(
     let scale = view.scale_percent;
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
     let area = RectF::from(t.track);
-    let settled_track =
-        (track_dip - TRACK_DIP).abs() < 1e-4 || (track_dip - TRACK_HOVER_DIP).abs() < 1e-4;
-    let thick = if settled_track {
-        px(track_dip)
-    } else {
-        track_dip * scale as f32 / 100.0
-    };
+    let (thick, settled_track) = animated_size(track_dip, &[TRACK_DIP, TRACK_HOVER_DIP], scale);
     let mid = ((area.top + area.bottom) / 2.0).round();
     let top = if settled_track {
         (mid - thick / 2.0).round()
@@ -232,14 +236,11 @@ fn paint_track(
         ..area
     };
     let x = t.playhead_x as f32;
-    let settled_thumb = [THUMB_CENTRE_DIP.0, THUMB_CENTRE_DIP.1, THUMB_CENTRE_DIP.2]
-        .iter()
-        .any(|&d| (thumb_inner_dip - d).abs() < 1e-4);
-    let inner = if settled_thumb {
-        px(thumb_inner_dip)
-    } else {
-        thumb_inner_dip * scale as f32 / 100.0
-    };
+    let (inner, _) = animated_size(
+        thumb_inner_dip,
+        &[THUMB_CENTRE_DIP.0, THUMB_CENTRE_DIP.1, THUMB_CENTRE_DIP.2],
+        scale,
+    );
     let parts = SliderParts {
         track,
         x,
@@ -399,12 +400,7 @@ fn paint_strip(
             } else {
                 p.opacity_within(r, accent_a, paint_body);
             }
-            let settled_gh = (grip_h_dip - GRIP_DIP.1).abs() < 1e-4;
-            let gh = if settled_gh {
-                px(grip_h_dip)
-            } else {
-                grip_h_dip * scale as f32 / 100.0
-            };
+            let (gh, settled_gh) = animated_size(grip_h_dip, &[GRIP_DIP.1], scale);
             let (gw, step) = (px(GRIP_DIP.0), px(GRIP_DIP.2));
             let gy = if settled_gh {
                 ((r.top + r.bottom) / 2.0 - gh / 2.0).round()

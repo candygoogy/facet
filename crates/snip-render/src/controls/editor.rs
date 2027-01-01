@@ -13,6 +13,7 @@ use super::flyout::{Across, EDGE_MARGIN, FlyoutKind, flyout, place};
 use super::layout::Metrics;
 use super::magnifier::ColorFormat;
 use super::marks_motion::CropLook;
+use super::paint::fade;
 use super::toast::{BAR_TOAST_GAP_DIP, HEIGHT_DIP as TOAST_HEIGHT_DIP};
 use super::{Bar, ControlId};
 use crate::Painter;
@@ -339,7 +340,7 @@ pub fn paint_picture_shadow(
     if crate::contrast::current().is_some() || opacity <= 0.0 {
         return;
     }
-    let shadow = faded(if dark { SHADOW_DARK } else { SHADOW_LIGHT }, opacity);
+    let shadow = fade(if dark { SHADOW_DARK } else { SHADOW_LIGHT }, opacity);
     if shadow[3] == 0 {
         return;
     }
@@ -380,7 +381,7 @@ pub fn paint_picture_edge_faded(
         bottom: boundary(r.bottom),
     };
     let edge = crate::contrast::current().map_or(PICTURE_STROKE, |c| c.text);
-    p.fill_around(outer, inner, faded(edge, opacity));
+    p.fill_around(outer, inner, fade(edge, opacity));
 }
 
 /// Paints the crop tool over the picture shown at `picture`: the parts outside `crop`
@@ -393,21 +394,12 @@ pub fn paint_crop_with(p: &mut Painter<'_>, picture: Rect, crop: Rect, scale: u3
         p.fill_around(
             RectF::from(picture),
             RectF::from(crop),
-            faded(CROP_DIM, look.dim),
+            fade(CROP_DIM, look.dim),
         );
     }
     if look.marks > 0.0 {
         crate::overlay::paint_selection_marks(p, crop, scale, look.grow, look.marks);
     }
-}
-
-/// `bgra` at `opacity` of its alpha.
-fn faded(bgra: [u8; 4], opacity: f32) -> [u8; 4] {
-    if opacity >= 1.0 {
-        return bgra;
-    }
-    let [b, g, r, a] = bgra;
-    [b, g, r, (f32::from(a) * opacity.max(0.0)).round() as u8]
 }
 
 /// How far the crop's marks reach outside its rectangle, in pixels: what to repaint

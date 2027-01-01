@@ -20,9 +20,9 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::D2D1_BRUSH_PROPERTIES;
 use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
-    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_OPACITY_MODE_MULTIPLY,
-    IDCompositionAnimation, IDCompositionDevice, IDCompositionEffect, IDCompositionEffectGroup,
-    IDCompositionScaleTransform, IDCompositionVisual, IDCompositionVisual2,
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, IDCompositionAnimation,
+    IDCompositionDevice, IDCompositionEffect, IDCompositionEffectGroup,
+    IDCompositionScaleTransform, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -33,7 +33,8 @@ use windows::core::Interface;
 use crate::easing::{CubicCurve, accelerate_curve, linear_curve, open_curve};
 use crate::pin_chrome::decelerate_curve;
 use crate::renderer::{
-    Renderer, SurfaceLayer, Target, Targets, begin_time, composition_device, set_opacity, win,
+    Renderer, SurfaceLayer, Target, Targets, at_least_one, composition_device, multiply_opacity,
+    set_opacity, win,
 };
 
 /// How far a closing pin shrinks, about its centre, as it fades (board: 1 to 0.96).
@@ -127,9 +128,7 @@ impl Renderer {
                 .map_err(win("render: pin setup"))?;
             // Opacity applied as the pixels are composed, without an off-screen surface the
             // size of the picture (Windows 8.1 and later; else the same look, at a cost).
-            let _ = root
-                .cast::<IDCompositionVisual2>()
-                .and_then(|v| v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY));
+            multiply_opacity(&root);
             root.AddVisual(&picture, false, None::<&IDCompositionVisual>)
                 .and_then(|()| target.SetRoot(&root))
                 .and_then(|()| device.Commit())
@@ -158,10 +157,7 @@ impl Renderer {
     /// may be dropped after: the layer keeps the surface.
     pub fn pin_picture(&self, layer: &PinLayer, size: Size) -> Result<Target, WinError> {
         self.dev().check()?;
-        let size = Size {
-            w: size.w.max(1),
-            h: size.h.max(1),
-        };
+        let size = at_least_one(size);
         let ctx = self.context()?;
         // SAFETY: plain calls on live objects of one device, on this thread.
         let surface = unsafe {
@@ -480,17 +476,7 @@ impl PinLayer {
         let sx = (from.width() as f32 / window.w.max(1) as f32).max(0.01);
         let sy = (from.height() as f32 / window.h.max(1) as f32).max(0.01);
         let fade_s = motion::FASTER_MS as f64 / 1000.0;
-        let fade = CubicCurve {
-            pieces: vec![crate::easing::CubicPiece {
-                begin: 0.0,
-                constant: 0.0,
-                linear: (1.0 / fade_s) as f32,
-                quadratic: 0.0,
-                cubic: 0.0,
-            }],
-            duration: fade_s,
-            end: 1.0,
-        };
+        let fade = linear_curve(fade_s);
         let run = || -> windows::core::Result<()> {
             let x = compositor_animation(&self.device, &unit.lerp(from.left as f32, 0.0))?;
             let y = compositor_animation(&self.device, &unit.lerp(from.top as f32, 0.0))?;
@@ -675,25 +661,7 @@ pub(crate) fn compositor_animation(
     device: &IDCompositionDevice,
     curve: &CubicCurve,
 ) -> windows::core::Result<IDCompositionAnimation> {
-    // SAFETY: plain calls on a live device and the animation it makes.
-    unsafe {
-        let animation = device.CreateAnimation()?;
-        if let Ok(stats) = device.GetFrameStatistics() {
-            let rate = stats.currentCompositionRate;
-            let begin = begin_time(
-                stats.currentTime,
-                stats.timeFrequency,
-                (rate.Numerator, rate.Denominator),
-                0,
-            );
-            let _ = animation.SetAbsoluteBeginTime(begin);
-        }
-        for p in &curve.pieces {
-            animation.AddCubic(p.begin, p.constant, p.linear, p.quadratic, p.cubic)?;
-        }
-        animation.End(curve.duration, curve.end)?;
-        Ok(animation)
-    }
+    lerp_animation(device, curve, 0.0, 1.0)
 }
 
 #[cfg(test)]

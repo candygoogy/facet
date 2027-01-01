@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use snip_geometry::{Bitmap, Point, Rect, RectF, Size, dip_to_px};
 
 use super::ControlId;
-use super::paint::{shadow_layers, theme};
+use super::lens::paint_shadow;
+use super::paint::theme;
 use crate::easing::decelerate;
 use crate::painter::{Backdrop, Painter, TextAlign, TextStyle, UI_FONT};
 use crate::renderer::Image;
@@ -120,12 +121,7 @@ impl Magnifier {
     pub fn area(&self) -> Rect {
         let reach = dip_to_px(MAGNIFIER_REACH_DIP, self.scale_percent);
         let r = self.rect;
-        Rect {
-            left: r.left - reach,
-            top: r.top - reach,
-            right: r.right + reach,
-            bottom: r.bottom + reach,
-        }
+        r.grow(reach)
     }
 
     /// The same magnifier with its top-left corner at `left`, `top`.
@@ -392,14 +388,6 @@ pub fn paint_magnifier(
     paint_loupe(p, m, cells, Readout::Colour, None, dark, backdrop);
 }
 
-/// The magnifier's soft shadow, kept in `backdrop` (one picture per size and theme).
-fn paint_shadow(p: &mut Painter<'_>, m: &Magnifier, dark: bool, backdrop: &Backdrop) {
-    let scale = m.scale_percent;
-    let radius = dip_to_px(RADIUS_DIP, scale) as f32;
-    let layers = shadow_layers(theme(dark).shadow, scale);
-    p.soft_shadow(backdrop, RectF::from(m.rect), radius, &layers, 1.0);
-}
-
 /// Makes the magnifier's shadow at `scale_percent` in the `dark` or light theme and keeps
 /// it in `backdrop`, so the first frame that shows a magnifier (from the overlay's opening,
 /// while selecting) makes none. Call it with the painter clipped to nothing.
@@ -416,7 +404,7 @@ pub(crate) fn prepare_magnifier(
         bottom: 1 << 16,
     };
     let m = magnifier(Point { x: 0, y: 0 }, room, scale_percent);
-    paint_shadow(p, &m, dark, backdrop);
+    paint_shadow(p, m.rect, m.scale_percent, dark, backdrop);
 }
 
 /// [`paint_magnifier`] with its cells from `cells` (from `picture` for
@@ -435,7 +423,7 @@ fn paint_loupe(
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
     let r = RectF::from(m.rect);
     let radius = px(RADIUS_DIP);
-    paint_shadow(p, m, dark, backdrop);
+    paint_shadow(p, m.rect, m.scale_percent, dark, backdrop);
     let line = px(1.0).max(1.0);
     let grid = RectF::from(m.grid());
     let zoom = m.zoom as f32;

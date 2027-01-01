@@ -78,10 +78,6 @@ fn center_bits(center: Point<Pixels>) -> CenterBits {
 struct DialCache {
     rings: Vec<(CenterBits, Option<Path>)>,
     inners: Vec<((CenterBits, u32), Option<Path>)>,
-    #[cfg(test)]
-    ring_builds: usize,
-    #[cfg(test)]
-    inner_builds: usize,
 }
 
 impl DialCache {
@@ -89,10 +85,6 @@ impl DialCache {
         Self {
             rings: Vec::new(),
             inners: Vec::new(),
-            #[cfg(test)]
-            ring_builds: 0,
-            #[cfg(test)]
-            inner_builds: 0,
         }
     }
 }
@@ -101,21 +93,16 @@ thread_local! {
     static DIAL_CACHE: RefCell<DialCache> = const { RefCell::new(DialCache::new()) };
 }
 
-/// Builds a stroked polyline approximation of an arc centred at `center` with radius `radius`,
-/// sweeping clockwise from `start_angle` through `sweep` radians.
-fn build_arc(
-    center: Point<Pixels>,
-    radius: f32,
-    start_angle: f32,
-    sweep: f32,
-    stroke_width: f32,
-) -> Option<Path> {
-    let steps = ((sweep.abs() / TAU) * 36.0).ceil().clamp(6.0, 48.0) as usize;
-    let mut builder = PathBuilder::stroke(px(stroke_width));
-    for i in 0..=steps {
+fn circle(center: Point<Pixels>, ring: bool) -> Option<Path> {
+    let (radius, steps, mut builder) = if ring {
+        (6.2, 36, PathBuilder::stroke(px(1.2)))
+    } else {
+        (4.4, 16, PathBuilder::fill())
+    };
+    for i in 0..steps + usize::from(ring) {
         #[allow(clippy::cast_precision_loss)]
         let t = i as f32 / steps as f32;
-        let angle = start_angle + sweep * t;
+        let angle = if ring { -FRAC_PI_2 + TAU * t } else { t * TAU };
         let pt = point(
             center.x + px(radius * angle.cos()),
             center.y + px(radius * angle.sin()),
@@ -125,29 +112,27 @@ fn build_arc(
         } else {
             builder.line_to(pt);
         }
+    }
+    if !ring {
+        builder.close();
     }
     builder.build().ok()
 }
 
-/// Builds a filled circle centred at `center` with radius `radius`.
-fn build_dot(center: Point<Pixels>, radius: f32) -> Option<Path> {
-    let steps = 16usize;
-    let mut builder = PathBuilder::fill();
-    for i in 0..steps {
-        #[allow(clippy::cast_precision_loss)]
-        let angle = (i as f32 / steps as f32) * TAU;
-        let pt = point(
-            center.x + px(radius * angle.cos()),
-            center.y + px(radius * angle.sin()),
-        );
-        if i == 0 {
-            builder.move_to(pt);
-        } else {
-            builder.line_to(pt);
-        }
+fn cached_path<K: PartialEq>(
+    paths: &mut Vec<(K, Option<Path>)>,
+    key: K,
+    build: impl FnOnce() -> Option<Path>,
+) -> Option<Path> {
+    if let Some((_, path)) = paths.iter().find(|(k, _)| *k == key) {
+        return path.clone();
     }
-    builder.close();
-    builder.build().ok()
+    let built = build();
+    if paths.len() >= CACHE_CAP {
+        paths.remove(0);
+    }
+    paths.push((key, built.clone()));
+    built
 }
 
 /// Builds a pie from 12 o'clock clockwise through `share` of a turn.
@@ -177,7 +162,7 @@ fn build_inner(center: Point<Pixels>, f: f32) -> Option<Path> {
         hands.line_to(point(center.x + px(2.2), center.y + px(1.4)));
         hands.build().ok()
     } else if f >= 0.999 {
-        build_dot(center, 4.4)
+        circle(center, false)
     } else {
         build_wedge(center, 6.2, f)
     }
@@ -188,41 +173,16 @@ fn build_inner(center: Point<Pixels>, f: f32) -> Option<Path> {
 /// sweep animations so transient frames do not evict resting entries.
 fn dial_paths(center: Point<Pixels>, f: f32, animating: bool) -> (Option<Path>, Option<Path>) {
     let c_key = center_bits(center);
-    let ring = DIAL_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        if let Some((_, path)) = cache.rings.iter().find(|(k, _)| *k == c_key) {
-            return path.clone();
-        }
-        let built = build_arc(center, 6.2, -FRAC_PI_2, TAU, 1.2);
-        #[cfg(test)]
-        {
-            cache.ring_builds += 1;
-        }
-        if cache.rings.len() >= CACHE_CAP {
-            cache.rings.remove(0);
-        }
-        cache.rings.push((c_key, built.clone()));
-        built
-    });
+    let ring = DIAL_CACHE
+        .with(|cell| cached_path(&mut cell.borrow_mut().rings, c_key, || circle(center, true)));
     let inner = if animating {
         build_inner(center, f)
     } else {
         let key = (c_key, f.to_bits());
         DIAL_CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            if let Some((_, path)) = cache.inners.iter().find(|(k, _)| *k == key) {
-                return path.clone();
-            }
-            let built = build_inner(center, f);
-            #[cfg(test)]
-            {
-                cache.inner_builds += 1;
-            }
-            if cache.inners.len() >= CACHE_CAP {
-                cache.inners.remove(0);
-            }
-            cache.inners.push((key, built.clone()));
-            built
+            cached_path(&mut cell.borrow_mut().inners, key, || {
+                build_inner(center, f)
+            })
         })
     };
     (ring, inner)
@@ -279,10 +239,10 @@ mod tests {
         DIAL_CACHE.with(|cell| *cell.borrow_mut() = DialCache::new());
     }
 
-    fn cache_builds() -> (usize, usize) {
+    fn cache_lengths() -> (usize, usize) {
         DIAL_CACHE.with(|cell| {
             let c = cell.borrow();
-            (c.ring_builds, c.inner_builds)
+            (c.rings.len(), c.inners.len())
         })
     }
 
@@ -295,25 +255,25 @@ mod tests {
         // First static build populates ring + inner once.
         let (r1, i1) = dial_paths(c1, 0.3, false);
         assert!(r1.is_some() && i1.is_some());
-        assert_eq!(cache_builds(), (1, 1));
+        assert_eq!(cache_lengths(), (1, 1));
 
         // Repeated idle paints hit cache with zero rebuilds.
         for _ in 0..5 {
             let (r, i) = dial_paths(c1, 0.3, false);
             assert!(r.is_some() && i.is_some());
         }
-        assert_eq!(cache_builds(), (1, 1));
+        assert_eq!(cache_lengths(), (1, 1));
 
         // Another dial at a second position caches independently without evicting `c1`.
         let _ = dial_paths(c2, 0.0, false);
         let _ = dial_paths(c1, 0.3, false);
-        assert_eq!(cache_builds(), (2, 2));
+        assert_eq!(cache_lengths(), (2, 2));
 
         // Active sweep reuses cached ring and bypasses the inner cache so resting entries stay warm.
         let (rs, is) = dial_paths(c1, 0.42, true);
         assert!(rs.is_some() && is.is_some());
-        assert_eq!(cache_builds(), (2, 2));
+        assert_eq!(cache_lengths(), (2, 2));
         let _ = dial_paths(c1, 0.3, false);
-        assert_eq!(cache_builds(), (2, 2));
+        assert_eq!(cache_lengths(), (2, 2));
     }
 }

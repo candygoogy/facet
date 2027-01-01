@@ -128,12 +128,7 @@ impl HintLayer {
     /// Returns `Ok(true)` when the visual or surface changed and needs a commit.
     pub fn paint(&mut self, frozen_part: &Image, view: &HintView<'_>) -> Result<bool, WinError> {
         let reach = hint_shadow_reach_px(view.scale_percent);
-        let full = Rect {
-            left: view.tooltip.rect.left - reach,
-            top: view.tooltip.rect.top - reach,
-            right: view.tooltip.rect.right + reach,
-            bottom: view.tooltip.rect.bottom + reach,
-        };
+        let full = view.tooltip.rect.grow(reach);
         let Some(visible) = full.intersect(&view.monitor) else {
             return self.hide();
         };
@@ -145,7 +140,7 @@ impl HintLayer {
         let full_fits = full.width() <= self.size.w && full.height() <= self.size.h;
         let (paint_rect, placement, draw_rect, origin_vd) = if full_fits {
             let paint_rect = match view.glide_target {
-                Some((target_rect, _)) => clamp_rect_to(target_rect, view.monitor),
+                Some((target_rect, _)) => target_rect.clamp_to(&view.monitor),
                 None => view.tooltip.rect,
             };
             let placement = Placement {
@@ -186,16 +181,10 @@ impl HintLayer {
                     bottom: local.height() as i32,
                 },
             };
-            let draw_rect = Rect {
-                left: 0,
-                top: 0,
-                right: local.width() as i32,
-                bottom: local.height() as i32,
-            };
             (
                 view.tooltip.rect,
                 placement,
-                draw_rect,
+                placement.clip,
                 (visible.left, visible.top),
             )
         };
@@ -267,12 +256,7 @@ impl HintLayer {
                     .map_err(win("render: HintLayer::place"))?;
             }
             if prev_clip != Some(placement.clip) {
-                let clip = D2D_RECT_F {
-                    left: placement.clip.left as f32,
-                    top: placement.clip.top as f32,
-                    right: placement.clip.right as f32,
-                    bottom: placement.clip.bottom as f32,
-                };
+                let clip = crate::painter::rect(placement.clip.into());
                 self.visual
                     .SetClip2(&clip)
                     .map_err(win("render: HintLayer::place"))?;
@@ -318,23 +302,6 @@ impl HintLayer {
         let _ = self.hide();
         self.painted = None;
         self.target.trim_surface(&[])
-    }
-}
-
-/// Clamps `r` (keeping its size) inside `bounds` so acrylic sampling stays on this monitor
-/// even if a gliding breadcrumb's target lies on another monitor.
-fn clamp_rect_to(r: Rect, bounds: Rect) -> Rect {
-    let w = r.right - r.left;
-    let h = r.bottom - r.top;
-    let left = r
-        .left
-        .clamp(bounds.left, (bounds.right - w).max(bounds.left));
-    let top = r.top.clamp(bounds.top, (bounds.bottom - h).max(bounds.top));
-    Rect {
-        left,
-        top,
-        right: left + w,
-        bottom: top + h,
     }
 }
 

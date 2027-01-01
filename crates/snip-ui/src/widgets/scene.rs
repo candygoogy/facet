@@ -19,10 +19,10 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Bounds, BoxShadow, Context, DispatchPhase, Div, ElementId, FillOptions, FillRule, Hsla,
+    BoxShadow, Context, DispatchPhase, Div, ElementId, FillOptions, FillRule, Hsla,
     InteractiveElement as _, IntoElement, MouseMoveEvent, ParentElement as _, Path, PathBuilder,
     PathStyle, Pixels, Render, Styled as _, Subscription, Task, Window, WindowVisibility, canvas,
-    div, fill, linear_color_stop, linear_gradient, point, px, size,
+    div, linear_color_stop, linear_gradient, point, px,
 };
 use snip_settings::ModeName;
 
@@ -495,42 +495,30 @@ thread_local! {
     static FREEFORM_CACHE: RefCell<Option<FreeformCache>> = const { RefCell::new(None) };
 }
 
+fn closed_path(builder: &mut PathBuilder, origin: gpui::Point<Pixels>, pts: &[(f32, f32)]) {
+    for (i, &(x, y)) in pts.iter().enumerate() {
+        let pt = origin + point(px(x), px(y));
+        if i == 0 {
+            builder.move_to(pt);
+        } else {
+            builder.line_to(pt);
+        }
+    }
+    builder.close();
+}
+
 fn build_freeform_dim(origin: gpui::Point<Pixels>, pts: &[(f32, f32)]) -> Option<Path> {
     let mut dim = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
         fill_rule: FillRule::EvenOdd,
     }));
-    for (i, &(x, y)) in rounded_outline().iter().enumerate() {
-        let pt = origin + point(px(x), px(y));
-        if i == 0 {
-            dim.move_to(pt);
-        } else {
-            dim.line_to(pt);
-        }
-    }
-    dim.close();
-    for (i, &(x, y)) in pts.iter().enumerate() {
-        let pt = origin + point(px(x), px(y));
-        if i == 0 {
-            dim.move_to(pt);
-        } else {
-            dim.line_to(pt);
-        }
-    }
-    dim.close();
+    closed_path(&mut dim, origin, &rounded_outline());
+    closed_path(&mut dim, origin, pts);
     dim.build().ok()
 }
 
 fn build_freeform_casing(origin: gpui::Point<Pixels>, pts: &[(f32, f32)]) -> Option<Path> {
     let mut casing = PathBuilder::stroke(px(2.6));
-    for (i, &(x, y)) in pts.iter().enumerate() {
-        let pt = origin + point(px(x), px(y));
-        if i == 0 {
-            casing.move_to(pt);
-        } else {
-            casing.line_to(pt);
-        }
-    }
-    casing.close();
+    closed_path(&mut casing, origin, pts);
     casing.build().ok()
 }
 
@@ -643,47 +631,6 @@ fn scene_badge(text: &'static str, x: f32, y: f32) -> Div {
         .child(text)
 }
 
-/// Paints the selection's dashes, `phase` DIPs along, clockwise from the top left corner.
-fn paint_dashes(origin: gpui::Point<Pixels>, phase: u8, colour: Hsla, window: &mut Window) {
-    let (w, h) = (SEL_W, SEL_H);
-    let perimeter = 2.0 * (w + h);
-    let t = 1.0;
-    // A piece of a dash from `from` to `to` along the perimeter, on one side.
-    let piece = |from: f32, to: f32| -> Bounds<Pixels> {
-        let (x, y, pw, ph) = if from < w {
-            (from, 0.0, to - from, t)
-        } else if from < w + h {
-            (w - t, from - w, t, to - from)
-        } else if from < 2.0 * w + h {
-            (2.0 * w + h - to, h - t, to - from, t)
-        } else {
-            (0.0, perimeter - to, t, to - from)
-        };
-        Bounds::new(
-            origin + point(px(SEL_X + x), px(SEL_Y + y)),
-            size(px(pw), px(ph)),
-        )
-    };
-    let corners = [w, w + h, 2.0 * w + h, perimeter];
-    // Starting one period back: the dash that wraps round the top left corner.
-    let mut start = f32::from(phase) - f32::from(PERIOD);
-    while start < perimeter {
-        let (mut a, b) = (start.max(0.0), (start + DASH).min(perimeter));
-        // Split the dash where it turns a corner.
-        while a < b {
-            let corner = corners
-                .iter()
-                .copied()
-                .find(|c| *c > a)
-                .unwrap_or(perimeter);
-            let end = b.min(corner);
-            window.paint_quad(fill(piece(a, end), colour));
-            a = end;
-        }
-        start += f32::from(PERIOD);
-    }
-}
-
 /// The crosshair the pointer shows while it draws a selection, at the corner being dragged.
 fn crosshair(x: f32, y: f32, p: &Palette) -> Div {
     let arm = 7.0;
@@ -729,6 +676,12 @@ fn overlay(mode: ModeName, phase: u8, marks_alpha: f32, p: &Palette) -> Div {
             .border_2()
             .border_color(Hsla::white())
     };
+    let marks = || {
+        div()
+            .absolute()
+            .inset_0()
+            .when(marks_alpha < 1.0, |d| d.opacity(marks_alpha))
+    };
     let window = |label: &'static str| {
         let (x, y, w, h) = WINDOW_B;
         div()
@@ -737,10 +690,7 @@ fn overlay(mode: ModeName, phase: u8, marks_alpha: f32, p: &Palette) -> Div {
             .child(dim_rect(x, y, w, h, dark))
             .when(show_marks, |this| {
                 this.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .when(marks_alpha < 1.0, |d| d.opacity(marks_alpha))
+                    marks()
                         .child(frame(x - 2.0, y - 2.0, w + 4.0, h + 4.0, 7.0))
                         .child(scene_badge(label, x - 2.0, y - 26.0)),
                 )
@@ -765,15 +715,19 @@ fn overlay(mode: ModeName, phase: u8, marks_alpha: f32, p: &Palette) -> Div {
             )
             .when(show_marks, |this| {
                 this.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .when(marks_alpha < 1.0, |d| d.opacity(marks_alpha))
+                    marks()
                         .child(
                             canvas(
                                 |_, _, _| (),
                                 move |bounds, (), window, _| {
-                                    paint_dashes(bounds.origin, phase, ant, window);
+                                    crate::open_picture::paint_rect_dashes(
+                                        bounds.origin,
+                                        (SEL_X, SEL_Y, SEL_W, SEL_H),
+                                        (1.0, DASH, PERIOD),
+                                        phase,
+                                        ant,
+                                        window,
+                                    );
                                 },
                             )
                             .absolute()
@@ -787,10 +741,7 @@ fn overlay(mode: ModeName, phase: u8, marks_alpha: f32, p: &Palette) -> Div {
         ModeName::Window => window("Window"),
         ModeName::FullScreen => div().absolute().inset_0().when(show_marks, |this| {
             this.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .when(marks_alpha < 1.0, |d| d.opacity(marks_alpha))
+                marks()
                     .child(frame(0.0, 0.0, SCENE_W, SCENE_H, RADIUS_SCENE))
                     .child(full_screen_chip()),
             )
@@ -810,10 +761,7 @@ fn overlay(mode: ModeName, phase: u8, marks_alpha: f32, p: &Palette) -> Div {
             )
             .when(show_marks, |this| {
                 this.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .when(marks_alpha < 1.0, |d| d.opacity(marks_alpha))
+                    marks()
                         .child(scene_badge("Freeform", 150.0, 18.0))
                         .child(crosshair(308.0, 115.0, p)),
                 )

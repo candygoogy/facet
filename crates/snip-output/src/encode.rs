@@ -40,12 +40,9 @@ pub(crate) fn valid_png_geometry(size: Size, byte_len: usize) -> bool {
     expected == Some(byte_len)
 }
 
-/// True if `b` has pixels and its buffer is exactly `w * h * 4` bytes.
+/// True if both sides fit PNG's and DIB's positive 31-bit limit and the buffer is exactly `w * h * 4` bytes.
 pub(crate) fn is_valid(b: &Bitmap) -> bool {
-    let expected = (b.size.w as usize)
-        .checked_mul(b.size.h as usize)
-        .and_then(|n| n.checked_mul(4));
-    b.size.w > 0 && b.size.h > 0 && expected == Some(b.bgra.len())
+    valid_png_geometry(b.size, b.bgra.len())
 }
 
 /// Ceiling reciprocals `ceil(2^24 / a)` for `1 <= a <= 254` so `(c.min(a) * 255 + a / 2) / a`
@@ -527,26 +524,19 @@ fn encode_png_with(
     let mut writer = encoder.write_header()?;
     let mut stream = writer.stream_writer_with_size(CHUNK_BYTES)?;
     with_band_scratch(band_out, |px| -> Result<(), Halt> {
-        if colour == png::ColorType::Rgb {
-            for band in b.bgra.chunks(band_bgra) {
-                if stop() {
-                    return Err(Halt::Nothing);
-                }
-                let slice = &mut px[..band.len() / 4 * 3];
+        for band in b.bgra.chunks(band_bgra) {
+            if stop() {
+                return Err(Halt::Nothing);
+            }
+            let slice = &mut px[..band.len() / 4 * channels];
+            if colour == png::ColorType::Rgb {
                 if !to_rgb(band, slice) {
                     return Err(Halt::NotOpaque);
                 }
-                stream.write_all(slice)?;
-            }
-        } else {
-            for band in b.bgra.chunks(band_bgra) {
-                if stop() {
-                    return Err(Halt::Nothing);
-                }
-                let slice = &mut px[..band.len()];
+            } else {
                 to_rgba(band, slice);
-                stream.write_all(slice)?;
             }
+            stream.write_all(slice)?;
         }
         Ok(())
     })?;

@@ -152,16 +152,8 @@ fn recognise_with(
             return Ok(merge_bands(recognise_tiles(&engine, b, &bands, max_side)?));
         }
     }
-    if tiles.len() > 1 {
-        let tiles = subdivide_for_parallelism(b.size, tiles, bands, OVERLAP, 300);
-        return Ok(merge_tiles(recognise_tiles(&engine, b, &tiles, max_side)?));
-    }
-    let mut parts = Vec::with_capacity(tiles.len());
-    for tile in tiles {
-        let found = recognise_tile(&engine, b, &tile, max_side)?;
-        parts.push((tile, found));
-    }
-    Ok(merge_tiles(parts))
+    let tiles = subdivide_for_parallelism(b.size, tiles, bands, OVERLAP, 300);
+    Ok(merge_tiles(recognise_tiles(&engine, b, &tiles, max_side)?))
 }
 
 /// Where the words of a band or tile will come from.

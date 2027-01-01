@@ -23,9 +23,8 @@ use windows::Win32::UI::Shell::{
 };
 
 use crate::clipboard::{
-    OwnedGlobal, drop_effect_format, drop_files_block, global_with, png_format,
+    OwnedGlobal, copy_row_straight, drop_effect_format, drop_files_block, global_with, png_format,
 };
-use crate::encode::unpremultiply;
 
 /// The longest side of a drag image, in pixels: about the size Explorer drags a thumbnail.
 pub const DRAG_IMAGE_SIDE: u32 = 240;
@@ -284,14 +283,7 @@ fn set_image(data: &IDataObject, image: &Bitmap, offset: (i32, i32)) -> Result<(
     // SAFETY: the section holds `w * h` 32-bit pixels and nothing else refers to it yet.
     let out = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), len) };
     // Straight alpha: the helper multiplies by it itself.
-    for (d, s) in out
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(image.bgra.as_chunks::<4>().0)
-    {
-        *d = unpremultiply(*s);
-    }
+    copy_row_straight(&image.bgra, out);
     let shdi = SHDRAGIMAGE {
         sizeDragImage: SIZE {
             cx: w as i32,

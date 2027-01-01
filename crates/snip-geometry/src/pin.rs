@@ -263,7 +263,7 @@ pub fn pin_keep_on_screen(rect: Rect, monitors: &[(Rect, u32)]) -> Option<Rect> 
     let (bounds, _) = monitors
         .iter()
         .filter(|(b, _)| !b.is_empty())
-        .min_by_key(|(b, _)| distance_sq(*b, corner))?;
+        .min_by_key(|(b, _)| crate::layout::edge_distance(b, corner))?;
     let axis = |start: i32, len: u32, min: i32, max: i32| -> (i32, i32) {
         let len = i64::from(len);
         let min = i64::from(min);
@@ -282,21 +282,6 @@ pub fn pin_keep_on_screen(rect: Rect, monitors: &[(Rect, u32)]) -> Option<Rect> 
         right,
         bottom,
     })
-}
-
-/// The squared distance from `p` to the nearest pixel of `r`.
-fn distance_sq(r: Rect, p: Point) -> u128 {
-    let gap = |v: i32, lo: i32, hi: i32| -> u128 {
-        if v < lo {
-            (i64::from(lo) - i64::from(v)) as u128
-        } else if v >= hi {
-            (i64::from(v) - i64::from(hi) + 1) as u128
-        } else {
-            0
-        }
-    };
-    let (dx, dy) = (gap(p.x, r.left, r.right), gap(p.y, r.top, r.bottom));
-    dx * dx + dy * dy
 }
 
 #[cfg(test)]

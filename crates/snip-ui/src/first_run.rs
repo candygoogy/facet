@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, BoxShadow, Context, ElementId, FocusHandle, FontWeight, HighlightStyle,
+    AnyElement, Context, ElementId, FocusHandle, FontWeight, HighlightStyle,
     InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers, ParentElement as _, Render,
     Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
     Subscription, Window, div, px,
@@ -522,22 +522,8 @@ impl Render for FirstRunPage {
             .text_color(p.text)
             .when_some(title_bar, |this, bar| this.child(bar))
             .child(
-                div()
+                crate::home::sheet(&p)
                     .relative()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .bg(p.layer)
-                    .border_t_1()
-                    .border_color(p.layer_stroke)
-                    .when(!p.high_contrast, |this| {
-                        this.shadow(vec![
-                            BoxShadow::new(px(0.0), px(1.0), p.layer_highlight).inset(),
-                        ])
-                    })
                     .child(staggered(
                         div()
                             .relative()

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use snip_geometry::{Bitmap, Point, Rect, RectF, Size, dip_to_px};
 
 use super::ControlState;
-use super::paint::{acrylic_layers, mix};
+use super::paint::{acrylic_layers, fade, mix};
 use crate::easing::{decelerate, decelerate_inverse};
 use crate::painter::{ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT};
 use crate::renderer::{Image, Renderer};
@@ -1237,7 +1237,7 @@ impl PreviewLooks {
         self.tracks.retain(|t| actions.contains(&t.action));
         let mut changed = false;
         for action in actions {
-            let to = state_of(look_of(hover, pressed, action));
+            let to = look_of(hover, pressed, action);
             let i = match self.tracks.iter().position(|t| t.action == action) {
                 Some(i) => i,
                 None if to == ControlState::Normal => continue,
@@ -1436,22 +1436,7 @@ const LIGHT: Theme = Theme {
     on_accent_disabled: [0xff, 0xff, 0xff, 0xff],
 };
 
-/// `bgra` with its alpha scaled by `factor` (0 to 255).
-fn fade(bgra: [u8; 4], factor: u8) -> [u8; 4] {
-    let [b, g, r, a] = bgra;
-    let a = (u16::from(a) * u16::from(factor) + 127) / 255;
-    [b, g, r, u8::try_from(a).unwrap_or(u8::MAX)]
-}
-
-/// A control's look: at rest, under the pointer, or held down.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Look {
-    Rest,
-    Hover,
-    Pressed,
-}
-
-fn look(view: &PreviewView<'_>, action: PreviewAction) -> Look {
+fn look(view: &PreviewView<'_>, action: PreviewAction) -> ControlState {
     look_of(view.hover, view.pressed, action)
 }
 
@@ -1459,19 +1444,11 @@ fn look_of(
     hover: Option<PreviewAction>,
     pressed: Option<PreviewAction>,
     action: PreviewAction,
-) -> Look {
+) -> ControlState {
     match (hover == Some(action), pressed == Some(action)) {
-        (true, true) => Look::Pressed,
-        (true, false) => Look::Hover,
-        _ => Look::Rest,
-    }
-}
-
-fn state_of(look: Look) -> ControlState {
-    match look {
-        Look::Rest => ControlState::Normal,
-        Look::Hover => ControlState::Hovered,
-        Look::Pressed => ControlState::Pressed,
+        (true, true) => ControlState::Pressed,
+        (true, false) => ControlState::Hovered,
+        _ => ControlState::Normal,
     }
 }
 
@@ -1612,13 +1589,6 @@ fn paint_content(p: &mut Painter<'_>, view: &PreviewView<'_>) {
         weight: 400,
         align: TextAlign::Center,
     };
-    let text = |weight: u16| TextStyle {
-        family: UI_FONT,
-        size: px(TEXT_SIZE_DIP),
-        weight,
-        align: TextAlign::Start,
-    };
-
     // The status icon: a coloured circle with a mark on it.
     let icon = RectF::from(l.icon);
     let (circle, mark) = match c.status {
@@ -1629,19 +1599,24 @@ fn paint_content(p: &mut Painter<'_>, view: &PreviewView<'_>) {
     p.text(mark, icon, &glyph(GLYPH_DIP), t.on_status);
 
     // Text that does not fit ends with "…".
-    p.text_lines(c.title, RectF::from(l.title), &text(600), t.text, 1);
+    p.text_lines(
+        c.title,
+        RectF::from(l.title),
+        &text_style(l.scale_percent, 600),
+        t.text,
+        1,
+    );
     p.text_lines(
         c.message,
         RectF::from(l.message),
-        &text(400),
+        &text_style(l.scale_percent, 400),
         t.text_secondary,
         c.message_lines,
     );
 
     // The close button (a subtle button).
     let close = RectF::from(l.close);
-    let (mut fill, mut close_color) =
-        close_colors(t, state_of(look(view, PreviewAction::Dismissed)));
+    let (mut fill, mut close_color) = close_colors(t, look(view, PreviewAction::Dismissed));
     if let Some((from, k)) = blend_of(view, PreviewAction::Dismissed) {
         let (from_fill, from_color) = close_colors(t, from);
         fill = mix(from_fill, fill, k);
@@ -1653,7 +1628,7 @@ fn paint_content(p: &mut Painter<'_>, view: &PreviewView<'_>) {
     p.text(CLOSE_GLYPH, close, &glyph(CLOSE_GLYPH_DIP), close_color);
 
     for b in &l.buttons {
-        let state = state_of(look(view, b.action));
+        let state = look(view, b.action);
         let accent = b.accent.then_some(view.accent);
         paint_push_button_blended(
             p,
@@ -1708,8 +1683,8 @@ fn push_button_colors(
     if let Some(accent) = accent {
         // AccentFillColorDefault, Secondary (90 %) and Tertiary (80 %).
         let fill = match state {
-            ControlState::Hovered => fade(accent, 0xe6),
-            ControlState::Pressed => fade(accent, 0xcc),
+            ControlState::Hovered => fade(accent, 230.0 / 255.0),
+            ControlState::Pressed => fade(accent, 0.8),
             ControlState::Disabled => t.accent_disabled,
             ControlState::Normal | ControlState::Checked => accent,
         };

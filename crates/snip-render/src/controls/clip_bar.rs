@@ -9,6 +9,7 @@
 
 use snip_geometry::{Mode, Rect, RectF, dip_to_px};
 
+use super::capture_bar::control;
 use super::content_dialog::DialogContent;
 use super::flyout::{Behind, slider_parts, thumb_centre_px};
 use super::layout::Metrics;
@@ -19,7 +20,7 @@ use super::preview::paint_push_button_blended;
 use super::record_bar::ElapsedText;
 use super::slider::Slider;
 use super::{Bar, Control, ControlId, ControlState};
-use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT, Under};
+use crate::painter::{Backdrop, Painter, TextAlign, TextStyle};
 
 /// The clip bar's height (the window gives it this much), an icon button's side, the
 /// space between buttons, in DIPs.
@@ -97,19 +98,6 @@ pub fn clip_label(id: ControlId) -> &'static str {
         ControlId::GifExport => "Export",
         ControlId::GifContinue => "Continue",
         _ => "",
-    }
-}
-
-/// A control of `id` with its face.
-pub(crate) fn clip_control(id: ControlId, state: ControlState) -> Control {
-    let (tooltip, icon) = clip_face(id);
-    Control {
-        id,
-        rect: Rect::default(),
-        state,
-        tooltip,
-        icon,
-        copied: false,
     }
 }
 
@@ -221,7 +209,7 @@ pub fn clip_bar(area: Rect, scale_percent: u32, state: &ClipBarState) -> Bar {
     let px = |dip: f32| dip_to_px(dip, scale_percent);
     let mid = (area.top + area.bottom) / 2;
     let at = |id: ControlId, state: ControlState, left: i32, w: i32, h: i32| {
-        let mut c = clip_control(id, state);
+        let mut c = control(id, state);
         c.rect = Rect {
             left,
             top: mid - h / 2,
@@ -350,15 +338,6 @@ fn px_f(dip: f32, scale: u32) -> f32 {
     dip_to_px(dip, scale) as f32
 }
 
-fn icon_style(scale: u32) -> TextStyle {
-    TextStyle {
-        family: ICON_FONT,
-        size: px_f(ICON_DIP, scale),
-        weight: 400,
-        align: TextAlign::Center,
-    }
-}
-
 /// Paints an icon or labelled button `c` of `bar` (subtle: no fill at rest), with the
 /// focus ring when `look` gives it the focus; an entry in `glyph_fades` matching `c.id`
 /// cross-fades the old glyph into the current one.
@@ -378,7 +357,7 @@ pub(crate) fn paint_subtle_button(
     }
     let label = clip_label(c.id);
     if label.is_empty() {
-        let style = icon_style(scale);
+        let style = TextStyle::icon(px_f(ICON_DIP, scale));
         if let Some(&(_, old, k)) = glyph_fades.iter().find(|g| g.0 == c.id && g.2 < 1.0) {
             glyph(p, old, r, &style, fade(ink, 1.0 - k));
             if k > 0.0 {
@@ -394,7 +373,13 @@ pub(crate) fn paint_subtle_button(
             right: left + px_f(LABELLED_ICON_DIP, scale),
             ..r
         };
-        glyph(p, c.icon, icon_r, &icon_style(scale), ink);
+        glyph(
+            p,
+            c.icon,
+            icon_r,
+            &TextStyle::icon(px_f(ICON_DIP, scale)),
+            ink,
+        );
         let text_r = RectF {
             left: icon_r.right + px_f(LABELLED_GAP_DIP, scale),
             // DirectWrite centres Segoe UI's line box a DIP low (as the menus' labels).
@@ -402,12 +387,7 @@ pub(crate) fn paint_subtle_button(
             bottom: r.bottom - px_f(1.0, scale),
             ..r
         };
-        let style = TextStyle {
-            family: UI_FONT,
-            size: px_f(14.0, scale),
-            weight: 400,
-            align: TextAlign::Start,
-        };
+        let style = TextStyle::ui(px_f(14.0, scale), 400, TextAlign::Start);
         p.text(label, text_r, &style, ink);
     }
     if look.focus == Some(c.id) {
@@ -420,6 +400,7 @@ pub(crate) fn paint_subtle_button(
 pub(crate) fn paint_text_button(
     p: &mut Painter<'_>,
     c: &Control,
+    label: &str,
     scale: u32,
     accent: bool,
     look: &ClipLook<'_>,
@@ -428,7 +409,7 @@ pub(crate) fn paint_text_button(
     paint_push_button_blended(
         p,
         r,
-        clip_label(c.id),
+        label,
         None,
         accent.then_some(look.accent),
         c.state,
@@ -527,8 +508,8 @@ fn paint_clip_bar_rest(
     for c in &bar.controls {
         match c.id {
             ControlId::ClipPlay => {}
-            ControlId::TrimApply => paint_text_button(p, c, scale, true, look),
-            ControlId::TrimCancel => paint_text_button(p, c, scale, false, look),
+            ControlId::TrimApply => paint_text_button(p, c, clip_label(c.id), scale, true, look),
+            ControlId::TrimCancel => paint_text_button(p, c, clip_label(c.id), scale, false, look),
             _ => paint_subtle_button(p, bar, c, look, glyph_fades),
         }
     }
@@ -569,12 +550,7 @@ fn paint_clip_bar_rest(
         right: bar.rect.right as f32,
         bottom: bar.rect.bottom as f32 - raise,
     };
-    let style = TextStyle {
-        family: UI_FONT,
-        size: px_f(TIME_TEXT_DIP, scale),
-        weight: 400,
-        align: TextAlign::Start,
-    };
+    let style = TextStyle::ui(px_f(TIME_TEXT_DIP, scale), 400, TextAlign::Start);
     // Trim mode: what the kept part keeps (once there is one), before Cancel.
     if state.trimming
         && state.kept_frames > 0
@@ -688,7 +664,7 @@ pub fn volume_flyout(button: Rect, scale_percent: u32, volume: f32, muted: bool)
         right: left + w,
         bottom,
     };
-    let mut mute = clip_control(ControlId::ClipMute, ControlState::Normal);
+    let mut mute = control(ControlId::ClipMute, ControlState::Normal);
     mute.rect = Rect {
         left: left + pad,
         top: rect.top + pad,
@@ -719,6 +695,7 @@ pub fn volume_flyout(button: Rect, scale_percent: u32, volume: f32, muted: bool)
 /// flyouts' opening: a fade and a slide up from below); `None`: in place.
 pub(crate) fn opening_above(
     p: &mut Painter<'_>,
+    bounds: Option<RectF>,
     motion: &Motion,
     scale: u32,
     paint: impl FnOnce(&mut Painter<'_>),
@@ -732,48 +709,22 @@ pub(crate) fn opening_above(
             }
             let dy = ((1.0 - slide.clamp(0.0, 1.0)) * px_f(FLYOUT_SLIDE_DIP, scale)).round();
             p.translate(0.0, dy, |p| {
-                let bounds = RectF::from(p.area_shown().unwrap_or_default());
+                let bounds =
+                    bounds.unwrap_or_else(|| RectF::from(p.area_shown().unwrap_or_default()));
                 p.opacity_within(bounds, opacity, paint);
             });
         }
     }
 }
 
-/// Like [`opening_above`], bounding the opacity layer to `bounds`.
-fn opening_above_within(
-    p: &mut Painter<'_>,
-    bounds: RectF,
-    motion: &Motion,
-    scale: u32,
-    paint: impl FnOnce(&mut Painter<'_>),
-) {
-    match motion.flyout_parts() {
-        None => paint(p),
-        Some((opacity, slide)) => {
-            let opacity = opacity.clamp(0.0, 1.0);
-            if opacity <= 0.0 {
-                return;
-            }
-            let dy = ((1.0 - slide.clamp(0.0, 1.0)) * px_f(FLYOUT_SLIDE_DIP, scale)).round();
-            p.translate(0.0, dy, |p| p.opacity_within(bounds, opacity, paint));
-        }
-    }
-}
-
 /// Paints `panel_rect` as the flyouts' panel: acrylic over `look.behind`, opaque without.
 pub(crate) fn paint_panel(p: &mut Painter<'_>, panel_rect: Rect, scale: u32, look: &ClipLook<'_>) {
-    let under = look.behind.map(|b| Under {
-        image: b.image,
-        origin: b.origin,
-        backdrop: look.backdrop,
-        dim: 0.0,
-        hole: &[],
-    });
+    let under = look.behind.map(|b| b.under(look.backdrop));
     panel(
         p,
         panel_rect,
         scale,
-        look.dark,
+        theme(look.dark),
         8.0,
         look.backdrop,
         under.as_ref(),
@@ -793,7 +744,7 @@ impl VolumeFlyout {
         let scale = self.bar.scale_percent;
         let fades = glyph_fade.into_iter().collect::<Vec<_>>();
         let bounds = RectF::from(self.bar.rect).grow(px_f(48.0, scale));
-        opening_above_within(p, bounds, look.motion, scale, |p| {
+        opening_above(p, Some(bounds), look.motion, scale, |p| {
             let t = theme(look.dark);
             paint_panel(p, self.bar.rect, scale, look);
             for c in &self.bar.controls {
@@ -809,12 +760,7 @@ impl VolumeFlyout {
                 right: self.bar.rect.right as f32 - px_f(VOLUME_END_DIP, scale),
                 bottom: self.bar.rect.bottom as f32,
             };
-            let style = TextStyle {
-                family: UI_FONT,
-                size: px_f(14.0, scale),
-                weight: 400,
-                align: TextAlign::End,
-            };
+            let style = TextStyle::ui(px_f(14.0, scale), 400, TextAlign::End);
             let shown = format!("{}", s.value.round() as i32);
             p.text_passing(&shown, value, &style, t.icon_secondary);
         });

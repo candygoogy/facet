@@ -8,22 +8,21 @@ use snip_geometry::{PointF, Rect, RectF};
 use snip_win::WinError;
 use windows::Win32::Foundation::D2DERR_WRONG_RESOURCE_DOMAIN;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
-    D2D1_FILL_MODE_ALTERNATE, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_ALTERNATE, D2D1_GRADIENT_STOP,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES1,
-    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_FLAT,
-    D2D1_DASH_STYLE_CUSTOM, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_EXTEND_MODE_WRAP, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE,
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_LINE_JOIN_MITER_OR_BEVEL, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
-    D2D1_STROKE_TRANSFORM_TYPE_NORMAL, ID2D1BitmapBrush1, ID2D1Brush, ID2D1DeviceContext,
-    ID2D1Factory1, ID2D1Geometry, ID2D1GeometrySink, ID2D1Layer, ID2D1LinearGradientBrush,
-    ID2D1PathGeometry, ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_NONE,
+    D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_FLAT, D2D1_DASH_STYLE_CUSTOM,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP,
+    D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_MITER_OR_BEVEL,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+    ID2D1BitmapBrush1, ID2D1Brush, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry,
+    ID2D1GeometrySink, ID2D1Layer, ID2D1LinearGradientBrush, ID2D1PathGeometry,
+    ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL,
@@ -34,7 +33,6 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory, IDWriteFontCollection,
     IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::{BOOL, HSTRING, w};
 
 use crate::renderer::{Image, Target, is_loss, win};
@@ -80,6 +78,26 @@ pub struct TextStyle {
     pub weight: u16,
     /// Horizontal placement.
     pub align: TextAlign,
+}
+
+impl TextStyle {
+    pub(crate) fn ui(size: f32, weight: u16, align: TextAlign) -> Self {
+        Self {
+            family: UI_FONT,
+            size,
+            weight,
+            align,
+        }
+    }
+
+    pub(crate) fn icon(size: f32) -> Self {
+        Self {
+            family: ICON_FONT,
+            size,
+            weight: 400,
+            align: TextAlign::Center,
+        }
+    }
 }
 
 /// How [`Painter::text_lines`] fits text: at most `lines` lines of `line_height` pixels
@@ -252,6 +270,14 @@ struct CaptionFormatKey {
     alignment: snip_draw::Alignment,
 }
 
+fn oldest<T>(entries: &[T], used: impl Fn(&T) -> u64) -> usize {
+    entries
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, entry)| used(entry))
+        .map_or(0, |(i, _)| i)
+}
+
 /// Device-independent DirectWrite formats/layouts and Direct2D stroke styles/geometries
 /// shared across all targets of one [`crate::Renderer`], so `warm_up` populates frame 1 of
 /// real overlay windows and multi-monitor windows share layouts.
@@ -315,6 +341,40 @@ impl SharedFormats {
         self.passing.iter().map(|e| e.layout.clone()).collect()
     }
 
+    fn layout_list(&mut self, passing: bool) -> &mut Vec<CachedLayout> {
+        if passing {
+            &mut self.passing
+        } else {
+            &mut self.layouts
+        }
+    }
+
+    pub(crate) fn wrapped_lines(
+        &mut self,
+        s: &str,
+        style: &TextStyle,
+        max_w: f32,
+        max_lines: u8,
+        clamp: bool,
+    ) -> Result<u8, WinError> {
+        let lines = max_lines.max(1);
+        let line = style.size * 1.5;
+        let fit = Some((lines, line.to_bits()));
+        let max_h = line * f32::from(lines);
+        let size = if clamp {
+            (max_w.max(0.0), max_h.max(0.0))
+        } else {
+            (max_w, max_h)
+        };
+        let layout = self.layout(s, style, fit, size, false, false)?;
+        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+        // SAFETY: `metrics` is a live local the call fills in.
+        unsafe { layout.GetMetrics(&mut metrics) }.map_err(win("render: wrapped_lines"))?;
+        Ok(u8::try_from(metrics.lineCount)
+            .unwrap_or(lines)
+            .clamp(1, lines))
+    }
+
     /// The layout of `s` in `style` in a box of `max_w` by `max_h` pixels: on one line
     /// (`fit` `None`, as [`Painter::text`]) or fitted (as [`Painter::text_lines`]). Made
     /// once and kept while it is used: among the [`PASSING`] texts that change from frame
@@ -330,11 +390,7 @@ impl SharedFormats {
         tabular: bool,
     ) -> Result<IDWriteTextLayout, WinError> {
         let idx = self.layout_index(s, style, fit, max, passing, tabular)?;
-        let list = if passing {
-            &self.passing
-        } else {
-            &self.layouts
-        };
+        let list = self.layout_list(passing);
         Ok(list[idx].layout.clone())
     }
 
@@ -349,11 +405,7 @@ impl SharedFormats {
         tabular: bool,
     ) -> Result<(f32, f32), WinError> {
         let idx = self.layout_index(s, style, None, max, passing, tabular)?;
-        let list = if passing {
-            &mut self.passing
-        } else {
-            &mut self.layouts
-        };
+        let list = self.layout_list(passing);
         Self::entry_metrics(&mut list[idx])
     }
 
@@ -368,11 +420,7 @@ impl SharedFormats {
         tabular: bool,
     ) -> Result<(IDWriteTextLayout, f32), WinError> {
         let idx = self.layout_index(s, style, None, max, passing, tabular)?;
-        let list = if passing {
-            &mut self.passing
-        } else {
-            &mut self.layouts
-        };
+        let list = self.layout_list(passing);
         let entry = &mut list[idx];
         let (_, advance) = Self::entry_metrics(entry)?;
         Ok((entry.layout.clone(), advance))
@@ -540,11 +588,8 @@ impl SharedFormats {
         let max = [max_w.to_bits(), max_h.to_bits()];
         self.tick = self.tick.wrapping_add(1);
         let now_tick = self.tick;
-        let (list, keep) = if passing {
-            (&mut self.passing, PASSING)
-        } else {
-            (&mut self.layouts, LAYOUTS)
-        };
+        let keep = if passing { PASSING } else { LAYOUTS };
+        let list = self.layout_list(passing);
         let found = list.iter().position(|e| {
             e.key.text == s
                 && e.key.style == *style
@@ -563,17 +608,9 @@ impl SharedFormats {
         let layout = self
             .make_layout_counted(s, &format, max_w, max_h, tabular)?
             .0;
-        let list = if passing {
-            &mut self.passing
-        } else {
-            &mut self.layouts
-        };
+        let list = self.layout_list(passing);
         if list.len() >= keep {
-            let evict = list
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.used)
-                .map_or(0, |(i, _)| i);
+            let evict = oldest(list, |e| e.used);
             let slot = &mut list[evict];
             slot.key.text.clear();
             slot.key.text.push_str(s);
@@ -618,12 +655,7 @@ impl SharedFormats {
         let made = make(factory).map_err(win("render: geometry"))?;
         let entry = (key, made.clone(), now_tick);
         if self.geometries.len() >= GEOMETRIES {
-            let evict = self
-                .geometries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, (_, _, used))| *used)
-                .map_or(0, |(i, _)| i);
+            let evict = oldest(&self.geometries, |e| e.2);
             self.geometries[evict] = entry;
         } else {
             self.geometries.push(entry);
@@ -842,36 +874,20 @@ impl FormatCache {
             return Ok(b.clone());
         }
         let pixels = crate::controls::conic_pixels(CONIC_SIDE);
-        let props = D2D1_BITMAP_PROPERTIES1 {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-            ..Default::default()
+        let size = D2D_SIZE_U {
+            width: CONIC_SIDE,
+            height: CONIC_SIDE,
         };
-        let brush = D2D1_BITMAP_BRUSH_PROPERTIES1 {
-            extendModeX: D2D1_EXTEND_MODE_CLAMP,
-            extendModeY: D2D1_EXTEND_MODE_CLAMP,
-            interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
-        };
-        // SAFETY: `pixels` holds `CONIC_SIDE` rows of `CONIC_SIDE` pixels, as the pitch says;
-        // the properties outlive the calls.
-        let made = unsafe {
-            ctx.CreateBitmap(
-                D2D_SIZE_U {
-                    width: CONIC_SIDE,
-                    height: CONIC_SIDE,
-                },
-                Some(pixels.as_ptr().cast()),
-                CONIC_SIDE * 4,
-                &props,
-            )
-            .and_then(|bitmap| ctx.CreateBitmapBrush(&bitmap, Some(&brush), None))
-        }
-        .map_err(win("render: conic brush"))?;
+        let made = acrylic::new_bitmap(ctx, size, D2D1_BITMAP_OPTIONS_NONE, Some(&pixels))
+            .and_then(|bitmap| {
+                acrylic::bitmap_brush(
+                    ctx,
+                    &bitmap,
+                    D2D1_EXTEND_MODE_CLAMP,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                )
+            })
+            .map_err(win("render: conic brush"))?;
         self.conic = Some(made.clone());
         Ok(made)
     }
@@ -1000,12 +1016,7 @@ impl FormatCache {
         );
         let entry = (key, brushes.clone(), now_tick);
         if self.glow_brushes.len() >= GLOW_BRUSHES {
-            let evict = self
-                .glow_brushes
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, (_, _, used))| *used)
-                .map_or(0, |(i, _)| i);
+            let evict = oldest(&self.glow_brushes, |e| e.2);
             self.glow_brushes[evict] = entry;
         } else {
             self.glow_brushes.push(entry);
@@ -1072,12 +1083,7 @@ impl FormatCache {
             .collect();
         let entry = (key, brush.clone(), now_tick);
         if self.linear_grads.len() >= LINEAR_GRADS {
-            let evict = self
-                .linear_grads
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, (_, _, used))| *used)
-                .map_or(0, |(i, _)| i);
+            let evict = oldest(&self.linear_grads, |e| e.2);
             self.linear_grads[evict] = entry;
         } else {
             self.linear_grads.push(entry);
@@ -1151,12 +1157,7 @@ impl FormatCache {
         if let Some(i) = existing {
             self.vignettes[i] = entry;
         } else if self.vignettes.len() >= VIGNETTES {
-            let evict = self
-                .vignettes
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, (_, _, _, used))| *used)
-                .map_or(0, |(i, _)| i);
+            let evict = oldest(&self.vignettes, |e| e.3);
             self.vignettes[evict] = entry;
         } else {
             self.vignettes.push(entry);
@@ -1185,36 +1186,20 @@ impl FormatCache {
             .flat_map(|i| if i < dash { on } else { [0; 4] })
             .collect();
         let tile = |w: u32, h: u32| -> Result<ID2D1BitmapBrush1, WinError> {
-            let props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                ..Default::default()
+            let size = D2D_SIZE_U {
+                width: w,
+                height: h,
             };
-            let brush = D2D1_BITMAP_BRUSH_PROPERTIES1 {
-                extendModeX: D2D1_EXTEND_MODE_WRAP,
-                extendModeY: D2D1_EXTEND_MODE_WRAP,
-                interpolationMode: D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-            };
-            // SAFETY: `pixels` holds `w * h` pixels (one row across, or a column of
-            // one-pixel rows down), as the pitch says; the properties outlive the calls.
-            unsafe {
-                ctx.CreateBitmap(
-                    D2D_SIZE_U {
-                        width: w,
-                        height: h,
-                    },
-                    Some(pixels.as_ptr().cast()),
-                    w * 4,
-                    &props,
-                )
-                .and_then(|bitmap| ctx.CreateBitmapBrush(&bitmap, Some(&brush), None))
-            }
-            .map_err(win("render: dash tile"))
+            acrylic::new_bitmap(ctx, size, D2D1_BITMAP_OPTIONS_NONE, Some(&pixels))
+                .and_then(|bitmap| {
+                    acrylic::bitmap_brush(
+                        ctx,
+                        &bitmap,
+                        D2D1_EXTEND_MODE_WRAP,
+                        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    )
+                })
+                .map_err(win("render: dash tile"))
         };
         let made = DashBrushes {
             across: tile(period, 1)?,
@@ -1231,7 +1216,25 @@ fn color(bgra: [u8; 4]) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
 
-fn rect(r: RectF) -> D2D_RECT_F {
+/// The bounds of `points`.
+pub(crate) fn points_bounds(points: &[PointF]) -> RectF {
+    points.iter().fold(
+        RectF {
+            left: f32::MAX,
+            top: f32::MAX,
+            right: f32::MIN,
+            bottom: f32::MIN,
+        },
+        |r, q| RectF {
+            left: r.left.min(q.x),
+            top: r.top.min(q.y),
+            right: r.right.max(q.x),
+            bottom: r.bottom.max(q.y),
+        },
+    )
+}
+
+pub(crate) fn rect(r: RectF) -> D2D_RECT_F {
     D2D_RECT_F {
         left: r.left,
         top: r.top,
@@ -1418,12 +1421,7 @@ impl<'a> Painter<'a> {
     fn seen(&self) -> RectF {
         self.clips.last().unwrap_or_else(|| {
             let s = self.offscreen_size.unwrap_or_else(|| self.target.size());
-            RectF {
-                left: 0.0,
-                top: 0.0,
-                right: s.w as f32,
-                bottom: s.h as f32,
-            }
+            RectF::from(s)
         })
     }
 
@@ -1464,16 +1462,10 @@ impl<'a> Painter<'a> {
         }
         self.open = false;
         if self.surface {
-            let mut none = D2D1_BRUSH_PROPERTIES::default().transform;
-            none.M11 = 1.0;
-            none.M22 = 1.0;
-            self.transform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
             // SAFETY: pops the clip pushed in `new` (every other clip was popped by the call
             // that pushed it); the transform goes back to none for the next painting.
-            unsafe {
-                self.target.res.ctx.PopAxisAlignedClip();
-                self.target.res.ctx.SetTransform(&none);
-            }
+            unsafe { self.target.res.ctx.PopAxisAlignedClip() };
+            self.set_transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         }
         // SAFETY: BeginDraw was called in `new`; this is the matching EndDraw.
         let ended = unsafe { self.target.res.ctx.EndDraw(None, None) };
@@ -2798,12 +2790,12 @@ impl<'a> Painter<'a> {
     /// The width in pixels that [`Painter::text`] gives `s` in `style`; 0 when it cannot be
     /// measured (reported by [`Painter::finish`]).
     pub fn text_width(&mut self, s: &str, style: &TextStyle) -> f32 {
-        self.measure_width(s, style, false)
+        self.measure_text(s, style, false, false).0
     }
 
     /// Measure a changing value in the same cache as [`Painter::text_passing`].
     pub(crate) fn passing_width(&mut self, s: &str, style: &TextStyle) -> f32 {
-        self.measure_width(s, style, true)
+        self.measure_text(s, style, true, false).0
     }
 
     /// Draws up to four single-line `runs` side by side, centred horizontally as one line
@@ -2897,19 +2889,25 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn measure_width(&mut self, s: &str, style: &TextStyle, passing: bool) -> f32 {
+    fn measure_text(
+        &mut self,
+        s: &str,
+        style: &TextStyle,
+        passing: bool,
+        tabular: bool,
+    ) -> (f32, f32) {
         let measured = self.target.res.formats.shared.borrow_mut().text_metrics(
             s,
             style,
             (f32::MAX, f32::MAX),
             passing,
-            false,
+            tabular,
         );
         match measured {
-            Ok((w, _)) => w,
+            Ok(metrics) => metrics,
             Err(e) => {
                 self.fail(e);
-                0.0
+                (0.0, 0.0)
             }
         }
     }
@@ -2931,20 +2929,7 @@ impl<'a> Painter<'a> {
         if s.is_empty() {
             return 0.0;
         }
-        let measured = self.target.res.formats.shared.borrow_mut().text_metrics(
-            s,
-            style,
-            (f32::MAX, f32::MAX),
-            false,
-            tabular,
-        );
-        match measured {
-            Ok((_, adv)) => adv,
-            Err(e) => {
-                self.fail(e);
-                0.0
-            }
-        }
+        self.measure_text(s, style, false, tabular).1
     }
 
     /// How many lines [`Painter::text_lines`] wraps `s` in `style` onto at `max_w` pixels
@@ -2957,22 +2942,17 @@ impl<'a> Painter<'a> {
         max_w: f32,
         max_lines: u8,
     ) -> u8 {
-        let lines = max_lines.max(1);
-        // Lines as tall as the text, all of them inside the box.
-        let line = style.size * 1.5;
-        let fit = Some((lines, line.to_bits()));
-        let box_size = (max_w, line * f32::from(lines));
-        let Some(layout) = self.layout_of(s, style, fit, box_size, (false, false)) else {
-            return 1;
-        };
-        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
-        // SAFETY: `metrics` is a live local the call fills in.
-        match unsafe { layout.GetMetrics(&mut metrics) } {
-            Ok(()) => u8::try_from(metrics.lineCount)
-                .unwrap_or(lines)
-                .clamp(1, lines),
+        let measured = self
+            .target
+            .res
+            .formats
+            .shared
+            .borrow_mut()
+            .wrapped_lines(s, style, max_w, max_lines, true);
+        match measured {
+            Ok(lines) => lines,
             Err(e) => {
-                self.fail(win("render: wrapped_lines")(e));
+                self.fail(e);
                 1
             }
         }

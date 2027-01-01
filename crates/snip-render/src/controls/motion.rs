@@ -57,13 +57,6 @@ const LEAVE: [Opening; 3] = [(MOVING_FADE, linear), LEAVE_MOVE, LEAVE_MOVE];
 /// whose opacity is its size: evenly over [`CLOSE`].
 const FADE_LEAVE: [Opening; 3] = [LEAVE_FADE, LEAVE_MOVE, LEAVE_MOVE];
 
-/// How far a tool flyout opened `elapsed` ago is ([`FLYOUT_OPEN`], eased), or `None` once
-/// it is fully open. With Windows' "Animation effects" off (`enabled` false) it is open at
-/// once.
-pub fn flyout_opening(elapsed: Duration, enabled: bool) -> Option<f32> {
-    let t = progress(elapsed, FLYOUT_OPEN, enabled, decelerate);
-    (t < 1.0).then_some(t)
-}
 /// How long a bar takes to slide in (the Quick markup toolbar, the colour picker's bar, the
 /// capture bar): Windows' popup entrance (`TAS_SHOWPOPUP`, read from uxtheme's animation
 /// data, which WinUI's `PopupThemeTransition` plays): a translate over 367 ms on
@@ -96,7 +89,7 @@ pub(crate) fn popup_slide(t: f32) -> f32 {
     cubic_bezier(x1, y1, x2, y2, t)
 }
 
-fn linear(t: f32) -> f32 {
+pub(super) fn linear(t: f32) -> f32 {
     t.clamp(0.0, 1.0)
 }
 
@@ -855,6 +848,22 @@ struct Dip {
     since: Instant,
 }
 
+impl Dip {
+    fn progress(&self, now: Instant, enabled: bool) -> f32 {
+        let length = if self.to > self.from {
+            DIP_DOWN
+        } else {
+            DIP_UP
+        };
+        progress(
+            now.saturating_duration_since(self.since),
+            length,
+            enabled,
+            decelerate,
+        )
+    }
+}
+
 /// The drop-down chevrons' dips ([`table::CHEVRON_DIP`]): a chevron goes down over [`DIP_DOWN`] while
 /// its button is pressed and back over [`DIP_UP`] when released, from wherever it got to.
 /// Paint only; hit-testing is untouched. At once with "Animation effects" off.
@@ -884,13 +893,7 @@ impl Dips {
     }
 
     fn at(&self, d: &Dip, now: Instant) -> f32 {
-        let length = if d.to > d.from { DIP_DOWN } else { DIP_UP };
-        let t = progress(
-            now.saturating_duration_since(d.since),
-            length,
-            self.enabled,
-            decelerate,
-        );
+        let t = d.progress(now, self.enabled);
         d.from + (d.to - d.from) * t
     }
 
@@ -930,29 +933,13 @@ impl Dips {
             }
         }
         let enabled = self.enabled;
-        self.dips.retain(|d| {
-            d.to > 0.0 || {
-                let t = progress(
-                    now.saturating_duration_since(d.since),
-                    DIP_UP,
-                    enabled,
-                    decelerate,
-                );
-                t < 1.0
-            }
-        });
+        self.dips
+            .retain(|d| d.to > 0.0 || d.progress(now, enabled) < 1.0);
     }
 
     /// Whether `d` still moves at `now`.
     fn moving(&self, d: &Dip, now: Instant) -> bool {
-        let length = if d.to > d.from { DIP_DOWN } else { DIP_UP };
-        d.from != d.to
-            && progress(
-                now.saturating_duration_since(d.since),
-                length,
-                self.enabled,
-                decelerate,
-            ) < 1.0
+        d.from != d.to && d.progress(now, self.enabled) < 1.0
     }
 
     /// Each chevron still moving at `now`, and how far down it is.
@@ -1035,7 +1022,7 @@ pub struct Motion {
     /// The buttons still blending into their current look.
     pub blends: Vec<Blend>,
     /// How far an open tool flyout's opening is, 0.0 to 1.0 (eased): it fades in and slides
-    /// from the toolbar's side ([`flyout_opening`]); `None`: shown fully. Its opacity, and
+    /// from the toolbar's side; `None`: shown fully. Its opacity, and
     /// its slide too unless [`Motion::flyout_slide`] says otherwise.
     pub flyout_reveal: Option<f32>,
     /// How far the open flyout's slide is, 0.0 a slide's length away to 1.0 in place, while
@@ -3170,8 +3157,6 @@ mod tests {
         assert!(!a.running(now + Duration::from_millis(1083)));
         a.set_flyout(Some(&f), now + Duration::from_millis(1200));
         assert_eq!(at(&a, 1200), Some(0.0));
-        // Off with Windows' "Animation effects".
-        assert_eq!(flyout_opening(Duration::ZERO, false), None);
     }
 
     #[test]

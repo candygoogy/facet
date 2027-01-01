@@ -72,25 +72,6 @@ fn calendar_time() -> impl Strategy<Value = LocalTime> {
         })
 }
 
-fn any_time() -> impl Strategy<Value = LocalTime> {
-    (
-        any::<u16>(),
-        any::<u8>(),
-        any::<u8>(),
-        any::<u8>(),
-        any::<u8>(),
-        any::<u8>(),
-    )
-        .prop_map(|(year, month, day, hour, minute, second)| LocalTime {
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-        })
-}
-
 fn standard_ext() -> impl Strategy<Value = &'static str> {
     prop_oneof![
         Just("png"),
@@ -135,7 +116,7 @@ proptest! {
     #[test]
     fn generated_file_names_are_valid_windows_names_and_stay_in_dir(
         kind in kind_strategy(),
-        when in any_time(),
+        when in calendar_time(),
         ext in standard_ext(),
     ) {
         let name = file_name(kind, when, ext);

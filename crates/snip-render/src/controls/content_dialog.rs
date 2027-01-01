@@ -11,11 +11,11 @@
 
 use snip_geometry::{Rect, RectF, dip_to_px};
 
-use super::clip_bar::{ClipLook, clip_control, paint_panel, plain_bar};
-use super::paint::{paint_focus_ring, theme};
-use super::preview::paint_push_button_blended;
+use super::capture_bar::control;
+use super::clip_bar::{ClipLook, paint_panel, paint_text_button, plain_bar};
+use super::paint::theme;
 use super::{Bar, ControlId, ControlState};
-use crate::painter::{Painter, TextAlign, TextStyle, UI_FONT};
+use crate::painter::{Painter, TextAlign, TextStyle};
 
 /// What a dialog says, and its buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +40,6 @@ const MESSAGE_LINE_DIP: f32 = 20.0;
 /// The buttons' height and the gap between them.
 const BUTTON_HEIGHT_DIP: f32 = 32.0;
 const BUTTON_GAP_DIP: f32 = 8.0;
-const BUTTON_RADIUS_DIP: f32 = 4.0;
 /// SmokeFillColorDefault: the window behind the dialog.
 const SMOKE: [u8; 4] = [0x00, 0x00, 0x00, 0x4d];
 
@@ -81,7 +80,7 @@ pub fn content_dialog(window: Rect, scale_percent: u32, content: &DialogContent)
         .zip(0..)
         .map(|(&(id, _), i)| {
             let l = left + pad + i * (bw + gap);
-            let mut c = clip_control(id, ControlState::Normal);
+            let mut c = control(id, ControlState::Normal);
             c.rect = Rect {
                 left: l,
                 top: btop,
@@ -132,15 +131,6 @@ pub fn paint_content_dialog(
     }
 }
 
-fn text(size: f32, weight: u16, scale: u32) -> TextStyle {
-    TextStyle {
-        family: UI_FONT,
-        size: dip_to_px(size, scale) as f32,
-        weight,
-        align: TextAlign::Start,
-    }
-}
-
 fn paint_dialog(p: &mut Painter<'_>, bar: &Bar, content: &DialogContent, look: &ClipLook<'_>) {
     let scale = bar.scale_percent;
     let t = theme(look.dark);
@@ -179,7 +169,7 @@ fn paint_dialog(p: &mut Painter<'_>, bar: &Bar, content: &DialogContent, look: &
         title,
         &TextStyle {
             family: "Segoe UI Variable Display",
-            ..text(TITLE_DIP.0, 600, scale)
+            ..TextStyle::ui(px(TITLE_DIP.0), 600, TextAlign::Start)
         },
         t.icon,
     );
@@ -191,7 +181,7 @@ fn paint_dialog(p: &mut Painter<'_>, bar: &Bar, content: &DialogContent, look: &
     p.text_lines(
         content.message,
         message,
-        &text(14.0, 400, scale),
+        &TextStyle::ui(px(14.0), 400, TextAlign::Start),
         t.icon_secondary,
         content.lines,
     );
@@ -201,21 +191,7 @@ fn paint_dialog(p: &mut Painter<'_>, bar: &Bar, content: &DialogContent, look: &
             .iter()
             .find(|(id, _)| *id == c.id)
             .map_or("", |(_, l)| l);
-        let r = RectF::from(c.rect);
-        paint_push_button_blended(
-            p,
-            r,
-            label,
-            None,
-            (i == 0).then_some(look.accent),
-            c.state,
-            look.motion.blend(c.id).map(|b| (b.from, b.t)),
-            look.dark,
-            scale,
-        );
-        if look.focus == Some(c.id) {
-            paint_focus_ring(p, r, px(BUTTON_RADIUS_DIP), scale, look.dark);
-        }
+        paint_text_button(p, c, label, scale, i == 0, look);
     }
 }
 

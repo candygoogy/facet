@@ -502,6 +502,14 @@ impl Hole {
     }
 }
 
+fn marks_motion(moving: SelectionMotion, extractor: bool) -> SelectionMotion {
+    if extractor {
+        SelectionMotion::SETTLED
+    } else {
+        moving
+    }
+}
+
 /// The undimmed hole that marks-layer acrylic sees for `selection` with `moving`
 /// (`SelectionMotion::SETTLED` for the Text extractor), plus the rectangle itself when
 /// rectangular (for fast hint-overlap checks).
@@ -510,11 +518,7 @@ pub(crate) fn marks_hole(
     moving: &SelectionMotion,
     extractor: bool,
 ) -> (Hole, Option<Rect>) {
-    let m = if extractor {
-        SelectionMotion::SETTLED
-    } else {
-        *moving
-    };
+    let m = marks_motion(*moving, extractor);
     let shape = Shape::of(selection).lit_marks(&m);
     let rect = match &shape {
         Shape::Rect(r, _) | Shape::Window(r) => Some(*r),
@@ -621,11 +625,7 @@ impl<'a> FramePrep<'a> {
     /// With `marks`, for the marks layer ([`marks_shape`]); otherwise for the whole
     /// overlay, whose dim follows the light ([`paint_overlay`]).
     fn new(view: &OverlayView<'a>, parts: Option<&[Rect]>, marks: bool) -> FramePrep<'a> {
-        let moving = if view.markup.extractor.is_some() {
-            SelectionMotion::SETTLED
-        } else {
-            view.motion.marks
-        };
+        let moving = marks_motion(view.motion.marks, view.markup.extractor.is_some());
         let shape = if marks {
             marks_shape(view, &moving)
         } else {
@@ -721,7 +721,7 @@ pub fn dim_bands(
 
 /// The parts of `monitor` outside `hole`, as [`Painter::fill_around`] fills them: above
 /// and below across the whole width, left and right between them.
-fn bands_around(monitor: Rect, hole: Option<Rect>) -> [Rect; 4] {
+pub(crate) fn bands_around(monitor: Rect, hole: Option<Rect>) -> [Rect; 4] {
     let m = monitor;
     let none = Rect {
         right: m.left,
@@ -783,19 +783,14 @@ pub fn paint_highlight(
     dim: f32,
     dark: bool,
 ) {
-    let px = |dip: f32| dip_to_px(dip, scale_percent) as f32;
-    let marks = Marks {
-        width: px(OUTLINE_DIP).max(1.0),
-        halo: px(HALO_DIP).max(1.0),
-        dashes: OUTLINE_DASHES,
-    };
+    let marks = selection_marks_style(scale_percent, false);
     paint_cutout_shadow(p, window, scale_percent, dim, dark);
     let look = Outline {
         gap: 0.0,
         step: 0.0,
         opacity: 1.0,
     };
-    marks.outline(p, inset(RectF::from(window), marks.width / 2.0), look);
+    marks.outline(p, selection_outline_line(window, marks.width, false), look);
 }
 
 /// The zone line's template at one scale: [`paint_highlight`] round `window` in a surface
@@ -1082,11 +1077,7 @@ pub fn selection_line_of(
     exiting: bool,
 ) -> Option<SelectionLineView> {
     let thin = extractor.is_some();
-    let moving = if thin {
-        SelectionMotion::SETTLED
-    } else {
-        motion.marks
-    };
+    let moving = marks_motion(motion.marks, thin);
     let shape = Shape::of(selection).lit_marks(&moving);
     if exiting {
         let fade = motion.exiting_marks_fade.filter(|&f| f > 0.0)?;
@@ -1595,6 +1586,38 @@ pub fn handles_template_for(
     }
 }
 
+// On a small selection the brackets meet (also when only a sliver of outline would be
+// left between them); their arms then overlap by the round end, so no notch shows.
+fn bracket_arm(side: f32, arm: f32, thick: f32) -> f32 {
+    if side / 2.0 - arm < thick {
+        (side / 2.0 + thick / 2.0).min(side)
+    } else {
+        arm
+    }
+}
+
+fn corner_brackets(line: RectF, arm_x: f32, arm_y: f32) -> [[PointF; 3]; 4] {
+    [
+        (line.left, line.top, 1.0, 1.0),
+        (line.right, line.top, -1.0, 1.0),
+        (line.right, line.bottom, -1.0, -1.0),
+        (line.left, line.bottom, 1.0, -1.0),
+    ]
+    .map(|(x, y, sx, sy)| {
+        [
+            PointF {
+                x,
+                y: y + sy * arm_y,
+            },
+            PointF { x, y },
+            PointF {
+                x: x + sx * arm_x,
+                y,
+            },
+        ]
+    })
+}
+
 /// Paints the corner brackets and side pills (halo and white passes) into the template
 /// surface laid out by `t` at `opacity` (`0.0` to `1.0`).
 pub fn paint_selection_handles(p: &mut Painter<'_>, t: &HandlesTemplate, opacity: f32) {
@@ -1607,36 +1630,14 @@ pub fn paint_selection_handles(p: &mut Painter<'_>, t: &HandlesTemplate, opacity
     let thick = t.thick;
     let halo = t.halo;
     if t.brackets_shown {
-        let fit = |side: f32| {
-            if side / 2.0 - arm < thick {
-                (side / 2.0 + thick / 2.0).min(side)
-            } else {
-                arm
-            }
-        };
         for (dx, width, color) in [(0, thick + 2.0 * halo, dark), (t.corner_box, thick, white)] {
             let tw = t.window.translate(dx, 0);
             let line = selection_outline_line(tw, t.outline_width, t.thin);
-            let (arm_x, arm_y) = (fit(line.right - line.left), fit(line.bottom - line.top));
-            let brackets = [
-                (line.left, line.top, 1.0, 1.0),
-                (line.right, line.top, -1.0, 1.0),
-                (line.right, line.bottom, -1.0, -1.0),
-                (line.left, line.bottom, 1.0, -1.0),
-            ]
-            .map(|(x, y, sx, sy)| {
-                [
-                    PointF {
-                        x,
-                        y: y + sy * arm_y,
-                    },
-                    PointF { x, y },
-                    PointF {
-                        x: x + sx * arm_x,
-                        y,
-                    },
-                ]
-            });
+            let brackets = corner_brackets(
+                line,
+                bracket_arm(line.right - line.left, arm, thick),
+                bracket_arm(line.bottom - line.top, arm, thick),
+            );
             let slices: [&[PointF]; 4] = [&brackets[0], &brackets[1], &brackets[2], &brackets[3]];
             if let Some(geom) = p.build_polylines(&slices, false) {
                 p.stroke_path_round(&geom, width, color);
@@ -2097,15 +2098,8 @@ pub fn selection_snap_template(
     let arm = (grown - thick / 2.0).max(0.0);
     let max_arm = (px(BRACKET_ARM_DIP) - thick / 2.0).max(0.0);
     let line = selection_outline_line(view.rect, marks.width, view.thin);
-    let fit = |side: f32| {
-        if side / 2.0 - arm < thick {
-            (side / 2.0 + thick / 2.0).min(side)
-        } else {
-            arm
-        }
-    };
-    let arm_x = fit((line.right - line.left).max(0.0));
-    let arm_y = fit((line.bottom - line.top).max(0.0));
+    let arm_x = bracket_arm((line.right - line.left).max(0.0), arm, thick);
+    let arm_y = bracket_arm((line.bottom - line.top).max(0.0), arm, thick);
     let east = guides.corner.x >= guides.anchor.x;
     let south = guides.corner.y >= guides.anchor.y;
     let cx_f = if east { line.right } else { line.left };
@@ -2162,43 +2156,76 @@ pub fn selection_snap_template(
     })
 }
 
-/// Paints the luminous snapped edge 3-slice strips and the active snapped corner's accent
-/// bracket arm(s) into the virtual surface laid out by `t`.
-pub fn paint_selection_snap(p: &mut Painter<'_>, t: &SelectionSnapTemplate) {
-    let px = |dip: f32| dip_to_px(dip, t.scale_percent) as f32;
-    let fade = f32::from(t.fade) / 255.0;
-    let pulse = f32::from(t.pulse) / 255.0;
-    let [b, g, red, _] = t.accent;
-    let alpha_u8 = |a: f32| (a.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let accent_at = |a: f32| [b, g, red, alpha_u8(a * fade)];
-    let outline_w = t.outline_w;
-    let outline_w_i = outline_w as i32;
+struct SnapInk {
+    accent: [u8; 4],
+    fade: f32,
+    pulse: f32,
+}
 
-    let paint_edge = |p: &mut Painter<'_>, a: PointF, z: PointF| {
+impl SnapInk {
+    fn new(accent: [u8; 4], fade: u8, pulse: u8) -> Self {
+        Self {
+            accent,
+            fade: f32::from(fade) / 255.0,
+            pulse: f32::from(pulse) / 255.0,
+        }
+    }
+
+    fn alpha(&self, a: f32) -> u8 {
+        ((a * self.fade).clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+
+    fn accent_at(&self, a: f32) -> [u8; 4] {
+        let [b, g, r, _] = self.accent;
+        [b, g, r, self.alpha(a)]
+    }
+
+    fn edge(
+        &self,
+        p: &mut Painter<'_>,
+        a: PointF,
+        z: PointF,
+        outline_w: f32,
+        px: &impl Fn(f32) -> f32,
+    ) {
+        let pulse = self.pulse;
+        // Soft multi-pass outer bloom (no heavy blur allocation, crisp at 240 Hz).
         let bloom_layers = [
             (outline_w + px(5.5 + 3.0 * pulse), 0.10 + 0.10 * pulse),
             (outline_w + px(3.0 + 1.5 * pulse), 0.22 + 0.14 * pulse),
             (outline_w + px(1.2), 0.36 + 0.12 * pulse),
         ];
         for (w, a_val) in bloom_layers {
-            p.line(a, z, w, accent_at(a_val));
+            p.line(a, z, w, self.accent_at(a_val));
         }
+        // Subtle dark contrast backing so the edge stays crisp on pure white windows.
         p.line(
             a,
             z,
             outline_w + px(1.0).max(1.0),
-            [0, 0, 0, alpha_u8(0.22 * fade)],
+            [0, 0, 0, self.alpha(0.22)],
         );
-        p.line(a, z, outline_w, accent_at(1.0));
+        // Crisp solid accent core (opaque at rest so dashes underneath never bleed through).
+        p.line(a, z, outline_w, self.accent_at(1.0));
+        // Brief white specular flare during the 120 ms lock pulse.
         if pulse > 0.02 {
             p.line(
                 a,
                 z,
                 px(1.0).max(1.0),
-                [0xff, 0xff, 0xff, alpha_u8(0.55 * pulse * fade)],
+                [0xff, 0xff, 0xff, self.alpha(0.55 * pulse)],
             );
         }
-    };
+    }
+}
+
+/// Paints the luminous snapped edge 3-slice strips and the active snapped corner's accent
+/// bracket arm(s) into the virtual surface laid out by `t`.
+pub fn paint_selection_snap(p: &mut Painter<'_>, t: &SelectionSnapTemplate) {
+    let px = |dip: f32| dip_to_px(dip, t.scale_percent) as f32;
+    let ink = SnapInk::new(t.accent, t.fade, t.pulse);
+    let outline_w = t.outline_w;
+    let outline_w_i = outline_w as i32;
 
     if t.has_x && t.v_len > 0 {
         let v_clip = RectF::from(Rect {
@@ -2216,7 +2243,7 @@ pub fn paint_selection_snap(p: &mut Painter<'_>, t: &SelectionSnapTemplate) {
         let v_line = inset(RectF::from(v_rect), outline_w / 2.0);
         let tx = t.edge_pad as f32 + outline_w / 2.0;
         p.clip(v_clip, |p| {
-            paint_edge(
+            ink.edge(
                 p,
                 PointF {
                     x: tx,
@@ -2226,6 +2253,8 @@ pub fn paint_selection_snap(p: &mut Painter<'_>, t: &SelectionSnapTemplate) {
                     x: tx,
                     y: v_line.bottom,
                 },
+                outline_w,
+                &px,
             );
         });
     }
@@ -2246,7 +2275,7 @@ pub fn paint_selection_snap(p: &mut Painter<'_>, t: &SelectionSnapTemplate) {
         let h_line = inset(RectF::from(h_rect), outline_w / 2.0);
         let ty = (t.h_y + t.edge_pad) as f32 + outline_w / 2.0;
         p.clip(h_clip, |p| {
-            paint_edge(
+            ink.edge(
                 p,
                 PointF {
                     x: h_line.left,
@@ -2256,6 +2285,8 @@ pub fn paint_selection_snap(p: &mut Painter<'_>, t: &SelectionSnapTemplate) {
                     x: h_line.right,
                     y: ty,
                 },
+                outline_w,
+                &px,
             );
         });
     }
@@ -2275,7 +2306,7 @@ pub fn paint_selection_snap(p: &mut Painter<'_>, t: &SelectionSnapTemplate) {
         let vy = ay as f32 + t.cy_frac;
         let sx = if t.east { -1.0 } else { 1.0 };
         let sy = if t.south { -1.0 } else { 1.0 };
-        let snap_alpha = t.handle_opacity * fade;
+        let snap_alpha = t.handle_opacity * ink.fade;
         let color = faded(t.accent, snap_alpha);
         let corner = PointF { x: vx, y: vy };
         p.clip(RectF::from(t.b_cell), |p| {
@@ -2504,6 +2535,31 @@ pub fn paint_underlay_parts(
     }
 }
 
+fn paint_words(p: &mut Painter<'_>, view: &OverlayView<'_>, faint: bool) {
+    let place = |origin: Point| ViewTransform {
+        scale: 1.0,
+        offset: PointF {
+            x: origin.x as f32,
+            y: origin.y as f32,
+        },
+    };
+    if let Some((g, opacity)) = &view.motion.words_ghost {
+        let at = place(g.origin);
+        let (words, accent) = (&*g.words, view.accent);
+        paint_text_highlights(
+            p, words, &g.lines, g.selected, g.hovered, at, accent, faint, *opacity,
+        );
+    }
+    if let Some(t) = &view.markup.text {
+        let opacity = view.motion.words_fade.unwrap_or(1.0);
+        let at = place(t.origin);
+        let accent = view.accent;
+        paint_text_highlights(
+            p, t.words, t.lines, t.selected, t.hovered, at, accent, faint, opacity,
+        );
+    }
+}
+
 /// Paints the underlay with a precomputed [`UnderlayPrep`]. When given, `only` is an
 /// already-clipped dirty part in virtual-desktop pixels.
 pub(crate) fn paint_underlay_in(
@@ -2524,29 +2580,8 @@ pub(crate) fn paint_underlay_in(
         x: view.monitor.left,
         y: view.monitor.top,
     };
-    let place = |origin: Point| ViewTransform {
-        scale: 1.0,
-        offset: PointF {
-            x: origin.x as f32,
-            y: origin.y as f32,
-        },
-    };
     p.clip(RectF::from(area), |p| {
-        if let Some((g, opacity)) = &view.motion.words_ghost {
-            let at = place(g.origin);
-            let (words, accent) = (&*g.words, view.accent);
-            paint_text_highlights(
-                p, words, &g.lines, g.selected, g.hovered, at, accent, true, *opacity,
-            );
-        }
-        if let Some(t) = &view.markup.text {
-            let opacity = view.motion.words_fade.unwrap_or(1.0);
-            let at = place(t.origin);
-            let accent = view.accent;
-            paint_text_highlights(
-                p, t.words, t.lines, t.selected, t.hovered, at, accent, true, opacity,
-            );
-        }
+        paint_words(p, view, true);
         if let (Some(d), Some(list)) = (&view.markup.drawing, prep.drawing.as_ref()) {
             let backing = Backing {
                 image: frozen_part,
@@ -2650,30 +2685,9 @@ fn paint_overlay_in(
         && let Some(clip) = drawing_clip(shape)
         && let Some(area) = only.map_or(Some(clip), |a| a.intersect(&clip))
     {
-        let place = |origin: Point| ViewTransform {
-            scale: 1.0,
-            offset: PointF {
-                x: origin.x as f32,
-                y: origin.y as f32,
-            },
-        };
         let faint = lines.is_none();
         p.clip(RectF::from(area), |p| {
-            if let Some((g, opacity)) = &view.motion.words_ghost {
-                let at = place(g.origin);
-                let (words, accent) = (&*g.words, view.accent);
-                paint_text_highlights(
-                    p, words, &g.lines, g.selected, g.hovered, at, accent, faint, *opacity,
-                );
-            }
-            if let Some(t) = &view.markup.text {
-                let opacity = view.motion.words_fade.unwrap_or(1.0);
-                let at = place(t.origin);
-                let accent = view.accent;
-                paint_text_highlights(
-                    p, t.words, t.lines, t.selected, t.hovered, at, accent, faint, opacity,
-                );
-            }
+            paint_words(p, view, faint);
         });
     }
     // The drawing goes under the dim: a selected freeform shape's painted dim covers what
@@ -2765,6 +2779,30 @@ fn paint_overlay_in(
         hole: hole.points(),
     };
     let under = view.transparency.then_some(&under);
+    let paint_leaving_toolbar = |p: &mut Painter<'_>| {
+        if let Some((ghost, e)) = &view.motion.toolbar_ghost
+            && e.opacity > 0.0
+        {
+            let reach = grow_px(ghost.rect, dip_to_px(BAR_REACH_DIP, ghost.scale_percent));
+            if touches(reach) {
+                let dy = toolbar_offset(ghost, drawing_clip(shape), e.slide);
+                p.translate(0.0, dy, |p| {
+                    p.opacity_within(RectF::from(reach), e.opacity, |p| {
+                        paint_bar_moving(
+                            p,
+                            ghost,
+                            view.dark,
+                            view.accent,
+                            None,
+                            &Motion::SETTLED,
+                            view.backdrop,
+                            under,
+                        );
+                    });
+                });
+            }
+        }
+    };
     if view.exiting {
         glow(p);
         // During a recording hand-off, smoothly retract and fade the selection's brackets,
@@ -2786,24 +2824,11 @@ fn paint_overlay_in(
             && let Some((r, handles)) = exiting_frame
             && touches(grow_px(r, marks_reach(scale)))
         {
-            let px = |dip: f32| dip_to_px(dip, scale) as f32;
-            let marks = Marks {
-                width: px(OUTLINE_DIP).max(1.0),
-                halo: px(HALO_DIP).max(1.0),
-                dashes: OUTLINE_DASHES,
-            };
-            let line = inset(RectF::from(r), marks.width / 2.0);
             if handles {
-                let look = FrameLook {
-                    outline: Some(Outline {
-                        opacity: fade,
-                        ..Outline::DASHED
-                    }),
-                    grow: 0.35 + 0.65 * fade,
-                    handles: fade,
-                };
-                paint_frame(p, line, &marks, &px, look, None);
+                paint_selection_marks(p, r, scale, 0.35 + 0.65 * fade, fade);
             } else {
+                let marks = selection_marks_style(scale, false);
+                let line = selection_outline_line(r, marks.width, false);
                 let look = Outline {
                     opacity: fade,
                     ..Outline::DASHED
@@ -2818,20 +2843,26 @@ fn paint_overlay_in(
         {
             let reach = grow_px(ghost.rect, dip_to_px(BAR_REACH_DIP, ghost.scale_percent));
             if touches(reach) {
-                let slide = dip_to_px(TOOLBAR_SLIDE_DIP, ghost.scale_percent) as f32;
-                let dy = -((1.0 - e.slide.clamp(0.0, 1.0)) * slide).round();
-                let paint = |p: &mut Painter<'_>| {
-                    let settled = Motion::SETTLED;
-                    let (dark, accent) = (view.dark, view.accent);
-                    paint_bar_moving(p, ghost, dark, accent, None, &settled, view.backdrop, under);
-                };
-                if e.opacity >= 1.0 {
-                    p.translate(0.0, dy, paint);
-                } else {
-                    p.translate(0.0, dy, |p| {
-                        p.opacity_within(RectF::from(reach), e.opacity.clamp(0.0, 1.0), paint);
-                    });
-                }
+                crate::controls::paint::bar_appearing_within(
+                    p,
+                    Some(RectF::from(reach)),
+                    ghost.scale_percent,
+                    Some(*e),
+                    |p| {
+                        let settled = Motion::SETTLED;
+                        let (dark, accent) = (view.dark, view.accent);
+                        paint_bar_moving(
+                            p,
+                            ghost,
+                            dark,
+                            accent,
+                            None,
+                            &settled,
+                            view.backdrop,
+                            under,
+                        );
+                    },
+                );
             }
         }
         // Combined capture mode's standing mark-up toolbar morphing smoothly into the
@@ -2842,51 +2873,14 @@ fn paint_overlay_in(
                 paint_record_morph(p, morph, view.dark, view.accent, view.backdrop, under);
             }
         }
-        // A standing toolbar sliding back into the selection and fading out during exit.
-        if let Some((ghost, e)) = &view.motion.toolbar_ghost
-            && e.opacity > 0.0
-            && touches(grow_px(
-                ghost.rect,
-                dip_to_px(BAR_REACH_DIP, ghost.scale_percent),
-            ))
-        {
-            let dy = toolbar_offset(ghost, drawing_clip(shape), e.slide);
-            let reach = RectF::from(grow_px(
-                ghost.rect,
-                dip_to_px(BAR_REACH_DIP, ghost.scale_percent),
-            ));
-            p.translate(0.0, dy, |p| {
-                p.opacity_within(reach, e.opacity, |p| {
-                    let settled = Motion::SETTLED;
-                    let (dark, accent) = (view.dark, view.accent);
-                    paint_bar_moving(p, ghost, dark, accent, None, &settled, view.backdrop, under);
-                });
-            });
-        }
+        paint_leaving_toolbar(p);
         return;
     }
 
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
     let accent = view.accent;
     let thin = extractor.is_some();
-    let marks = if thin {
-        Marks {
-            width: 1.0,
-            // A pixel's dark edge either side, as thin as the line.
-            halo: 1.0,
-            dashes: Dashes {
-                dash: px(THIN_DASH_DIP).max(1.0),
-                gap: px(THIN_GAP_DIP).max(1.0),
-                offset: 0.0,
-            },
-        }
-    } else {
-        Marks {
-            width: px(OUTLINE_DIP).max(1.0),
-            halo: px(HALO_DIP).max(1.0),
-            dashes: OUTLINE_DASHES,
-        }
-    };
+    let marks = selection_marks_style(scale, thin);
     let marks_hidden = extractor.is_some_and(|e| !e.marks);
     // Where the marks are: none over a window, whose line is the compositor's zone line
     // ([`crate::ZoneLine`]).
@@ -2910,12 +2904,6 @@ fn paint_overlay_in(
             touches(grow_px(r, out_reach)) && !deep_inside
         }
     };
-    let shadow_opacity = if view.dim > 0.0 {
-        (view.dim / dim_for_theme(view.dark)).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let shadow_reach = dip_to_px(CUTOUT_SHADOW_REACH_DIP, scale);
     match shape {
         _ if !marks_touch || marks_hidden => {}
         Shape::Rect(r, handles) => {
@@ -2928,20 +2916,8 @@ fn paint_overlay_in(
             };
             if let Some((r, handles)) = frame {
                 // The Text extractor's thin outline lies just outside the edge.
-                let line = if thin {
-                    RectF::from(r).grow(marks.width / 2.0)
-                } else {
-                    inset(RectF::from(r), marks.width / 2.0)
-                };
-                if shadow_opacity > 0.0 {
-                    p.glow_around_rect(
-                        r,
-                        shadow_reach,
-                        &CUTOUT_SHADOW_STOPS,
-                        DIM_RGB,
-                        shadow_opacity,
-                    );
-                }
+                let line = selection_outline_line(r, marks.width, thin);
+                paint_cutout_shadow(p, r, scale, view.dim, view.dark);
                 if handles {
                     let snap = view
                         .markup
@@ -2950,7 +2926,7 @@ fn paint_overlay_in(
                         .map(|g| (r, g, accent));
                     paint_frame(p, line, &marks, &px, FrameLook::of(&moving), snap);
                 } else {
-                    marks.rect(p, line);
+                    marks.outline(p, line, Outline::DASHED);
                 }
             }
         }
@@ -2963,6 +2939,12 @@ fn paint_overlay_in(
         // The hole's polygon is the shape's outline; just closed, its closing stretch runs
         // from the last point towards the first.
         Shape::Path(..) => {
+            let shadow_opacity = if view.dim > 0.0 {
+                (view.dim / dim_for_theme(view.dark)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let shadow_reach = dip_to_px(CUTOUT_SHADOW_REACH_DIP, scale);
             let lit = moving.closing.map_or(1.0, |(_, lit)| lit);
             if shadow_opacity > 0.0 && lit > 0.0 {
                 paint_cutout_shadow_polygon(
@@ -3215,34 +3197,7 @@ fn paint_overlay_in(
             under,
         );
     }
-    // A toolbar that went fades out, sliding back to the selection's side.
-    if let Some((ghost, e)) = &m.toolbar_ghost
-        && e.opacity > 0.0
-        && touches(grow_px(
-            ghost.rect,
-            dip_to_px(BAR_REACH_DIP, ghost.scale_percent),
-        ))
-    {
-        let dy = toolbar_offset(ghost, drawing_clip(shape), e.slide);
-        let reach = RectF::from(grow_px(
-            ghost.rect,
-            dip_to_px(BAR_REACH_DIP, ghost.scale_percent),
-        ));
-        p.translate(0.0, dy, |p| {
-            p.opacity_within(reach, e.opacity, |p| {
-                paint_bar_moving(
-                    p,
-                    ghost,
-                    view.dark,
-                    accent,
-                    None,
-                    &Motion::SETTLED,
-                    view.backdrop,
-                    under,
-                );
-            });
-        });
-    }
+    paint_leaving_toolbar(p);
     if let Some(strip) = view.strip {
         let strip_reach = dip_to_px(BAR_REACH_DIP, strip.scale_percent);
         if let Some(morph) = &m.toolbar_morph {
@@ -3368,12 +3323,7 @@ fn paint_overlay_in(
 /// joins and the white line's mitres ([`Marks::path_reach`], of the widest marks), and the
 /// smoothed edge of the dim painted round the shape, with a pixel of room.
 fn path_marks_reach(scale: u32) -> f32 {
-    let px = |dip: f32| dip_to_px(dip, scale) as f32;
-    let widest = Marks {
-        width: px(OUTLINE_DIP).max(1.0),
-        halo: px(HALO_DIP).max(1.0),
-        dashes: OUTLINE_DASHES,
-    };
+    let widest = selection_marks_style(scale, false);
     widest.path_reach().max(marks_reach(scale) as f32) + 1.0
 }
 
@@ -3405,6 +3355,17 @@ fn cutout_shadow_alpha(t: f32) -> f32 {
     0.0
 }
 
+fn shadow_bands<const N: usize>(sample: impl Fn(usize) -> (f32, f32)) -> [(f32, f32); N] {
+    let mut bands = std::array::from_fn(|i| sample(N - i));
+    // A band adds only what the wider ones under it leave: 1 - (1 - a) / (1 - under).
+    for i in (1..N).rev() {
+        let under = bands[i - 1].1;
+        let want = bands[i].1;
+        bands[i].1 = 1.0 - (1.0 - want) / (1.0 - under).max(f32::EPSILON);
+    }
+    bands
+}
+
 /// Paints the outer cutout lift shadow round a closed freeform polygon in
 /// [`CUTOUT_SHADOW_BANDS`] smooth bands out to `reach_px`, compensating each inner band for
 /// the outer bands under it.
@@ -3417,18 +3378,11 @@ fn paint_cutout_shadow_polygon(
     if reach_px <= 0.0 || opacity <= 0.0 {
         return;
     }
-    let mut bands = [(0.0, 0.0); CUTOUT_SHADOW_BANDS];
-    for (i, band) in bands.iter_mut().enumerate() {
-        let k = CUTOUT_SHADOW_BANDS - i;
+    let bands = shadow_bands::<CUTOUT_SHADOW_BANDS>(|k| {
         let out_t = k as f32 / CUTOUT_SHADOW_BANDS as f32;
         let mid_t = (k as f32 - 0.5) / CUTOUT_SHADOW_BANDS as f32;
-        *band = (reach_px * out_t, cutout_shadow_alpha(mid_t));
-    }
-    for i in (1..CUTOUT_SHADOW_BANDS).rev() {
-        let under = bands[i - 1].1;
-        let want = bands[i].1;
-        bands[i].1 = 1.0 - (1.0 - want) / (1.0 - under).max(f32::EPSILON);
-    }
+        (reach_px * out_t, cutout_shadow_alpha(mid_t))
+    });
     p.glow_around_polygon(points, &bands, DIM_RGB, opacity);
 }
 
@@ -3448,18 +3402,10 @@ fn paint_glow(p: &mut Painter<'_>, shape: &Shape<'_>, hole: &Hole, scale: u32, s
             // Bands out to evenly spaced distances, each holding the glow's value in the
             // middle of its stretch: widest first, so where they overlap they add up to it.
             let step = GLOW_REACH_DIP / GLOW_BANDS as f32;
-            let mut bands = [(0.0, 0.0); GLOW_BANDS];
-            for (i, band) in bands.iter_mut().enumerate() {
-                let k = GLOW_BANDS - i;
+            let bands = shadow_bands::<GLOW_BANDS>(|k| {
                 let (out, mid) = (step * k as f32, step * (k as f32 - 0.5));
-                *band = (out * px_per_dip, glow_alpha(mid));
-            }
-            // A band adds only what the wider ones under it leave: 1 - (1 - a) / (1 - under).
-            for i in (1..GLOW_BANDS).rev() {
-                let under = bands[i - 1].1;
-                let want = bands[i].1;
-                bands[i].1 = 1.0 - (1.0 - want) / (1.0 - under).max(f32::EPSILON);
-            }
+                (out * px_per_dip, glow_alpha(mid))
+            });
             p.glow_around_polygon(hole.points(), &bands, WHITE_RGB, strength);
         }
         Shape::None | Shape::Drawing(..) => {}
@@ -3619,6 +3565,12 @@ pub fn prepare_overlay_with(
         toolbar.translate(at.x, at.y)
     });
     with_under(frozen_part, view, |under| {
+        let mut picker = crate::controls::color_picker_bar(
+            &monitor,
+            [0, 0, 0, 0xff],
+            crate::controls::ColorFormat::Hex,
+            true,
+        );
         // Clipped to nothing: the pictures are made, nothing is drawn.
         p.clip(NOWHERE, |p| {
             let settled = Motion::SETTLED;
@@ -3652,12 +3604,6 @@ pub fn prepare_overlay_with(
             crate::controls::prepare_hint(p, monitor.scale_percent, view.dark, view.backdrop);
             // The colour picker's bar, with its format menu, over the undimmed screen it shows
             // on: its first frame (entering while the capture bar fades out) then makes nothing.
-            let mut picker = crate::controls::color_picker_bar(
-                &monitor,
-                [0, 0, 0, 0xff],
-                crate::controls::ColorFormat::Hex,
-                true,
-            );
             picker.menu.open = true;
             let clear = Under {
                 image: frozen_part,
@@ -3683,13 +3629,8 @@ pub fn prepare_overlay_with(
         // Its entrance is painted in a layer, faded: one at its place, fully transparent, so
         // Direct2D has the layer's surface before the first frame needs it. Nothing shows.
         let reach = dip_to_px(BAR_REACH_DIP, monitor.scale_percent);
-        p.clip(RectF::from(grow_px(picker_rect(&monitor), reach)), |p| {
-            let picker = crate::controls::color_picker_bar(
-                &monitor,
-                [0, 0, 0, 0xff],
-                crate::controls::ColorFormat::Hex,
-                true,
-            );
+        picker.menu.open = false;
+        p.clip(RectF::from(grow_px(picker.rect, reach)), |p| {
             p.opacity(0.0, |p| {
                 paint_bar_moving(
                     p,
@@ -4513,17 +4454,6 @@ fn bar_areas(view: &OverlayView<'_>) -> [Option<Rect>; BAR_AREAS] {
     ]
 }
 
-/// Where the colour picker's bar stands on `monitor`.
-fn picker_rect(monitor: &Monitor) -> Rect {
-    crate::controls::color_picker_bar(
-        monitor,
-        [0, 0, 0, 0xff],
-        crate::controls::ColorFormat::Hex,
-        true,
-    )
-    .rect
-}
-
 /// How many areas [`bar_areas`] tells.
 const BAR_AREAS: usize = 16;
 
@@ -4934,14 +4864,53 @@ fn marks_inner_reach(scale: u32) -> i32 {
     dip_to_px(MARKS_REACH_DIP, scale).max(1) + 2
 }
 
+fn markup_prints(
+    view: &OverlayView<'_>,
+    clip: Option<Rect>,
+) -> (Option<DrawingPrint>, Option<TextPrint>, Option<TextPrint>) {
+    let drawing = clip.and_then(|clip| {
+        let d = view.markup.drawing.filter(|d| {
+            d.doc.objects().next().is_some() || d.in_progress.is_some() || d.caption_frame.is_some()
+        })?;
+        Some(DrawingPrint {
+            revision: d.revision,
+            clip,
+            dirty: d.dirty.map(<[Rect]>::to_vec),
+            only_in_progress: d.doc.objects().next().is_none() && d.selected.is_none(),
+        })
+    });
+    let m = &view.motion;
+    let text = clip.and_then(|clip| {
+        let t = view.markup.text?;
+        Some(TextPrint {
+            revision: t.revision,
+            clip,
+            origin: t.origin,
+            selected: t.selected,
+            hovered: t.hovered,
+            lines: SameLines(Arc::clone(t.lines)),
+            opacity: m.words_fade.unwrap_or(1.0).to_bits(),
+        })
+    });
+    let text_ghost = clip.and_then(|clip| {
+        let (g, opacity) = m.words_ghost.as_ref()?;
+        Some(TextPrint {
+            revision: 0,
+            clip,
+            origin: g.origin,
+            selected: g.selected,
+            hovered: g.hovered,
+            lines: SameLines(Arc::clone(&g.lines)),
+            opacity: opacity.to_bits(),
+        })
+    });
+    (drawing, text, text_ghost)
+}
+
 /// What `view` shows, for [`changed_parts`].
 pub fn footprint(view: &OverlayView<'_>) -> Footprint {
     let scale = view.bar.scale_percent;
-    let moving = if view.markup.extractor.is_some() {
-        SelectionMotion::SETTLED
-    } else {
-        view.motion.marks
-    };
+    let moving = marks_motion(view.motion.marks, view.markup.extractor.is_some());
     let shape = marks_shape(view, &moving);
     let fallback = view
         .markup
@@ -4963,55 +4932,13 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
         (h.finish(), label_area(r))
     });
     let marks_owns_markup = !underlay_owns_markup(view.markup.extractor.as_ref());
-    let drawing = view
-        .markup
-        .drawing
-        .filter(|d| {
-            marks_owns_markup
-                && !view.exiting
-                && (d.doc.objects().next().is_some()
-                    || d.in_progress.is_some()
-                    || d.caption_frame.is_some())
-        })
-        .and_then(|d| {
-            Some(DrawingPrint {
-                revision: d.revision,
-                clip: drawing_clip(&shape)?,
-                dirty: d.dirty.map(<[Rect]>::to_vec),
-                only_in_progress: d.doc.objects().next().is_none() && d.selected.is_none(),
-            })
-        });
+    let clip = if marks_owns_markup && !view.exiting {
+        drawing_clip(&shape)
+    } else {
+        None
+    };
+    let (drawing, text, text_ghost) = markup_prints(view, clip);
     let m = &view.motion;
-    let text = view
-        .markup
-        .text
-        .filter(|_| marks_owns_markup && !view.exiting)
-        .and_then(|t| {
-            Some(TextPrint {
-                revision: t.revision,
-                clip: drawing_clip(&shape)?,
-                origin: t.origin,
-                selected: t.selected,
-                hovered: t.hovered,
-                lines: SameLines(Arc::clone(t.lines)),
-                opacity: m.words_fade.unwrap_or(1.0).to_bits(),
-            })
-        });
-    let text_ghost = m
-        .words_ghost
-        .as_ref()
-        .filter(|_| marks_owns_markup && !view.exiting)
-        .and_then(|(g, opacity)| {
-            Some(TextPrint {
-                revision: 0,
-                clip: drawing_clip(&shape)?,
-                origin: g.origin,
-                selected: g.selected,
-                hovered: g.hovered,
-                lines: SameLines(Arc::clone(&g.lines)),
-                opacity: opacity.to_bits(),
-            })
-        });
     let mut chips = Vec::new();
     let mut remember = |chip: &Chip, hovered: Option<ControlId>, opacity: Option<f32>| {
         let mut h = DefaultHasher::new();
@@ -5377,14 +5304,12 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
         }
     }
     let monitor = now.whole.monitor;
-    let mut write = 0;
-    for read in 0..parts.len() {
-        if let Some(clipped) = parts[read].intersect(&monitor) {
-            parts[write] = clipped;
-            write += 1;
-        }
-    }
-    parts.truncate(write);
+    parts.retain_mut(|r| {
+        r.intersect(&monitor).is_some_and(|c| {
+            *r = c;
+            true
+        })
+    });
     let parts = merge(parts);
     let covered: u64 = parts.iter().map(area).sum();
     if covered as f64 > WHOLE_SHARE * area(&monitor) as f64 {
@@ -5436,42 +5361,7 @@ pub fn underlay_footprint(view: &OverlayView<'_>) -> UnderlayFootprint {
     let clip = owns
         .then(|| drawing_clip(&Shape::of(view.selection)))
         .flatten();
-    let drawing = clip.and_then(|clip| {
-        let d = view.markup.drawing.filter(|d| {
-            d.doc.objects().next().is_some() || d.in_progress.is_some() || d.caption_frame.is_some()
-        })?;
-        Some(DrawingPrint {
-            revision: d.revision,
-            clip,
-            dirty: d.dirty.map(<[Rect]>::to_vec),
-            only_in_progress: d.doc.objects().next().is_none() && d.selected.is_none(),
-        })
-    });
-    let m = &view.motion;
-    let text = clip.and_then(|clip| {
-        let t = view.markup.text?;
-        Some(TextPrint {
-            revision: t.revision,
-            clip,
-            origin: t.origin,
-            selected: t.selected,
-            hovered: t.hovered,
-            lines: SameLines(Arc::clone(t.lines)),
-            opacity: m.words_fade.unwrap_or(1.0).to_bits(),
-        })
-    });
-    let text_ghost = clip.and_then(|clip| {
-        let (g, opacity) = m.words_ghost.as_ref()?;
-        Some(TextPrint {
-            revision: 0,
-            clip,
-            origin: g.origin,
-            selected: g.selected,
-            hovered: g.hovered,
-            lines: SameLines(Arc::clone(&g.lines)),
-            opacity: opacity.to_bits(),
-        })
-    });
+    let (drawing, text, text_ghost) = markup_prints(view, clip);
     UnderlayFootprint {
         monitor: view.monitor,
         accent: view.accent,
@@ -5481,6 +5371,13 @@ pub fn underlay_footprint(view: &OverlayView<'_>) -> UnderlayFootprint {
         text,
         text_ghost,
     }
+}
+
+fn dirty_parts(dirty: &[Rect], clip: Rect) -> impl Iterator<Item = Rect> + '_ {
+    dirty
+        .iter()
+        .filter_map(move |d| d.intersect(&clip))
+        .map(|r| grow_px(r, 1))
 }
 
 /// Which parts of the monitor differ on the underlay layer between `before` and `now`, for
@@ -5557,12 +5454,7 @@ pub(crate) fn underlay_surface_parts(
             }
             if a.revision != b.revision {
                 match &b.dirty {
-                    Some(dirty) => parts.extend(
-                        dirty
-                            .iter()
-                            .filter_map(|d| d.intersect(&b.clip))
-                            .map(|r| grow_px(r, 1)),
-                    ),
+                    Some(dirty) => parts.extend(dirty_parts(dirty, b.clip)),
                     None => parts.push(b.clip),
                 }
             }
@@ -5571,12 +5463,7 @@ pub(crate) fn underlay_surface_parts(
             if b.only_in_progress
                 && let Some(dirty) = &b.dirty
             {
-                parts.extend(
-                    dirty
-                        .iter()
-                        .filter_map(|d| d.intersect(&b.clip))
-                        .map(|r| grow_px(r, 1)),
-                );
+                parts.extend(dirty_parts(dirty, b.clip));
             } else if let Some(bounds) = initial_drawing_bounds {
                 if let Some(r) = grow_px(bounds, 2).intersect(&b.clip) {
                     parts.push(r);
@@ -5621,12 +5508,10 @@ pub(crate) fn underlay_surface_parts(
         }
     }
     parts.retain_mut(|r| {
-        if let Some(c) = r.intersect(&clip_on_mon) {
+        r.intersect(&clip_on_mon).is_some_and(|c| {
             *r = c;
             true
-        } else {
-            false
-        }
+        })
     });
     merge(parts)
 }
@@ -5670,12 +5555,7 @@ fn drawing_parts(a: Option<&DrawingPrint>, b: Option<&DrawingPrint>, parts: &mut
             }
             if a.revision != b.revision {
                 match &b.dirty {
-                    Some(dirty) => parts.extend(
-                        dirty
-                            .iter()
-                            .filter_map(|d| d.intersect(&b.clip))
-                            .map(|r| grow_px(r, 1)),
-                    ),
+                    Some(dirty) => parts.extend(dirty_parts(dirty, b.clip)),
                     None => parts.push(grow_px(b.clip, 1)),
                 }
             }
@@ -6146,27 +6026,6 @@ impl Marks {
         self.width + 2.0 * self.halo
     }
 
-    /// The dark line is solid, so on light content the outline reads as white and dark
-    /// dashes, and on dark content it barely shows.
-    ///
-    /// Filled as four bands that do not overlap (what a stroke of the rectangle paints, on
-    /// whole pixels): rectangles cost less than a stroke, and bands outside the clip
-    /// nothing.
-    fn rect_halo(&self, p: &mut Painter<'_>, line: RectF) {
-        let half = self.halo_width() / 2.0;
-        p.fill_around(line.grow(half), line.grow(-half), HALO);
-    }
-
-    fn rect_white(&self, p: &mut Painter<'_>, line: RectF) {
-        p.stroke_rect_dashed(line, self.width, self.dashes, WHITE);
-    }
-
-    /// The outline centred on `line`.
-    fn rect(&self, p: &mut Painter<'_>, line: RectF) {
-        self.rect_halo(p, line);
-        self.rect_white(p, line);
-    }
-
     /// The outline centred on `line` as `look` says: solid, dashed, or between.
     fn outline(&self, p: &mut Painter<'_>, line: RectF, look: Outline) {
         self.outline_halo(p, line, look.opacity);
@@ -6174,6 +6033,10 @@ impl Marks {
     }
 
     /// The dark edge of [`Marks::outline`], at `opacity`.
+    ///
+    /// Filled as four bands that do not overlap (what a stroke of the rectangle paints, on
+    /// whole pixels): rectangles cost less than a stroke, and bands outside the clip
+    /// nothing.
     fn outline_halo(&self, p: &mut Painter<'_>, line: RectF, opacity: f32) {
         let half = self.halo_width() / 2.0;
         p.fill_around(line.grow(half), line.grow(-half), faded(HALO, opacity));
@@ -6355,12 +6218,8 @@ fn drawing_runs(points: &[Point], area: Rect, reach: f32) -> Vec<(std::ops::Rang
 /// corners, and every mark is at `opacity`; both 1.0 at rest.
 pub fn paint_selection_marks(p: &mut Painter<'_>, r: Rect, scale: u32, grow: f32, opacity: f32) {
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
-    let marks = Marks {
-        width: px(OUTLINE_DIP).max(1.0),
-        halo: px(HALO_DIP).max(1.0),
-        dashes: OUTLINE_DASHES,
-    };
-    let line = inset(RectF::from(r), marks.width / 2.0);
+    let marks = selection_marks_style(scale, false);
+    let line = selection_outline_line(r, marks.width, false);
     let look = FrameLook {
         outline: Some(Outline {
             opacity,
@@ -6398,35 +6257,8 @@ fn paint_frame(
     let brackets_shown = grown >= 0.5;
     // The round end adds half the thickness to an arm.
     let arm = (grown - thick / 2.0).max(0.0);
-    // On a small selection the brackets meet (also when only a sliver of outline would be
-    // left between them); their arms then overlap by the round end, so no notch shows.
-    let fit = |side: f32| {
-        if side / 2.0 - arm < thick {
-            (side / 2.0 + thick / 2.0).min(side)
-        } else {
-            arm
-        }
-    };
-    let (arm_x, arm_y) = (fit(w), fit(h));
-    let brackets = [
-        (line.left, line.top, 1.0, 1.0),
-        (line.right, line.top, -1.0, 1.0),
-        (line.right, line.bottom, -1.0, -1.0),
-        (line.left, line.bottom, 1.0, -1.0),
-    ]
-    .map(|(x, y, sx, sy)| {
-        [
-            PointF {
-                x,
-                y: y + sy * arm_y,
-            },
-            PointF { x, y },
-            PointF {
-                x: x + sx * arm_x,
-                y,
-            },
-        ]
-    });
+    let (arm_x, arm_y) = (bracket_arm(w, arm, thick), bracket_arm(h, arm, thick));
+    let brackets = corner_brackets(line, arm_x, arm_y);
 
     // The side handles come in from half their size.
     let size = 0.5 + 0.5 * look.grow;
@@ -6478,7 +6310,7 @@ fn paint_frame(
     let mut shown_len = 0;
     if brackets_shown {
         for b in &brackets {
-            if !apart || p.visible(points_bounds(b.as_slice()).grow(reach)) {
+            if !apart || p.visible(crate::painter::points_bounds(b.as_slice()).grow(reach)) {
                 shown[shown_len] = b.as_slice();
                 shown_len += 1;
             }
@@ -6570,141 +6402,49 @@ fn snap_tail_specs(
         out[len] = tail;
         len += 1;
     };
-    if guides.x.is_some() {
-        // Active corner end
-        let (top, bottom, sy, ey_pt) = if south {
-            (
-                r.bottom as f32,
-                r.bottom as f32 + active_len,
-                r.bottom as f32,
-                r.bottom as f32 + active_len,
-            )
-        } else {
-            (
-                r.top as f32 - active_len,
-                r.top as f32,
-                r.top as f32,
-                r.top as f32 - active_len,
-            )
-        };
-        push(SnapTail {
-            rect: RectF {
-                left: ex,
-                top,
-                right: ex + lw,
-                bottom,
-            },
-            start: PointF {
-                x: ex + lw / 2.0,
-                y: sy,
-            },
-            end: PointF {
-                x: ex + lw / 2.0,
-                y: ey_pt,
-            },
-            alpha: 0.92,
-        });
-        // Subtle anchor end
-        let (top, bottom, sy, ey_pt) = if south {
-            (
-                r.top as f32 - anchor_len,
-                r.top as f32,
-                r.top as f32,
-                r.top as f32 - anchor_len,
-            )
-        } else {
-            (
-                r.bottom as f32,
-                r.bottom as f32 + anchor_len,
-                r.bottom as f32,
-                r.bottom as f32 + anchor_len,
-            )
-        };
-        push(SnapTail {
-            rect: RectF {
-                left: ex,
-                top,
-                right: ex + lw,
-                bottom,
-            },
-            start: PointF {
-                x: ex + lw / 2.0,
-                y: sy,
-            },
-            end: PointF {
-                x: ex + lw / 2.0,
-                y: ey_pt,
-            },
-            alpha: 0.45,
-        });
-    }
-    if guides.y.is_some() {
-        // Active corner end
-        let (left, right, sx, ex_pt) = if east {
-            (
-                r.right as f32,
-                r.right as f32 + active_len,
-                r.right as f32,
-                r.right as f32 + active_len,
-            )
-        } else {
-            (
-                r.left as f32 - active_len,
-                r.left as f32,
-                r.left as f32,
-                r.left as f32 - active_len,
-            )
-        };
-        push(SnapTail {
-            rect: RectF {
-                left,
-                top: ey,
-                right,
-                bottom: ey + lw,
-            },
-            start: PointF {
-                x: sx,
-                y: ey + lw / 2.0,
-            },
-            end: PointF {
-                x: ex_pt,
-                y: ey + lw / 2.0,
-            },
-            alpha: 0.92,
-        });
-        // Subtle anchor end
-        let (left, right, sx, ex_pt) = if east {
-            (
-                r.left as f32 - anchor_len,
-                r.left as f32,
-                r.left as f32,
-                r.left as f32 - anchor_len,
-            )
-        } else {
-            (
-                r.right as f32,
-                r.right as f32 + anchor_len,
-                r.right as f32,
-                r.right as f32 + anchor_len,
-            )
-        };
-        push(SnapTail {
-            rect: RectF {
-                left,
-                top: ey,
-                right,
-                bottom: ey + lw,
-            },
-            start: PointF {
-                x: sx,
-                y: ey + lw / 2.0,
-            },
-            end: PointF {
-                x: ex_pt,
-                y: ey + lw / 2.0,
-            },
-            alpha: 0.45,
-        });
+    for (vertical, forward, low, high, edge) in [
+        (true, south, r.top, r.bottom, ex),
+        (false, east, r.left, r.right, ey),
+    ] {
+        if (vertical && guides.x.is_none()) || (!vertical && guides.y.is_none()) {
+            continue;
+        }
+        for (positive, length, alpha) in [(forward, active_len, 0.92), (!forward, anchor_len, 0.45)]
+        {
+            let start = (if positive { high } else { low }) as f32;
+            let end = if positive {
+                start + length
+            } else {
+                start - length
+            };
+            let (lo, hi) = if positive { (start, end) } else { (end, start) };
+            let mid = edge + lw / 2.0;
+            push(if vertical {
+                SnapTail {
+                    rect: RectF {
+                        left: edge,
+                        top: lo,
+                        right: edge + lw,
+                        bottom: hi,
+                    },
+                    start: PointF { x: mid, y: start },
+                    end: PointF { x: mid, y: end },
+                    alpha,
+                }
+            } else {
+                SnapTail {
+                    rect: RectF {
+                        left: lo,
+                        top: edge,
+                        right: hi,
+                        bottom: edge + lw,
+                    },
+                    start: PointF { x: start, y: mid },
+                    end: PointF { x: end, y: mid },
+                    alpha,
+                }
+            });
+        }
     }
     (out, len)
 }
@@ -6718,16 +6458,13 @@ fn paint_snap_tails(
     accent: [u8; 4],
     px: &impl Fn(f32) -> f32,
 ) {
-    let fade = f32::from(guides.fade) / 255.0;
-    let [b, g, red, _] = accent;
-    let alpha_u8 = |a: f32| (a.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let accent_at = |a: f32| [b, g, red, alpha_u8(a * fade)];
+    let ink = SnapInk::new(accent, guides.fade, guides.pulse);
     let (tails, len) = snap_tail_specs(r, guides, px);
     for tail in &tails[..len] {
         let stops = [
-            (0.0, accent_at(tail.alpha)),
-            (0.35, accent_at(tail.alpha * 0.55)),
-            (1.0, [b, g, red, 0]),
+            (0.0, ink.accent_at(tail.alpha)),
+            (0.35, ink.accent_at(tail.alpha * 0.55)),
+            (1.0, ink.accent_at(0.0)),
         ];
         p.fill_rect_gradient(tail.rect, tail.start, tail.end, &stops);
     }
@@ -6745,11 +6482,8 @@ fn paint_snap_edges(
     accent: [u8; 4],
     px: &impl Fn(f32) -> f32,
 ) {
-    let fade = f32::from(guides.fade) / 255.0;
-    let pulse = f32::from(guides.pulse) / 255.0;
-    let [b, g, red, _] = accent;
-    let alpha_u8 = |a: f32| (a.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let accent_at = |a: f32| [b, g, red, alpha_u8(a * fade)];
+    let ink = SnapInk::new(accent, guides.fade, guides.pulse);
+    let pulse = ink.pulse;
 
     // Solid luminous snapped sides with soft outer accent bloom and subtle contrast backing.
     let outline_w = px(OUTLINE_DIP).max(1.0);
@@ -6759,48 +6493,20 @@ fn paint_snap_edges(
     let cx = if east { line.right } else { line.left };
     let cy = if south { line.bottom } else { line.top };
 
-    let paint_edge = |p: &mut Painter<'_>, a: PointF, z: PointF| {
-        // Soft multi-pass outer bloom (no heavy blur allocation, crisp at 240 Hz).
-        let bloom_layers = [
-            (outline_w + px(5.5 + 3.0 * pulse), 0.10 + 0.10 * pulse),
-            (outline_w + px(3.0 + 1.5 * pulse), 0.22 + 0.14 * pulse),
-            (outline_w + px(1.2), 0.36 + 0.12 * pulse),
-        ];
-        for (w, a_val) in bloom_layers {
-            p.line(a, z, w, accent_at(a_val));
-        }
-        // Subtle dark contrast backing so the edge stays crisp on pure white windows.
-        p.line(
-            a,
-            z,
-            outline_w + px(1.0).max(1.0),
-            [0, 0, 0, alpha_u8(0.22 * fade)],
-        );
-        // Crisp solid accent core (opaque at rest so dashes underneath never bleed through).
-        p.line(a, z, outline_w, accent_at(1.0));
-        // Brief white specular flare during the 120 ms lock pulse.
-        if pulse > 0.02 {
-            p.line(
-                a,
-                z,
-                px(1.0).max(1.0),
-                [0xff, 0xff, 0xff, alpha_u8(0.55 * pulse * fade)],
-            );
-        }
-    };
-
     if guides.x.is_some() {
-        paint_edge(
+        ink.edge(
             p,
             PointF { x: cx, y: line.top },
             PointF {
                 x: cx,
                 y: line.bottom,
             },
+            outline_w,
+            px,
         );
     }
     if guides.y.is_some() {
-        paint_edge(
+        ink.edge(
             p,
             PointF {
                 x: line.left,
@@ -6810,6 +6516,8 @@ fn paint_snap_edges(
                 x: line.right,
                 y: cy,
             },
+            outline_w,
+            px,
         );
     }
 
@@ -6818,8 +6526,8 @@ fn paint_snap_edges(
         let dot_r = px(SNAP_DOT_DIP).max(2.0);
         let halo_r = dot_r + px(2.5 + 2.0 * pulse);
         let center = PointF { x: cx, y: cy };
-        p.fill_ellipse(center, halo_r, halo_r, accent_at(0.38 + 0.28 * pulse));
-        p.fill_ellipse(center, dot_r, dot_r, [0xff, 0xff, 0xff, alpha_u8(fade)]);
+        p.fill_ellipse(center, halo_r, halo_r, ink.accent_at(0.38 + 0.28 * pulse));
+        p.fill_ellipse(center, dot_r, dot_r, [0xff, 0xff, 0xff, ink.alpha(1.0)]);
     }
 }
 
@@ -6844,11 +6552,8 @@ fn paint_snap_point(
     accent: [u8; 4],
     px: &impl Fn(f32) -> f32,
 ) {
-    let fade = f32::from(guides.fade) / 255.0;
-    let pulse = f32::from(guides.pulse) / 255.0;
-    let [b, g, red, _] = accent;
-    let alpha_u8 = |a: f32| (a.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let accent_at = |a: f32| [b, g, red, alpha_u8(a * fade)];
+    let ink = SnapInk::new(accent, guides.fade, guides.pulse);
+    let (fade, pulse) = (ink.fade, ink.pulse);
 
     let (cx, cy) = match guides.pos_qpx {
         Some([qx, qy]) => (qx as f32 * 0.25 + 0.5, qy as f32 * 0.25 + 0.5),
@@ -6869,93 +6574,56 @@ fn paint_snap_point(
                 PointF { x: cx, y: cy },
                 PointF { x: rx, y: ry },
                 tether_w + px(1.0).max(1.0),
-                [0, 0, 0, alpha_u8(0.16 * fade)],
+                [0, 0, 0, ink.alpha(0.16)],
             );
             p.line(
                 PointF { x: cx, y: cy },
                 PointF { x: rx, y: ry },
                 tether_w,
-                accent_at(0.55),
+                ink.accent_at(0.55),
             );
         }
     }
 
-    let paint_feather_v = |p: &mut Painter<'_>, x: f32, y0: f32, y1: f32, lw: f32, peak: f32| {
-        let top = y0.min(y1);
-        let bottom = y0.max(y1);
+    let paint_feather = |p: &mut Painter<'_>,
+                         (x, y): (f32, f32),
+                         (ex, ey): (f32, f32),
+                         vertical: bool,
+                         lw: f32,
+                         peak: f32| {
+        let start = PointF { x, y };
+        let end = PointF { x: ex, y: ey };
+        let band = |w: f32| {
+            if vertical {
+                RectF {
+                    left: start.x - w / 2.0,
+                    right: start.x + w / 2.0,
+                    top: start.y.min(end.y),
+                    bottom: start.y.max(end.y),
+                }
+            } else {
+                RectF {
+                    left: start.x.min(end.x),
+                    right: start.x.max(end.x),
+                    top: start.y - w / 2.0,
+                    bottom: start.y + w / 2.0,
+                }
+            }
+        };
         let bloom_w = lw + px(2.4 + 1.4 * pulse);
         let bloom_peak = (0.20 + 0.14 * pulse) * peak;
         let bloom_stops = [
-            (0.0, accent_at(bloom_peak)),
-            (0.4, accent_at(bloom_peak * 0.35)),
-            (1.0, [b, g, red, 0]),
+            (0.0, ink.accent_at(bloom_peak)),
+            (0.4, ink.accent_at(bloom_peak * 0.35)),
+            (1.0, ink.accent_at(0.0)),
         ];
-        p.fill_rect_gradient(
-            RectF {
-                left: x - bloom_w / 2.0,
-                top,
-                right: x + bloom_w / 2.0,
-                bottom,
-            },
-            PointF { x, y: y0 },
-            PointF { x, y: y1 },
-            &bloom_stops,
-        );
+        p.fill_rect_gradient(band(bloom_w), start, end, &bloom_stops);
         let core_stops = [
-            (0.0, accent_at(peak)),
-            (0.45, accent_at(peak * 0.45)),
-            (1.0, [b, g, red, 0]),
+            (0.0, ink.accent_at(peak)),
+            (0.45, ink.accent_at(peak * 0.45)),
+            (1.0, ink.accent_at(0.0)),
         ];
-        p.fill_rect_gradient(
-            RectF {
-                left: x - lw / 2.0,
-                top,
-                right: x + lw / 2.0,
-                bottom,
-            },
-            PointF { x, y: y0 },
-            PointF { x, y: y1 },
-            &core_stops,
-        );
-    };
-
-    let paint_feather_h = |p: &mut Painter<'_>, y: f32, x0: f32, x1: f32, lw: f32, peak: f32| {
-        let left = x0.min(x1);
-        let right = x0.max(x1);
-        let bloom_w = lw + px(2.4 + 1.4 * pulse);
-        let bloom_peak = (0.20 + 0.14 * pulse) * peak;
-        let bloom_stops = [
-            (0.0, accent_at(bloom_peak)),
-            (0.4, accent_at(bloom_peak * 0.35)),
-            (1.0, [b, g, red, 0]),
-        ];
-        p.fill_rect_gradient(
-            RectF {
-                left,
-                top: y - bloom_w / 2.0,
-                right,
-                bottom: y + bloom_w / 2.0,
-            },
-            PointF { x: x0, y },
-            PointF { x: x1, y },
-            &bloom_stops,
-        );
-        let core_stops = [
-            (0.0, accent_at(peak)),
-            (0.45, accent_at(peak * 0.45)),
-            (1.0, [b, g, red, 0]),
-        ];
-        p.fill_rect_gradient(
-            RectF {
-                left,
-                top: y - lw / 2.0,
-                right,
-                bottom: y + lw / 2.0,
-            },
-            PointF { x: x0, y },
-            PointF { x: x1, y },
-            &core_stops,
-        );
+        p.fill_rect_gradient(band(lw), start, end, &core_stops);
     };
 
     let paint_solid_arm = |p: &mut Painter<'_>, a: PointF, z: PointF, w: f32| {
@@ -6963,22 +6631,22 @@ fn paint_snap_point(
             a,
             z,
             w + px(4.5 + 2.5 * pulse),
-            accent_at(0.12 + 0.10 * pulse),
+            ink.accent_at(0.12 + 0.10 * pulse),
         );
         p.line(
             a,
             z,
             w + px(2.2 + 1.2 * pulse),
-            accent_at(0.28 + 0.14 * pulse),
+            ink.accent_at(0.28 + 0.14 * pulse),
         );
-        p.line(a, z, w + px(1.0).max(1.0), [0, 0, 0, alpha_u8(0.32 * fade)]);
-        p.line(a, z, w, accent_at(1.0));
+        p.line(a, z, w + px(1.0).max(1.0), [0, 0, 0, ink.alpha(0.32)]);
+        p.line(a, z, w, ink.accent_at(1.0));
         if pulse > 0.02 {
             p.line(
                 a,
                 z,
                 px(1.0).max(1.0),
-                [0xff, 0xff, 0xff, alpha_u8(0.55 * pulse * fade)],
+                [0xff, 0xff, 0xff, ink.alpha(0.55 * pulse)],
             );
         }
     };
@@ -6999,46 +6667,74 @@ fn paint_snap_point(
             let hx = bx + f32::from(dx) * bracket;
             let vy = by + f32::from(dy) * bracket;
             // Feathered alignment extensions along both snapped edges.
-            paint_feather_h(p, by, hx, hx + f32::from(dx) * tail, tail_w, 0.78);
-            paint_feather_v(p, bx, vy, vy + f32::from(dy) * tail, tail_w, 0.78);
+            paint_feather(
+                p,
+                (hx, by),
+                (hx + f32::from(dx) * tail, by),
+                false,
+                tail_w,
+                0.78,
+            );
+            paint_feather(
+                p,
+                (bx, vy),
+                (bx, vy + f32::from(dy) * tail),
+                true,
+                tail_w,
+                0.78,
+            );
             // Subtle short back-ticks so the intersection reads crisply from outside the card too.
-            paint_feather_h(p, by, bx, bx - f32::from(dx) * (tail * 0.4), tail_w, 0.42);
-            paint_feather_v(p, bx, by, by - f32::from(dy) * (tail * 0.4), tail_w, 0.42);
+            paint_feather(
+                p,
+                (bx, by),
+                (bx - f32::from(dx) * (tail * 0.4), by),
+                false,
+                tail_w,
+                0.42,
+            );
+            paint_feather(
+                p,
+                (bx, by),
+                (bx, by - f32::from(dy) * (tail * 0.4)),
+                true,
+                tail_w,
+                0.42,
+            );
             // Crisp solid glowing L-bracket hugging the corner.
             paint_solid_arm(p, PointF { x: bx, y: by }, PointF { x: hx, y: by }, arm_w);
             paint_solid_arm(p, PointF { x: bx, y: by }, PointF { x: bx, y: vy }, arm_w);
         } else {
             // Symmetric intersection (+ divider cross): glowing centered viewfinder ticks.
             let half_arm = bracket * 0.75;
-            paint_feather_h(
+            paint_feather(
                 p,
-                cy,
-                cx - half_arm,
-                cx - half_arm - tail * 0.7,
+                (cx - half_arm, cy),
+                (cx - half_arm - tail * 0.7, cy),
+                false,
                 tail_w,
                 0.72,
             );
-            paint_feather_h(
+            paint_feather(
                 p,
-                cy,
-                cx + half_arm,
-                cx + half_arm + tail * 0.7,
+                (cx + half_arm, cy),
+                (cx + half_arm + tail * 0.7, cy),
+                false,
                 tail_w,
                 0.72,
             );
-            paint_feather_v(
+            paint_feather(
                 p,
-                cx,
-                cy - half_arm,
-                cy - half_arm - tail * 0.7,
+                (cx, cy - half_arm),
+                (cx, cy - half_arm - tail * 0.7),
+                true,
                 tail_w,
                 0.72,
             );
-            paint_feather_v(
+            paint_feather(
                 p,
-                cx,
-                cy + half_arm,
-                cy + half_arm + tail * 0.7,
+                (cx, cy + half_arm),
+                (cx, cy + half_arm + tail * 0.7),
+                true,
                 tail_w,
                 0.72,
             );
@@ -7072,31 +6768,31 @@ fn paint_snap_point(
         let dot_r = px(SNAP_DOT_DIP).max(2.25) * (0.6 + 0.4 * fade);
         let halo_r = dot_r + px(2.8 + 2.2 * pulse) * fade;
         let center = PointF { x: cx, y: cy };
-        p.fill_ellipse(center, halo_r, halo_r, accent_at(0.36 + 0.28 * pulse));
+        p.fill_ellipse(center, halo_r, halo_r, ink.accent_at(0.36 + 0.28 * pulse));
         p.fill_ellipse(
             center,
             dot_r + px(0.75).max(0.75),
             dot_r + px(0.75).max(0.75),
-            [0, 0, 0, alpha_u8(0.35 * fade)],
+            [0, 0, 0, ink.alpha(0.35)],
         );
-        p.fill_ellipse(center, dot_r, dot_r, [0xff, 0xff, 0xff, alpha_u8(fade)]);
+        p.fill_ellipse(center, dot_r, dot_r, [0xff, 0xff, 0xff, ink.alpha(1.0)]);
     } else {
         // Single-axis edge lock: feathered luminous alignment rail + crisp lock pip.
         let arm = px(SNAP_POINT_ARM_DIP).max(18.0) * (0.55 + 0.45 * fade);
         let lw = px(1.5).max(1.5);
         if guides.x.is_some() {
-            paint_feather_v(p, cx, cy, cy - arm, lw, 0.88);
-            paint_feather_v(p, cx, cy, cy + arm, lw, 0.88);
+            paint_feather(p, (cx, cy), (cx, cy - arm), true, lw, 0.88);
+            paint_feather(p, (cx, cy), (cx, cy + arm), true, lw, 0.88);
         }
         if guides.y.is_some() {
-            paint_feather_h(p, cy, cx, cx - arm, lw, 0.88);
-            paint_feather_h(p, cy, cx, cx + arm, lw, 0.88);
+            paint_feather(p, (cx, cy), (cx - arm, cy), false, lw, 0.88);
+            paint_feather(p, (cx, cy), (cx + arm, cy), false, lw, 0.88);
         }
         let pip_r = px(SNAP_DOT_DIP * 0.78).max(1.75) * (0.6 + 0.4 * fade);
         let halo_r = pip_r + px(2.0 + 1.5 * pulse) * fade;
         let center = PointF { x: cx, y: cy };
-        p.fill_ellipse(center, halo_r, halo_r, accent_at(0.30 + 0.24 * pulse));
-        p.fill_ellipse(center, pip_r, pip_r, [0xff, 0xff, 0xff, alpha_u8(fade)]);
+        p.fill_ellipse(center, halo_r, halo_r, ink.accent_at(0.30 + 0.24 * pulse));
+        p.fill_ellipse(center, pip_r, pip_r, [0xff, 0xff, 0xff, ink.alpha(1.0)]);
     }
 }
 
@@ -7175,24 +6871,6 @@ fn snap_guides_area(r: Rect, guides: SnapGuides, scale: u32) -> Option<Rect> {
     };
     area = area.union(&corner);
     (!area.is_empty()).then_some(area)
-}
-
-/// The bounds of `points`.
-fn points_bounds(points: &[PointF]) -> RectF {
-    points.iter().fold(
-        RectF {
-            left: f32::MAX,
-            top: f32::MAX,
-            right: f32::MIN,
-            bottom: f32::MIN,
-        },
-        |r, q| RectF {
-            left: r.left.min(q.x),
-            top: r.top.min(q.y),
-            right: r.right.max(q.x),
-            bottom: r.bottom.max(q.y),
-        },
-    )
 }
 
 #[cfg(test)]

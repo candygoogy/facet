@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use crate::theme::{FONT_TEXT, palette, text_width};
 use crate::widgets::controls::{focus_ring, shows_focus};
-use crate::widgets::motion::{hover_fade, set_hover, settle, transition};
+use crate::widgets::motion::{glide, hover_fade, set_hover, transition};
 use crate::widgets::tooltip::{tip, tip_delay_in};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -109,12 +109,7 @@ fn label_width(label: &'static str, window: &Window) -> f32 {
 /// Test lookup of the raised thumb (`VisualTestContext::debug_bounds`).
 pub const THUMB_SELECTOR: &str = "segmented-thumb";
 
-/// A key for one of the control's moving values (zero-allocation tuple id).
-fn key_part(id: &ElementId, what: &'static str) -> ElementId {
-    ElementId::from((id.clone(), what))
-}
-
-/// A key for one indexed segment's moving value (zero-allocation for up to 8 segments).
+/// A key for one indexed segment's moving value.
 fn key_ix(id: &ElementId, prefix: &'static str, ix: usize) -> ElementId {
     const W_IDS: [&str; 8] = ["w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7"];
     const SEG_IDS: [&str; 8] = [
@@ -187,7 +182,7 @@ impl Segmented {
             let text_w = width_cache.read(cx).entries[ix].1;
             let full = CLOSED + ICON_GAP + text_w;
             let end = if ix == selected { full } else { CLOSED };
-            let w: f32 = transition(key_ix(&id, "w", ix), end, settle(MOVE), window, cx);
+            let w: f32 = transition(key_ix(&id, "w", ix), end, glide(MOVE), window, cx);
             widths.push(w);
             ends.push(end);
             opens.push(((w - CLOSED) / (full - CLOSED)).clamp(0.0, 1.0));
@@ -199,7 +194,8 @@ impl Segmented {
         let left: f32 = ends[..selected].iter().map(|w| w + GAP).sum();
         let right = left + ends.get(selected).copied().unwrap_or(CLOSED);
         let mut edge = |what: &'static str, target: f32| -> f32 {
-            transition(key_part(&id, what), target, settle(MOVE), window, cx)
+            let key = ElementId::from((id.clone(), what));
+            transition(key, target, glide(MOVE), window, cx)
         };
         let fill_l = edge("l", left);
         let fill_r = edge("r", right);

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use snip_geometry::design::motion as table;
 
-use super::motion::{Blend, Dips, Motion, item_state, progress, shown_state};
+use super::motion::{Blend, Dips, Motion, item_state, linear, progress, shown_state};
 use super::{Bar, ControlId, ControlState, Flyout, FlyoutKind};
 use crate::easing::{decelerate, decelerate_inverse, glide};
 
@@ -31,10 +31,6 @@ pub const KNOB_SLIDE: Duration = Duration::from_millis(table::FAST_MS);
 /// its off and on looks to cross-fade (linear): the windows' ToggleSwitch, WinUI's
 /// `ControlFasterAnimationDuration`.
 pub const KNOB_MORPH: Duration = Duration::from_millis(table::FASTER_MS);
-
-fn linear(t: f32) -> f32 {
-    t.clamp(0.0, 1.0)
-}
 
 /// One switch's motion, the same in every surface as the windows' ToggleSwitch: its knob
 /// travels over [`KNOB_SLIDE`] on [`decelerate`], its off and on looks cross-fade over
@@ -670,16 +666,16 @@ impl FlyoutLooks {
         self.switches.retain(|(id, _)| shown(id));
         for c in &f.controls {
             // Swatches and segments are buttons: their own pace, not a menu row's.
-            if matches!(
+            let slider = matches!(
                 c.id,
                 ControlId::FrameItem(super::FrameItem::Slider(_))
                     | ControlId::SpotItem(super::SpotItem::Dim | super::SpotItem::Blur)
-            ) {
-                self.rows.set(c.id, c.state, now);
-            } else if matches!(
-                c.id,
-                ControlId::Swatch(_) | ControlId::FrameItem(_) | ControlId::SpotItem(_)
-            ) || super::flyout::is_segment(c.id)
+            );
+            if !slider
+                && (matches!(
+                    c.id,
+                    ControlId::Swatch(_) | ControlId::FrameItem(_) | ControlId::SpotItem(_)
+                ) || super::flyout::is_segment(c.id))
             {
                 self.rings.set(c.id, c.state, now);
             } else {

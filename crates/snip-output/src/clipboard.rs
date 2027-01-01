@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DESTROYCLIPBOARD, WM_RENDERALLFORMATS,
     WM_RENDERFORMAT, WNDCLASSW,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 use crate::encode::{
     UNPREMUL_RECIP, decode_pasted_png, decode_png, encode_png_fast, encode_png_fast_atomic,
@@ -656,14 +656,18 @@ pub(crate) fn parse_drop_files(block: &[u8]) -> Option<Vec<PathBuf>> {
 /// The clipboard format id of "Preferred DropEffect" (cached once registered).
 pub(crate) fn drop_effect_format() -> u32 {
     static ID: AtomicU32 = AtomicU32::new(0);
-    let cached = ID.load(Ordering::Relaxed);
+    cached_format(&ID, w!("Preferred DropEffect"))
+}
+
+fn cached_format(cache: &AtomicU32, name: PCWSTR) -> u32 {
+    let cached = cache.load(Ordering::Relaxed);
     if cached != 0 {
         return cached;
     }
     // SAFETY: a static NUL-terminated name; registering an existing name returns its id.
-    let id = unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) };
+    let id = unsafe { RegisterClipboardFormatW(name) };
     if id != 0 {
-        ID.store(id, Ordering::Relaxed);
+        cache.store(id, Ordering::Relaxed);
     }
     id
 }
@@ -1466,16 +1470,7 @@ fn create_owner_window() -> Result<HWND, WinError> {
 /// The clipboard format id of "PNG" (cached once registered).
 pub(crate) fn png_format() -> u32 {
     static ID: AtomicU32 = AtomicU32::new(0);
-    let cached = ID.load(Ordering::Relaxed);
-    if cached != 0 {
-        return cached;
-    }
-    // SAFETY: a static NUL-terminated name; registering an existing name returns its id.
-    let id = unsafe { RegisterClipboardFormatW(w!("PNG")) };
-    if id != 0 {
-        ID.store(id, Ordering::Relaxed);
-    }
-    id
+    cached_format(&ID, w!("PNG"))
 }
 
 /// The owner window's procedure. Runs on the owner thread only.
@@ -2035,7 +2030,7 @@ fn write_bands(pixels: &mut [u8], stride: usize, rows: impl Fn(&mut [u8], usize)
 /// Copies one premultiplied BGRA row into `dst` as straight-alpha BGRA in a single pass:
 /// opaque runs copy directly, fully transparent runs zero directly, and only mixed blocks
 /// unpremultiply pixel by pixel.
-fn copy_row_straight(src: &[u8], dst: &mut [u8]) {
+pub(crate) fn copy_row_straight(src: &[u8], dst: &mut [u8]) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {

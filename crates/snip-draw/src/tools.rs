@@ -557,11 +557,7 @@ impl ToolState {
     fn cancel(&mut self) -> Effect {
         match self.active.take() {
             None => Effect::None,
-            Some(Active::Ignored) => {
-                self.active = Some(Active::Ignored);
-                Effect::None
-            }
-            Some(Active::Erasing) => {
+            Some(Active::Ignored | Active::Erasing) => {
                 self.active = Some(Active::Ignored);
                 Effect::None
             }
@@ -860,18 +856,8 @@ impl ToolState {
                     },
                 ),
                 Object::Blur(bl) => {
-                    let r = upright(bl.rect);
-                    (
-                        PointF {
-                            x: r.left,
-                            y: r.top,
-                        },
-                        PointF {
-                            x: r.right,
-                            y: r.bottom,
-                        },
-                        &FOUR_CORNERS,
-                    )
+                    let (a, b) = blur_corners(bl.rect);
+                    (a, b, &FOUR_CORNERS)
                 }
                 _ => (p, p, &[]),
             };
@@ -984,6 +970,20 @@ fn big_enough(o: &Object) -> bool {
     }
 }
 
+fn blur_corners(rect: RectF) -> (PointF, PointF) {
+    let r = upright(rect);
+    (
+        PointF {
+            x: r.left,
+            y: r.top,
+        },
+        PointF {
+            x: r.right,
+            y: r.bottom,
+        },
+    )
+}
+
 /// The shape or blur as a drag from `grab` to `p` leaves it; `shift` snaps a rotation.
 fn moved(original: &Object, grab: PointF, handle: Grab, p: PointF, shift: bool) -> Object {
     let (dx, dy) = (p.x - grab.x, p.y - grab.y);
@@ -999,20 +999,8 @@ fn moved(original: &Object, grab: PointF, handle: Grab, p: PointF, shift: bool) 
             Object::Shape(Shape { a, b, ..*s })
         }
         (Object::Blur(bl), _) => {
-            let r = upright(bl.rect);
-            let (a, b) = move_corners(
-                PointF {
-                    x: r.left,
-                    y: r.top,
-                },
-                PointF {
-                    x: r.right,
-                    y: r.bottom,
-                },
-                handle,
-                dx,
-                dy,
-            );
+            let (a, b) = blur_corners(bl.rect);
+            let (a, b) = move_corners(a, b, handle, dx, dy);
             Object::Blur(Blur {
                 rect: upright(RectF {
                     left: a.x,

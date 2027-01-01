@@ -248,10 +248,7 @@ impl MainWindow {
 
     /// Live morph progress (`0.0` = Home, `1.0` = Settings) of the unified title bar at `now`.
     pub fn title_morph_at(&self, now: Instant, reduce_motion: bool) -> f32 {
-        let rest = match self.view {
-            View::Home => 0.0,
-            View::Settings => 1.0,
-        };
+        let rest = self.view.ix() as f32;
         if reduce_motion {
             return rest;
         }
@@ -394,10 +391,7 @@ impl MainWindow {
         let was_turning = active_turn.is_some();
         let title_from = match active_turn {
             Some((_, _, prev_title, _)) => prev_title,
-            None => match from {
-                View::Home => 0.0,
-                View::Settings => 1.0,
-            },
+            None => from.ix() as f32,
         };
         let views = ViewTurn::start(prev.map(|t| &t.views), from, view, 0.0, now);
         match from {

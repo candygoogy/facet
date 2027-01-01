@@ -5,7 +5,10 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use crate::common::{changed_only_in, ids, inside, monitor, paint_offscreen, rect};
+use crate::common::{
+    changed_only_in, control_rect as cell, ids, inside, monitor, paint_offscreen, rect,
+    row_control as row,
+};
 use snip_geometry::{Bitmap, Mode, Point, Rect, Size};
 use snip_render::{
     Backdrop, Backend, BarAnimations, ControlId, ControlState, DotOpacity, Motion, Painter, RecMic,
@@ -83,19 +86,18 @@ fn record_bar_controls_and_labels() {
             RecStop
         ]
     );
-    let c = |bar: &snip_render::Bar, id| bar.controls.iter().find(|c| c.id == id).unwrap().clone();
     assert_eq!(
-        c(&bar, RecTime).state,
+        row(&bar, RecTime).state,
         ControlState::Disabled,
         "not a button"
     );
-    assert_eq!(c(&bar, RecPause).tooltip, "Pause recording");
-    assert_eq!(c(&bar, RecStop).tooltip, "Stop recording");
-    assert_eq!(c(&bar, RecDiscard).tooltip, "Discard recording");
-    assert_eq!(c(&bar, RecSystemSound).tooltip, "Mute system audio");
-    assert_eq!(c(&bar, RecSystemSound).state, ControlState::Checked);
-    assert_eq!(c(&bar, RecMicrophone).tooltip, "Unmute microphone");
-    assert_eq!(c(&bar, RecMicrophone).state, ControlState::Normal);
+    assert_eq!(row(&bar, RecPause).tooltip, "Pause recording");
+    assert_eq!(row(&bar, RecStop).tooltip, "Stop recording");
+    assert_eq!(row(&bar, RecDiscard).tooltip, "Discard recording");
+    assert_eq!(row(&bar, RecSystemSound).tooltip, "Mute system audio");
+    assert_eq!(row(&bar, RecSystemSound).state, ControlState::Checked);
+    assert_eq!(row(&bar, RecMicrophone).tooltip, "Unmute microphone");
+    assert_eq!(row(&bar, RecMicrophone).state, ControlState::Normal);
     // The time slot fits what it shows. Recording, the time alone: the same width from
     // second to second, wider when it gains a digit (10:00, 1:00:00, 10:00:00). Paused,
     // the wider of the time and "Paused", which take turns: wider than "0:07", and the
@@ -139,18 +141,18 @@ fn record_bar_controls_and_labels() {
         ..state(true, RecMic::On)
     };
     let bar = record_bar(zone, m, 100, &paused);
-    assert_eq!(c(&bar, RecPause).tooltip, "Resume recording");
-    assert_eq!(c(&bar, RecSystemSound).tooltip, "Unmute system audio");
-    assert_eq!(c(&bar, RecSystemSound).state, ControlState::Normal);
-    assert_eq!(c(&bar, RecMicrophone).tooltip, "Mute microphone");
-    assert_eq!(c(&bar, RecMicrophone).state, ControlState::Checked);
+    assert_eq!(row(&bar, RecPause).tooltip, "Resume recording");
+    assert_eq!(row(&bar, RecSystemSound).tooltip, "Unmute system audio");
+    assert_eq!(row(&bar, RecSystemSound).state, ControlState::Normal);
+    assert_eq!(row(&bar, RecMicrophone).tooltip, "Mute microphone");
+    assert_eq!(row(&bar, RecMicrophone).state, ControlState::Checked);
 
     let blocked = state(
         false,
         RecMic::Unavailable("We don\u{2019}t have access to your microphone."),
     );
     let bar = record_bar(zone, m, 100, &blocked);
-    let mic = c(&bar, RecMicrophone);
+    let mic = row(&bar, RecMicrophone);
     assert_eq!(mic.state, ControlState::Disabled);
     assert_eq!(
         mic.tooltip,
@@ -173,13 +175,11 @@ fn capture_bar_video_side_and_start() {
     use ControlId::*;
     // Quick markup and More tools leave the bar on the video side: recording has neither.
     assert_eq!(ids(&bar), [ModeMenu, Photo, Video, Close]);
-    let tip =
-        |bar: &snip_render::Bar, id| bar.controls.iter().find(|c| c.id == id).unwrap().tooltip;
-    assert_eq!(tip(&bar, ModeMenu), "Recording area");
-    assert_eq!(tip(&bar, Close), "Cancel recording (Esc)");
+    assert_eq!(row(&bar, ModeMenu).tooltip, "Recording area");
+    assert_eq!(row(&bar, Close).tooltip, "Cancel recording (Esc)");
     let photo = capture_bar(&m, Mode::Rectangle, true, true, false, false);
-    assert_eq!(tip(&photo, ModeMenu), "Screenshot area");
-    assert_eq!(tip(&photo, Close), "Close (Esc)");
+    assert_eq!(row(&photo, ModeMenu).tooltip, "Screenshot area");
+    assert_eq!(row(&photo, Close).tooltip, "Close (Esc)");
 
     // Start sits where the Quick markup toolbar would, 8 DIPs under the selection.
     let selection = rect(400, 300, 1200, 700);
@@ -196,18 +196,16 @@ fn capture_bar_video_side_and_start() {
             RecStart
         ]
     );
-    assert_eq!(tip(&start, RecStart), "Start recording");
-    assert_eq!(tip(&start, Close), "Cancel recording (Esc)");
-    assert_eq!(tip(&start, RecSystemSound), "Mute system audio");
-    assert_eq!(tip(&start, RecMicrophone), "Unmute microphone");
+    assert_eq!(row(&start, RecStart).tooltip, "Start recording");
+    assert_eq!(row(&start, Close).tooltip, "Cancel recording (Esc)");
+    assert_eq!(row(&start, RecSystemSound).tooltip, "Mute system audio");
+    assert_eq!(row(&start, RecMicrophone).tooltip, "Unmute microphone");
     assert_eq!(start.rect.top, 708);
     assert_eq!(start.rect.right, 1200);
     assert!(inside(start.rect, m.bounds));
     let muted = start_bar(selection, m.bounds, 100, &start_state(false, true));
-    let state =
-        |bar: &snip_render::Bar, id| bar.controls.iter().find(|c| c.id == id).unwrap().state;
-    assert_eq!(state(&muted, RecSystemSound), ControlState::Normal);
-    assert_eq!(state(&muted, RecMicrophone), ControlState::Checked);
+    assert_eq!(row(&muted, RecSystemSound).state, ControlState::Normal);
+    assert_eq!(row(&muted, RecMicrophone).state, ControlState::Checked);
     // The size shown is the recorded part's, each side even.
     let monitors = [rect(0, 0, 1920, 1080), rect(1920, 0, 3840, 1080)];
     assert_eq!(
@@ -234,7 +232,6 @@ fn start_state(system_sound: bool, microphone: bool) -> StartBarState {
 fn the_start_bar_and_the_record_bar_coincide() {
     use ControlId::*;
     let area = rect(0, 0, 1920, 1040);
-    let cell = |bar: &snip_render::Bar, id| bar.controls.iter().find(|c| c.id == id).unwrap().rect;
     for scale in [100, 125, 150] {
         for zone in [
             rect(400, 300, 1200, 700),
@@ -666,12 +663,7 @@ fn time_slot_paint_touches_only_the_slot() {
             "the {label} alone paints as the whole bar does"
         );
     };
-    let slot = bar
-        .controls
-        .iter()
-        .find(|c| c.id == ControlId::RecTime)
-        .unwrap()
-        .rect;
+    let slot = cell(&bar, ControlId::RecTime);
     check(
         "slot",
         slot,

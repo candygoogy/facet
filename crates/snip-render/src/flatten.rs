@@ -9,6 +9,7 @@ use std::sync::Arc;
 use snip_win::{CopyJob, Taken, Wake, WinError, copy_off_thread};
 
 use crate::draw::{Backing, ViewTransform, paint_document};
+use crate::renderer::tiles::needs_tiles;
 use crate::renderer::{BandRows, Image, ReadBack, Renderer, Target, copy_rows_into};
 
 /// The picture `base`, whose top-left pixel sits at `origin` in drawing coordinates, with
@@ -81,7 +82,7 @@ pub fn start_flatten_image(
         (Some(Bitmap::new(size)), None)
     } else if doc.borrow().picture_change() != PictureChange::Paint {
         (Some(copy_part(base, origin, bounds)), None)
-    } else if needs_bands(size) {
+    } else if needs_tiles(size) {
         // Larger than one target can be: painted and read back band by band, one band a
         // turn, never all of it on this one ([`Bands`]).
         let bands = Bands::start(
@@ -335,7 +336,7 @@ fn paint_parts_into(
         );
     }
     p.finish()?;
-    let picture = joined.image();
+    let picture = joined.as_image();
     let origin = Point {
         x: bounds.left,
         y: bounds.top,
@@ -402,7 +403,7 @@ fn flatten_with(
             }
             None => None,
         };
-        if !needs_bands(size)
+        if !needs_tiles(size)
             && u64::from(size.w) * u64::from(size.h) >= 256 * 1024
             && let Some(image) = image
             && image.tiles.is_none()
@@ -474,16 +475,10 @@ fn copy_part(base: &Bitmap, origin: Point, bounds: Rect) -> Bitmap {
     out
 }
 
-/// How a flattening larger than one target can be ([`needs_bands`]) is cut: into bands of
+/// How a flattening larger than one target can be ([`needs_tiles`]) is cut: into bands of
 /// 4096 pixels (a quarter of the largest side keeps the target and each read-back small next
 /// to the picture) along each side longer than [`crate::renderer::tiles::MAX_SIDE`].
 const BANDS: (u32, u32) = (4096, crate::renderer::tiles::MAX_SIDE);
-
-/// Whether a flattening of `size` is larger than one target (one bitmap of the graphics
-/// card) can be, either way.
-fn needs_bands(size: Size) -> bool {
-    size.w > crate::renderer::tiles::MAX_SIDE || size.h > crate::renderer::tiles::MAX_SIDE
-}
 
 /// `image` (`base` pixels, its top-left at `origin`) with `doc` painted over it, cut to
 /// `bounds`, keeping the premultiplied pixels the encoders expect.
@@ -495,7 +490,7 @@ fn paint(
     origin: Point,
     bounds: Rect,
 ) -> Result<Bitmap, WinError> {
-    if needs_bands(bounds.size()) {
+    if needs_tiles(bounds.size()) {
         return paint_in_bands(r, base, image, doc, origin, bounds, BANDS);
     }
     let target = paint_into(r, base, image, doc, origin, bounds)?;
@@ -838,7 +833,7 @@ fn row_areas(
     }
     image.dev.check().ok()?;
     let origin = Point::default();
-    let banded = needs_bands(size);
+    let banded = needs_tiles(size);
     let parts = if banded {
         band_parts(bounds, BANDS)
     } else {
@@ -895,14 +890,18 @@ fn start_strip(
         ),
         None => (image, Point::default()),
     };
-    paint_band(
+    paint_region(
         target,
         source.size(),
         Some(source),
         doc,
         at,
         part,
-        needs_bands(bounds.size()).then_some(bounds),
+        if needs_tiles(bounds.size()) {
+            Extent::Band(bounds)
+        } else {
+            Extent::Whole
+        },
     )
     .ok()?;
     let local = strip.translate(-part.left, -part.top);
@@ -976,14 +975,14 @@ impl<D: std::borrow::Borrow<Document>> Bands<D> {
             return Ok(());
         }
         self.target.resize(part.size())?;
-        paint_band(
+        paint_region(
             &mut self.target,
             self.base,
             self.image.as_ref(),
             self.doc.borrow(),
             self.origin,
             part,
-            Some(self.bounds),
+            Extent::Band(self.bounds),
         )?;
         let keep = self.spare.pop();
         let rb = if let Some((_, marked)) = &mut self.marks
@@ -1178,7 +1177,7 @@ fn paint_into(
     bounds: Rect,
 ) -> Result<Target, WinError> {
     let mut target = r.offscreen(bounds.size())?;
-    paint_band(&mut target, base, image, doc, origin, bounds, None)?;
+    paint_region(&mut target, base, image, doc, origin, bounds, Extent::Whole)?;
     Ok(target)
 }
 
@@ -1212,28 +1211,6 @@ enum Extent {
     Whole,
     Band(Rect),
     Sample(Rect),
-}
-
-/// Paints [`paint`]'s picture of `bounds` into `target`, which has its size: all of it, or
-/// (`band_of`) the part of the painting of `band_of` that `bounds` is.
-fn paint_band(
-    target: &mut Target,
-    base: Size,
-    image: Option<&Image>,
-    doc: &Document,
-    origin: Point,
-    bounds: Rect,
-    band_of: Option<Rect>,
-) -> Result<(), WinError> {
-    paint_region(
-        target,
-        base,
-        image,
-        doc,
-        origin,
-        bounds,
-        band_of.map_or(Extent::Whole, Extent::Band),
-    )
 }
 
 fn paint_region(
@@ -1603,7 +1580,7 @@ mod tests {
             let mut doc = Document::new(size);
             assert!(doc.set_crop(Some(crop)));
             let cut = (crop.top
-                + if needs_bands(size) {
+                + if needs_tiles(size) {
                     BANDS.0 as i32
                 } else {
                     41
@@ -2264,7 +2241,16 @@ mod tests {
             };
             target.resize(part.size()).unwrap();
             let origin = Point { x: 0, y: 0 };
-            paint_band(&mut target, base, image, doc, origin, part, Some(bounds)).unwrap();
+            paint_region(
+                &mut target,
+                base,
+                image,
+                doc,
+                origin,
+                part,
+                Extent::Band(bounds),
+            )
+            .unwrap();
             let got = target.read_back().unwrap();
             let at = y0 as usize * stride;
             flat.bgra[at..at + got.bgra.len()].copy_from_slice(&got.bgra);

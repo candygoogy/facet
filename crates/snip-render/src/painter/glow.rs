@@ -164,19 +164,7 @@ impl Painter<'_> {
             return;
         }
         let reach = bands.iter().map(|b| b.0).fold(0.0, f32::max);
-        let (mut left, mut top, mut right, mut bottom) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        for p in points {
-            left = left.min(p.x);
-            top = top.min(p.y);
-            right = right.max(p.x);
-            bottom = bottom.max(p.y);
-        }
-        let around = RectF {
-            left: left - reach - 1.0,
-            top: top - reach - 1.0,
-            right: right + reach + 1.0,
-            bottom: bottom + reach + 1.0,
-        };
+        let around = super::points_bounds(points).grow(reach).grow(1.0);
         if !self.visible(around) {
             return;
         }
@@ -242,7 +230,7 @@ impl Painter<'_> {
     }
 }
 
-fn rect_of(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+pub(super) fn rect_of(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
     Rect {
         left,
         top,

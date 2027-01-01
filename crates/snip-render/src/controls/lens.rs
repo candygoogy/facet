@@ -9,7 +9,7 @@
 //!
 //! Layout ([`lens`]) and motion ([`LensMotion`]) are pure; [`LensView::paint`] paints.
 
-use std::fmt::Write as _;
+use std::io::Write as _;
 use std::time::{Duration, Instant};
 
 use snip_geometry::design::motion as table;
@@ -109,25 +109,11 @@ pub struct Lens {
 
 /// Formats `at` as `"x, y"` into a stack buffer with zero heap allocation.
 fn format_position_buf(at: Point) -> ([u8; 32], u8) {
-    struct Buf {
-        bytes: [u8; 32],
-        len: usize,
-    }
-    impl std::fmt::Write for Buf {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            let room = self.bytes.len() - self.len;
-            let n = s.len().min(room);
-            self.bytes[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
-            self.len += n;
-            Ok(())
-        }
-    }
-    let mut buf = Buf {
-        bytes: [0u8; 32],
-        len: 0,
-    };
+    let mut bytes = [0u8; 32];
+    let mut buf = &mut bytes[..];
     let _ = write!(buf, "{}, {}", at.x, at.y);
-    (buf.bytes, buf.len as u8)
+    let left = buf.len();
+    (bytes, (bytes.len() - left) as u8)
 }
 
 impl Lens {
@@ -139,12 +125,7 @@ impl Lens {
     pub fn area(&self) -> Rect {
         let reach = dip_to_px(REACH_DIP, self.scale_percent);
         let f = self.frame;
-        let frame = Rect {
-            left: f.left - reach,
-            top: f.top - reach,
-            right: f.right + reach,
-            bottom: f.bottom + reach,
-        };
+        let frame = f.grow(reach);
         let l = self.label;
         let shadow = LABEL_SHADOW_PX + 1;
         let label = Rect {
@@ -313,7 +294,13 @@ impl LensView {
 
 /// The lens's soft shadow, the flyouts', kept in `backdrop` (one picture per size and
 /// theme).
-fn paint_shadow(p: &mut Painter<'_>, frame: Rect, scale: u32, dark: bool, backdrop: &Backdrop) {
+pub(super) fn paint_shadow(
+    p: &mut Painter<'_>,
+    frame: Rect,
+    scale: u32,
+    dark: bool,
+    backdrop: &Backdrop,
+) {
     let radius = dip_to_px(RADIUS_DIP, scale) as f32;
     let layers = shadow_layers(theme(dark).shadow, scale);
     p.soft_shadow(backdrop, RectF::from(frame), radius, &layers, 1.0);

@@ -10,8 +10,8 @@ use gpui::{AnyElement, App, Entity, IntoElement as _, ParentElement as _};
 use snip_ipc::AudioChoice;
 use snip_settings::{AfterStop, GameHudMode, Settings, Shortcuts};
 
+use super::Model;
 use super::screenshots::{AUTO_SAVE_OFF, FolderCard, folder_card, select_control};
-use super::{Model, switch_card, switch_card_disabled};
 use crate::widgets::card::{CardGroup, HeroState, SettingsCard, section_header};
 use crate::widgets::icon::glyph;
 
@@ -37,10 +37,12 @@ const GAME_HUD_MODES: [(GameHudMode, &str); 3] = [
 /// The recording shortcut shown in descriptions: the user's extra record key when set,
 /// otherwise the primary record shortcut.
 pub(super) fn active_record_key(shortcuts: &Shortcuts) -> String {
-    match shortcuts.extra_record {
-        Some(extra) => super::spaced(&extra.to_string()),
-        None => super::spaced(&shortcuts.record.to_string()),
-    }
+    super::spaced(
+        &shortcuts
+            .extra_record
+            .unwrap_or(shortcuts.record)
+            .to_string(),
+    )
 }
 
 /// Description for the selected full-screen game indicator mode.
@@ -96,12 +98,11 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let show_game_save = !r.auto_save && r.game_mode;
     let auto_save = CardGroup::new()
         .row(
-            switch_card_disabled(
+            setting_switch!(
+                switch_card_disabled,
                 model,
-                "recording.auto_save",
+                recording.auto_save,
                 "Automatically save screen recordings",
-                |s| s.recording.auto_save,
-                |s, v| s.recording.auto_save = v,
                 off,
                 cx,
             )
@@ -111,12 +112,11 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             .description("When off, clips are copied and kept in a temporary folder for 24 hours"),
         )
         .row_if(
-            switch_card_disabled(
+            setting_switch!(
+                switch_card_disabled,
                 model,
-                "recording.game_always_save",
+                recording.game_always_save,
                 "Save full-screen game clips",
-                |s| s.recording.game_always_save,
-                |s, v| s.recording.game_always_save = v,
                 off || !show_game_save,
                 cx,
             )
@@ -126,12 +126,11 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             show_game_save,
         );
 
-    let enabled = switch_card(
+    let enabled = setting_switch!(
+        switch_card,
         model,
-        "recording.enabled",
+        recording.enabled,
         "Screen recording",
-        |s| s.recording.enabled,
-        |s, v| s.recording.enabled = v,
         cx,
     )
     .icon(glyph::VIDEO)
@@ -192,23 +191,21 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             .disabled(off)
             .tnum(),
         );
-    let pointer = switch_card_disabled(
+    let pointer = setting_switch!(
+        switch_card_disabled,
         model,
-        "recording.pointer",
+        recording.pointer,
         "Mouse pointer",
-        |s| s.recording.pointer,
-        |s, v| s.recording.pointer = v,
         off,
         cx,
     )
     .icon(glyph::MOUSE)
     .description("Shown in recordings");
-    let countdown = switch_card_disabled(
+    let countdown = setting_switch!(
+        switch_card_disabled,
         model,
-        "recording.countdown",
+        recording.countdown,
         "Countdown",
-        |s| s.recording.countdown,
-        |s, v| s.recording.countdown = v,
         off,
         cx,
     )
@@ -240,12 +237,11 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
 
     let game_mode = CardGroup::new()
         .row(
-            switch_card_disabled(
+            setting_switch!(
+                switch_card_disabled,
                 model,
-                "recording.game_mode",
+                recording.game_mode,
                 "Instant recording in full-screen games",
-                |s| s.recording.game_mode,
-                |s, v| s.recording.game_mode = v,
                 off,
                 cx,
             )
@@ -274,12 +270,11 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             show_game_children,
         )
         .row_if(
-            switch_card_disabled(
+            setting_switch!(
+                switch_card_disabled,
                 model,
-                "recording.game_sound_cue",
+                recording.game_sound_cue,
                 "Audio cue",
-                |s| s.recording.game_sound_cue,
-                |s, v| s.recording.game_sound_cue = v,
                 off || !r.game_mode,
                 cx,
             )

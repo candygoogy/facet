@@ -5,10 +5,11 @@
 #![allow(clippy::unwrap_used)]
 
 use crate::common::{
-    default_accent, ids, inside, on_grey, paint_offscreen, rect, write_readme_still,
+    control_rect, default_accent, ids, inside, on_grey, paint_offscreen, rect, solid_bitmap,
+    write_readme_still,
 };
 use snip_draw::{BlurToolLook, PALETTE, ShapeKind, Tool, default_style};
-use snip_geometry::{Mode, Monitor, MonitorId, Point, Rect, Size};
+use snip_geometry::{Mode, Monitor, MonitorId, Point, Size};
 use snip_render::{
     Backend, Bar, ControlId, ControlState, FlyoutKind, Motion, RecordAction, Renderer,
     START_OVER_HINT, TextTools, ToolbarKind, assert_picture, capture_bar, crop_toolbar, flyout,
@@ -117,12 +118,12 @@ fn text_button_fits_both_bars_with_and_without_ocr() {
                         .windows(2)
                         .all(|w| w[0].rect.right < w[1].rect.left)
                 );
-                let button = anchor_of(&bar, AddText);
+                let button = control_rect(&bar, AddText);
                 assert_eq!(bar.hit(crate::common::centre(button)), Some(AddText));
-                assert_eq!(button.width(), anchor_of(&bar, Pen).width());
+                assert_eq!(button.width(), control_rect(&bar, Pen).width());
                 assert_eq!(
-                    button.left - anchor_of(&bar, Shapes).right,
-                    anchor_of(&bar, Blur).left - button.right
+                    button.left - control_rect(&bar, Shapes).right,
+                    control_rect(&bar, Blur).left - button.right
                 );
             }
         }
@@ -194,10 +195,6 @@ fn the_active_tool_is_checked_and_inks_show_their_colour() {
     assert!(ink(ControlId::Highlighter).is_some());
 }
 
-fn anchor_of(bar: &Bar, id: ControlId) -> Rect {
-    bar.controls.iter().find(|c| c.id == id).unwrap().rect
-}
-
 #[test]
 fn flyout_stays_inside_its_bounds() {
     let bounds = rect(0, 0, 800, 600);
@@ -220,7 +217,7 @@ fn flyout_stays_inside_its_bounds() {
 #[test]
 fn flyout_opens_below_its_button_when_there_is_room() {
     let bar = toolbar(ToolbarKind::Overlay, Tool::Pen, true, true);
-    let pen = anchor_of(&bar, ControlId::Pen).translate(300, 100);
+    let pen = control_rect(&bar, ControlId::Pen).translate(300, 100);
     let f = flyout(
         FlyoutKind::Pen,
         pen,
@@ -384,7 +381,7 @@ fn tooltip_stays_inside_the_bounds() {
     assert!(inside(t.rect, bounds), "{:?}", t.rect);
     let t = tooltip_for(&bar, ControlId::Undo, rect(0, 0, 2000, 2000)).unwrap();
     // Clear of the bar, not only of its button.
-    assert!(anchor_of(&bar, ControlId::Undo).bottom < bar.rect.bottom);
+    assert!(control_rect(&bar, ControlId::Undo).bottom < bar.rect.bottom);
     assert_eq!(t.rect.top, bar.rect.bottom + 6);
     let low = bar.translate(0, 800 - bar.rect.bottom);
     let t = tooltip_for(&low, ControlId::Undo, rect(0, 0, 2000, 804)).unwrap();
@@ -499,14 +496,14 @@ fn controls_pictures(r: &Renderer, scale: u32) {
     .translate(px(8), px(80));
     let pen = flyout(
         FlyoutKind::Pen,
-        anchor_of(&over, ControlId::Pen),
+        control_rect(&over, ControlId::Pen),
         bounds,
         scale,
         &style,
     );
     let shapes = flyout(
         FlyoutKind::Shapes(ShapeKind::Oval),
-        anchor_of(&ed, ControlId::Shapes),
+        control_rect(&ed, ControlId::Shapes),
         bounds,
         scale,
         &style,
@@ -558,7 +555,7 @@ fn blur_flyout_pictures() {
         .translate(8, 8);
         let f = flyout(
             FlyoutKind::Blur,
-            anchor_of(&bar, ControlId::Blur),
+            control_rect(&bar, ControlId::Blur),
             bounds,
             100,
             &style,
@@ -629,7 +626,7 @@ fn corner_marks(
     id: ControlId,
     background: [u8; 4],
 ) -> usize {
-    let r = bar.controls.iter().find(|c| c.id == id).unwrap().rect;
+    let r = control_rect(bar, id);
     let mut n = 0;
     for y in (r.bottom - 12)..r.bottom {
         for x in (r.right - 12)..r.right {
@@ -703,7 +700,7 @@ fn a_flyout_slides_in_from_the_toolbars_side() {
     let bar = toolbar(ToolbarKind::Overlay, Tool::Pen, false, false).translate(100, 20);
     let below = flyout(
         FlyoutKind::Pen,
-        anchor_of(&bar, ControlId::Pen),
+        control_rect(&bar, ControlId::Pen),
         bounds,
         150,
         &style,
@@ -714,7 +711,7 @@ fn a_flyout_slides_in_from_the_toolbars_side() {
     let low = toolbar(ToolbarKind::Overlay, Tool::Pen, false, false).translate(100, 550);
     let above = flyout(
         FlyoutKind::Pen,
-        anchor_of(&low, ControlId::Pen),
+        control_rect(&low, ControlId::Pen),
         bounds,
         100,
         &style,
@@ -732,7 +729,7 @@ fn a_flyout_half_open_is_faded_and_raised() {
     let bar = toolbar(ToolbarKind::Overlay, Tool::Pen, false, false).translate(8, 8);
     let f = flyout(
         FlyoutKind::Pen,
-        anchor_of(&bar, ControlId::Pen),
+        control_rect(&bar, ControlId::Pen),
         bounds,
         100,
         &default_style(),
@@ -745,15 +742,6 @@ fn a_flyout_half_open_is_faded_and_raised() {
         paint_bar(p, &bar, dark, ACCENT, None);
         paint_flyout(p, &f, dark, ACCENT, None, &half);
     });
-}
-
-/// A picture of one colour, `[b, g, r, a]`.
-fn plain(size: Size, bgra: [u8; 4]) -> snip_geometry::Bitmap {
-    let mut b = snip_geometry::Bitmap::new(size);
-    for px in b.bgra.as_chunks_mut::<4>().0 {
-        *px = bgra;
-    }
-    b
 }
 
 /// The pen flyout painted acrylic over `under` (a picture of the whole target), with the
@@ -806,7 +794,7 @@ fn in_app_acrylic_keeps_the_hue_behind_at_the_panel_s_lightness() {
     let r = Renderer::new(Backend::Software).unwrap();
     let size = Size { w: 400, h: 420 };
     for (behind, name) in [([0, 0, 255, 255], "red"), ([255, 0, 0, 255], "blue")] {
-        let under = r.image(&plain(size, behind)).unwrap();
+        let under = r.image(&solid_bitmap(size, behind)).unwrap();
         let [b, g, red, _] = acrylic_flyout(&r, &under, true, None, &Backdrop::new(0.0));
         let lightness = (0.3 * f32::from(red) + 0.59 * f32::from(g) + 0.11 * f32::from(b)) / 255.0;
         assert!(lightness < 0.3, "{name}: too light, {red} {g} {b}");
@@ -827,7 +815,10 @@ fn a_flyout_s_acrylic_is_made_once_while_it_opens() {
     // the ones after) only lay it down.
     let r = Renderer::new(Backend::Software).unwrap();
     let under = r
-        .image(&plain(Size { w: 400, h: 420 }, [0, 0x80, 0xff, 0xff]))
+        .image(&solid_bitmap(
+            Size { w: 400, h: 420 },
+            [0, 0x80, 0xff, 0xff],
+        ))
         .unwrap();
     let backdrop = Backdrop::new(0.0);
     for reveal in [Some(0.1), Some(0.4), Some(0.8), None, None] {

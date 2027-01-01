@@ -7,7 +7,7 @@ use gpui::{
     SharedString, div,
 };
 
-use super::{Model, open_off_thread, setting_selector, switch_card, switch_card_disabled};
+use super::{Model, open_off_thread, setting_selector};
 use crate::theme::TypeRamp as _;
 use crate::widgets::card::{CardGroup, HeroState, SummaryCard};
 use crate::widgets::controls::PushButton;
@@ -98,26 +98,18 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let enabled = m.settings().text.enabled;
     let recognition = CardGroup::new()
         .row(
-            switch_card(
-                model,
-                "text.enabled",
-                "Text recognition",
-                |s| s.text.enabled,
-                |s, v| s.text.enabled = v,
-                cx,
-            )
-            .icon(glyph::FONT)
-            .wrap_description()
-            .description("Read text and QR\u{a0}codes in screenshots and pictures"),
+            setting_switch!(switch_card, model, text.enabled, "Text recognition", cx,)
+                .icon(glyph::FONT)
+                .wrap_description()
+                .description("Read text and QR\u{a0}codes in screenshots and pictures"),
         )
         // These mean nothing while recognition is off: they fold away.
         .row_if(
-            switch_card_disabled(
+            setting_switch!(
+                switch_card_disabled,
                 model,
-                "text.pen_hides_words",
+                text.pen_hides_words,
                 "Hide words under pen lines",
-                |s| s.text.pen_hides_words,
-                |s, v| s.text.pen_hides_words = v,
                 !enabled,
                 cx,
             )
@@ -127,12 +119,11 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             enabled,
         )
         .row_if(
-            switch_card_disabled(
+            setting_switch!(
+                switch_card_disabled,
                 model,
-                "text.extractor_auto_copy",
+                text.extractor_auto_copy,
                 "Automatically copy text",
-                |s| s.text.extractor_auto_copy,
-                |s, v| s.text.extractor_auto_copy = v,
                 !enabled,
                 cx,
             )
@@ -142,12 +133,11 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             enabled,
         )
         .row_if(
-            switch_card_disabled(
+            setting_switch!(
+                switch_card_disabled,
                 model,
-                "text.extractor_remove_line_breaks",
+                text.extractor_remove_line_breaks,
                 "Remove line breaks",
-                |s| s.text.extractor_remove_line_breaks,
-                |s, v| s.text.extractor_remove_line_breaks = v,
                 !enabled,
                 cx,
             )

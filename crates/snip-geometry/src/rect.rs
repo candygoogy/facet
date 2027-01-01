@@ -84,6 +84,17 @@ impl Rect {
         }
     }
 
+    /// `self` grown by `by` on every side (shrunk for a negative `by`).
+    #[inline]
+    pub fn grow(&self, by: i32) -> Rect {
+        Rect {
+            left: self.left - by,
+            top: self.top - by,
+            right: self.right + by,
+            bottom: self.bottom + by,
+        }
+    }
+
     /// True when the rectangle holds no pixel.
     pub fn is_empty(&self) -> bool {
         self.right <= self.left || self.bottom <= self.top
@@ -134,8 +145,18 @@ impl Rect {
     /// Fits the rectangle inside `bounds`: first moves it, then shrinks whatever is still
     /// too big. With empty `bounds` the result is empty.
     pub fn clamp_to(&self, bounds: &Rect) -> Rect {
-        let (left, right) = clamp_axis(self.left, self.right, bounds.left, bounds.right);
-        let (top, bottom) = clamp_axis(self.top, self.bottom, bounds.top, bounds.bottom);
+        let (left, right) = clamp_axis(
+            i64::from(self.left),
+            self.width(),
+            bounds.left,
+            bounds.right,
+        );
+        let (top, bottom) = clamp_axis(
+            i64::from(self.top),
+            self.height(),
+            bounds.top,
+            bounds.bottom,
+        );
         Rect {
             left,
             top,
@@ -155,6 +176,12 @@ impl RectF {
             right: self.right + by,
             bottom: self.bottom + by,
         }
+    }
+
+    /// Whether the two areas share more than an edge.
+    #[inline]
+    pub fn overlaps(&self, b: &RectF) -> bool {
+        self.left < b.right && b.left < self.right && self.top < b.bottom && b.top < self.bottom
     }
 
     /// The smallest rectangle holding both. Unlike [`Rect::union`], an empty rectangle
@@ -197,22 +224,32 @@ impl From<Rect> for RectF {
     }
 }
 
+impl From<Size> for RectF {
+    fn from(size: Size) -> RectF {
+        RectF {
+            left: 0.0,
+            top: 0.0,
+            right: size.w as f32,
+            bottom: size.h as f32,
+        }
+    }
+}
+
 /// `end - start` if positive, else 0. Never overflows: the widest span is `u32::MAX`.
 fn span(start: i32, end: i32) -> u32 {
     if end > start { end.abs_diff(start) } else { 0 }
 }
 
 /// One axis of `Rect::clamp_to`: keeps the length if it fits, else takes the bounds' length.
-fn clamp_axis(start: i32, end: i32, min: i32, max: i32) -> (i32, i32) {
-    let len = i64::from(span(start, end)).min(i64::from(span(min, max)));
+pub(crate) fn clamp_axis(start: i64, len: u32, min: i32, max: i32) -> (i32, i32) {
+    let len = i64::from(len).min(i64::from(span(min, max)));
     // The highest start that still fits, but never below `min` (only with empty bounds).
     let latest = (i64::from(max) - len).max(i64::from(min));
-    let new_start = i64::from(start).clamp(i64::from(min), latest);
+    let new_start = start.clamp(i64::from(min), latest);
     (saturate(new_start), saturate(new_start + len))
 }
 
-/// `v` as `i32`. The callers only pass values between two `i32`s, so it never saturates.
-fn saturate(v: i64) -> i32 {
+pub(crate) fn saturate(v: i64) -> i32 {
     i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX })
 }
 

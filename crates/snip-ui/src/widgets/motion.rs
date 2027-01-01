@@ -472,12 +472,6 @@ pub fn decelerate_at(t: f32) -> f32 {
     decelerate().sample(t)
 }
 
-/// A value that settles to a new place in the page over `span` on [`point`] (a thumb, a
-/// segment's width): under way at once, with a soft landing.
-pub fn settle(span: Duration) -> Transition {
-    Transition::new(span).easing(point())
-}
-
 /// [`open`] as a plain function, for GPUI's own `Animation`.
 pub fn open_at(t: f32) -> f32 {
     open().sample(t)

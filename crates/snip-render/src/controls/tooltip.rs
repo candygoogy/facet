@@ -121,17 +121,21 @@ pub fn hint_beside(
     } else {
         pointer.y - px(BELOW_DIP) - h
     };
-    let x = x.clamp(bounds.left, (bounds.right - w).max(bounds.left));
-    let y = y.clamp(bounds.top, (bounds.bottom - h).max(bounds.top));
     Tooltip {
         text,
-        rect: Rect {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + h,
-        },
+        rect: clamped_rect(x, y, w, h, bounds),
         crumb: None,
+    }
+}
+
+fn clamped_rect(x: i32, y: i32, w: i32, h: i32, bounds: Rect) -> Rect {
+    let x = x.clamp(bounds.left, (bounds.right - w).max(bounds.left));
+    let y = y.clamp(bounds.top, (bounds.bottom - h).max(bounds.top));
+    Rect {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
     }
 }
 
@@ -147,17 +151,8 @@ pub fn pin_rect_at_zone(
     bounds: Rect,
     scale_percent: u32,
 ) -> Rect {
-    let x = anchor
-        .left
-        .clamp(bounds.left, (bounds.right - width).max(bounds.left));
-    let y = crate::overlay::corner_label_top(anchor.top, height, bounds.top, scale_percent)
-        .clamp(bounds.top, (bounds.bottom - height).max(bounds.top));
-    Rect {
-        left: x,
-        top: y,
-        right: x + width,
-        bottom: y + height,
-    }
+    let y = crate::overlay::corner_label_top(anchor.top, height, bounds.top, scale_percent);
+    clamped_rect(anchor.left, y, width, height, bounds)
 }
 
 /// A zones breadcrumb saying `text` (with runs `crumb`) pinned to `anchor`'s top-left corner
@@ -598,16 +593,9 @@ pub(super) fn control_tip(
     } else {
         above
     };
-    let x = x.clamp(bounds.left, (bounds.right - w).max(bounds.left));
-    let y = y.clamp(bounds.top, (bounds.bottom - h).max(bounds.top));
     Tooltip {
         text,
-        rect: Rect {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + h,
-        },
+        rect: clamped_rect(x, y, w, h, bounds),
         crumb: None,
     }
 }
@@ -637,16 +625,9 @@ pub fn tooltip_above(
     } else {
         bottom + gap
     };
-    let x = (x - w / 2).clamp(bounds.left, (bounds.right - w).max(bounds.left));
-    let y = y.clamp(bounds.top, (bounds.bottom - h).max(bounds.top));
     Tooltip {
         text,
-        rect: Rect {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + h,
-        },
+        rect: clamped_rect(x - w / 2, y, w, h, bounds),
         crumb: None,
     }
 }

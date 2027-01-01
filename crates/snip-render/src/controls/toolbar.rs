@@ -1,11 +1,10 @@
 //! The Quick markup toolbar under a selection and the editor's command row.
 
 use snip_draw::{Color, PALETTE, Style, TRANSPARENT, Tool};
-use snip_geometry::Mode;
 
 use super::capture_bar::control;
 use super::layout::{BUTTON_DIP, Group, row};
-use super::{Bar, ControlId, ControlState, Menu};
+use super::{Bar, ControlId, ControlState};
 
 /// Where a markup toolbar is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,16 +227,7 @@ fn build(
         })
         .collect();
     let (rect, controls) = row(groups, scale_percent, 0, 0);
-    let bar = Bar {
-        rect,
-        controls,
-        scale_percent,
-        mode: Mode::Rectangle,
-        menu: Menu::none(),
-        menu_aside: None,
-        ink: Vec::new(),
-        tool_keys: None,
-    };
+    let bar = super::clip_bar::plain_bar(rect, controls, scale_percent);
     bar.translate(-rect.left, -rect.top)
 }
 

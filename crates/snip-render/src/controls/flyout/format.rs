@@ -321,11 +321,7 @@ impl FlyoutPainting<'_> {
                 },
             );
             let centred = self.text(14., 400, TextAlign::Center);
-            let icon = TextStyle {
-                family: ICON_FONT,
-                size: self.px(16.),
-                ..centred
-            };
+            let icon = TextStyle::icon(self.px(16.));
             let arrow = RectF {
                 left: r.right - self.px(20.),
                 right: r.right - self.px(3.),

@@ -298,7 +298,10 @@ impl Document {
         let Some(index) = self.index_of(id) else {
             return false;
         };
-        if self.history.amend_replace(index) {
+        if self
+            .history
+            .amend(|step| matches!(step, Step::Replace { index: i, .. } if *i == index))
+        {
             self.objects[index].1 = stamp(o);
             true
         } else {
@@ -343,7 +346,11 @@ impl Document {
             return false;
         }
         let other = std::mem::replace(&mut self.spotlight, next.map(Arc::new));
-        if !amend || !self.history.amend_spotlight() {
+        if !amend
+            || !self
+                .history
+                .amend(|step| matches!(step, Step::Spotlight(_)))
+        {
             self.history.push(Step::Spotlight(other));
         }
         true
@@ -381,7 +388,11 @@ impl Document {
         }
         let open = next.is_some();
         let other = std::mem::replace(&mut self.frame, next.map(Arc::new));
-        if !open || !self.history.amend_frame() {
+        if !open
+            || !self
+                .history
+                .amend(|step| matches!(step, Step::Frame { open: true, .. }))
+        {
             self.history.push(Step::Frame { other, open });
         }
         true
@@ -529,12 +540,7 @@ impl Document {
             }
             Step::Crop { other } => {
                 std::mem::swap(&mut self.crop, other);
-                changed(RectF {
-                    left: 0.0,
-                    top: 0.0,
-                    right: self.canvas.w as f32,
-                    bottom: self.canvas.h as f32,
-                });
+                changed(RectF::from(self.canvas));
             }
             Step::Group(steps) => {
                 for s in steps.iter_mut().rev() {

@@ -955,9 +955,7 @@ fn open_window(
                 root.update(cx, |_, cx| {
                     cx.observe_window_activation(window, |_, window, cx| {
                         if window.is_window_active() {
-                            follow_theme_on_activate(cx);
-                            crate::widgets::motion::apply_system_reduce_motion(cx);
-                            crate::widgets::tooltip::refresh_tip_delay();
+                            read_look_again(cx);
                         }
                     })
                     .detach();

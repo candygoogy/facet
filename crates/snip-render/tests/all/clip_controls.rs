@@ -5,7 +5,7 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use crate::common::{mica, paint_offscreen, rect, window_accent as accent};
+use crate::common::{control_rect, mica, paint_offscreen, rect, window_accent as accent};
 use snip_geometry::{Bitmap, Size};
 use snip_render::{
     Backdrop, Backend, CLIP_DELETE_FOR_GOOD, ClipBarState, ClipLook, Control, ControlId,
@@ -541,12 +541,7 @@ fn gif_panel_line_and_dim_follow_their_fades() {
 
     // Work starting: the chosen card has not dimmed yet at the cross-fade's start.
     let (before, panel) = paint(&idle);
-    let card = panel
-        .controls
-        .iter()
-        .find(|c| c.id == ControlId::GifHigh)
-        .unwrap()
-        .rect;
+    let card = control_rect(&panel, ControlId::GifHigh);
     let before = before.crop(card).unwrap();
     let card_in = |state: &GifPanelState| paint(state).0.crop(card).unwrap();
     let starting = GifPanelState {

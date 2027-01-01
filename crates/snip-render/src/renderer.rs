@@ -74,7 +74,7 @@ use crate::backdrop::{
     DIM_DARK_CENTER, DIM_LIGHT_CENTER, VIGNETTE_SIZE, dim_edge, vignette_bitmap,
 };
 use crate::controls::LightFade;
-use crate::easing::CubicCurve;
+use crate::easing::{CubicCurve, linear_curve};
 
 mod content_fade;
 mod dot;
@@ -234,6 +234,12 @@ impl DeviceState {
 
     pub(crate) fn mark_lost(&self) {
         self.lost.set(true);
+    }
+
+    fn note_loss(&self, e: &windows::core::Error) {
+        if is_loss(e.code().0) {
+            self.mark_lost();
+        }
     }
 
     pub(crate) fn check(&self) -> Result<(), WinError> {
@@ -465,20 +471,9 @@ impl Renderer {
         max_w: f32,
         max_lines: u8,
     ) -> Result<u8, WinError> {
-        let lines = max_lines.max(1);
-        let line = style.size * 1.5;
-        let fit = Some((lines, line.to_bits()));
-        let box_size = (max_w, line * f32::from(lines));
-        let layout = self
-            .shared_formats
+        self.shared_formats
             .borrow_mut()
-            .layout(s, style, fit, box_size, false, false)?;
-        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
-        // SAFETY: `metrics` is a live local the call fills in.
-        unsafe { layout.GetMetrics(&mut metrics) }.map_err(win("render: wrapped_lines"))?;
-        Ok(u8::try_from(metrics.lineCount)
-            .unwrap_or(lines)
-            .clamp(1, lines))
+            .wrapped_lines(s, style, max_w, max_lines, false)
     }
 
     /// The width in pixels of `s` on one line in `style`, measured directly with DirectWrite
@@ -709,10 +704,9 @@ impl Renderer {
                 ctx.Clear(None);
                 ctx.EndDraw(None, None)
             };
-            if ended.as_ref().is_err_and(|e| is_loss(e.code().0)) {
-                self.dev().mark_lost();
-            }
-            ended.map_err(win("render: EndDraw"))?;
+            ended
+                .inspect_err(|e| self.dev().note_loss(e))
+                .map_err(win("render: EndDraw"))?;
         }
         self.target(ctx, size, bitmap, None)
     }
@@ -883,18 +877,12 @@ impl Renderer {
             // the off-screen surface a group's opacity otherwise takes (Windows 8.1 and
             // later; without it the result is the same, at a higher cost). Right for the
             // dim's bands, which never overlap.
-            let multiply = [&dim_group, &marks].into_iter().all(|v| {
-                v.cast::<IDCompositionVisual2>()
-                    .and_then(|v| v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY))
-                    .is_ok()
-            });
+            let multiply = [&dim_group, &marks].into_iter().all(multiply_opacity);
             // The underlay layer ([`UnderlayLayer`]) sits directly above the frozen picture
             // and below `dim_group` and `SelectionLine`, holding Quick markup drawings and
             // Scan text highlights. Its virtual surface is created lazily only when a drawing
             // or Scan text highlight actually shows, so normal opens and drags pay zero cost.
-            let _ = underlay
-                .cast::<IDCompositionVisual2>()
-                .and_then(|v| v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY));
+            multiply_opacity(&underlay);
             underlay
                 .SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)
                 .and_then(|()| underlay.SetClip2(&D2D_RECT_F::default()))
@@ -911,9 +899,7 @@ impl Renderer {
             // shown; scaled about its centre while it closes in, by whole source pixels so its
             // thin line stays crisp (its edges, stretched along, are the same all along); its
             // opacity multiplied in as it is composed where the device can.
-            let _ = highlight
-                .cast::<IDCompositionVisual2>()
-                .and_then(|v| v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY));
+            multiply_opacity(&highlight);
             // Its scale is on it only while it closes in ([`Layers::scale_highlight`]), and it
             // lies under a guard whose clip the scale never moves
             // ([`Layers::guard_highlight`]): empty until a line is placed.
@@ -939,9 +925,7 @@ impl Renderer {
                 .map_err(win("render: selection setup"))?;
             // The hint/breadcrumb layer sits above marks, hidden at 0 until a hint shows,
             // with opacity multiplied in as composed so fades need no off-screen pass.
-            let _ = hint
-                .cast::<IDCompositionVisual2>()
-                .and_then(|v| v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY));
+            multiply_opacity(&hint);
             set_opacity(&hint, &hint_effect, 0.0).map_err(win("render: hint setup"))?;
             // A child goes in front of its parent's content; added with `insertAbove` false
             // and no reference, in front of the siblings added before (`AddVisual`).
@@ -958,9 +942,7 @@ impl Renderer {
             // opacity is multiplied in as it is composed where the device can. It keeps the
             // dim's picture and stretch, hidden by an empty clip (and at 0) until a fade
             // shows it, so showing and hiding it set its clip alone.
-            let _ = cover
-                .cast::<IDCompositionVisual2>()
-                .and_then(|v| v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY));
+            multiply_opacity(&cover);
             set_vignette_transform(&cover, size)
                 .and_then(|()| cover.SetContent(&surface_dark))
                 .and_then(|()| cover_clip.SetClip2(&D2D_RECT_F::default()))
@@ -1045,28 +1027,23 @@ impl Renderer {
             (layers, surface, dim_ctx)
         };
         let (layers, surface, ctx) = picture;
-        // The context paints into the surface only between a painting's begin and end: the
-        // target's own bitmap is a stand-in, never shown.
-        let stand_in = new_bitmap(
-            &ctx,
-            Size { w: 1, h: 1 },
-            D2D1_BITMAP_OPTIONS_TARGET,
-            D2D1_ALPHA_MODE_PREMULTIPLIED,
+        let picture = self.surface_target(
+            ctx,
+            size,
+            SurfaceLayer {
+                device: layers.device.clone(),
+                visual: layers._root.clone(),
+                surface,
+                opaque: true,
+                drawing: None,
+                area: None,
+                origin: None,
+                trim: None,
+                #[cfg(any(test, feature = "test-support"))]
+                commit_tracker: Some(layers.commit_tracker()),
+                _targets: layers.targets.clone(),
+            },
         )?;
-        let mut picture = self.target(ctx, size, stand_in, None)?;
-        picture.surface = Some(SurfaceLayer {
-            device: layers.device.clone(),
-            visual: layers._root.clone(),
-            surface,
-            opaque: true,
-            drawing: None,
-            area: None,
-            origin: None,
-            trim: None,
-            #[cfg(any(test, feature = "test-support"))]
-            commit_tracker: Some(layers.commit_tracker()),
-            _targets: layers.targets.clone(),
-        });
         let marks = self.swap_chain_target(marks_swap, size, true, paced, true, None)?;
         Ok((picture, marks, layers))
     }
@@ -1279,10 +1256,7 @@ impl Renderer {
         size: Size,
         visuals: &[IDCompositionVisual],
     ) -> Result<(Target, IDCompositionSurface), WinError> {
-        let size = Size {
-            w: size.w.max(1),
-            h: size.h.max(1),
-        };
+        let size = at_least_one(size);
         // SAFETY: plain calls on live objects of one device.
         let (virtual_surface, surface): (IDCompositionVirtualSurface, IDCompositionSurface) = unsafe {
             let v = layers
@@ -1461,7 +1435,7 @@ fn filled_surface(
             ctx.BeginDraw();
             // The surface may be a part of a larger one: only its pixels, from `at`.
             let area = surface_area(at, size);
-            ctx.PushAxisAlignedClip(&d2d_rect(area), D2D1_ANTIALIAS_MODE_ALIASED);
+            ctx.PushAxisAlignedClip(&crate::painter::rect(area), D2D1_ANTIALIAS_MODE_ALIASED);
             ctx.Clear(Some(&colour));
             ctx.PopAxisAlignedClip();
             let ended = ctx.EndDraw(None, None);
@@ -1524,7 +1498,7 @@ fn bitmap_surface(
             let target = ctx.CreateBitmapFromDxgiSurface(&dxgi, Some(&target_props))?;
             ctx.SetTarget(&target);
             ctx.BeginDraw();
-            let area = d2d_rect(surface_area(at, src.size));
+            let area = crate::painter::rect(surface_area(at, src.size));
             ctx.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
             ctx.Clear(Some(&D2D1_COLOR_F::default()));
             ctx.DrawBitmap(
@@ -1573,15 +1547,6 @@ fn surface_area(at: POINT, size: Size) -> RectF {
         top: y,
         right: x + size.w as f32,
         bottom: y + size.h as f32,
-    }
-}
-
-fn d2d_rect(r: RectF) -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
     }
 }
 
@@ -1702,15 +1667,9 @@ impl SurfaceLayer {
         // SAFETY: a live surface; no other surface of its device is being drawn (each is
         // drawn only between a target's begin and its painter's end, on this thread). The
         // update rectangle, if any, is a live local.
-        let dxgi: IDXGISurface = match unsafe { self.surface.BeginDraw(update_ptr, &mut at) } {
-            Ok(s) => s,
-            Err(e) => {
-                if is_loss(e.code().0) {
-                    dev.mark_lost();
-                }
-                return Err(win("render: IDCompositionSurface::BeginDraw")(e));
-            }
-        };
+        let dxgi: IDXGISurface = unsafe { self.surface.BeginDraw(update_ptr, &mut at) }
+            .inspect_err(|e| dev.note_loss(e))
+            .map_err(win("render: IDCompositionSurface::BeginDraw"))?;
         let props = props(
             D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
             if self.opaque {
@@ -1760,12 +1719,9 @@ impl SurfaceLayer {
             ctx.SetTarget(None);
             self.surface.EndDraw()
         };
-        if let Err(e) = &ended
-            && is_loss(e.code().0)
-        {
-            dev.mark_lost();
-        }
-        ended.map_err(win("render: IDCompositionSurface::EndDraw"))
+        ended
+            .inspect_err(|e| dev.note_loss(e))
+            .map_err(win("render: IDCompositionSurface::EndDraw"))
     }
 }
 
@@ -2046,12 +2002,7 @@ impl Layers {
                         .SetContent(None::<&windows::core::IUnknown>)
                         .and_then(|()| clip_visual.SetClip(None::<&IDCompositionClip>)),
                     Some(r) => {
-                        let clip = D2D_RECT_F {
-                            left: r.left as f32,
-                            top: r.top as f32,
-                            right: r.right as f32,
-                            bottom: r.bottom as f32,
-                        };
+                        let clip = crate::painter::rect(RectF::from(r));
                         let setup = if shown[i].is_none() {
                             set_vignette_transform(band, monitor)
                                 .and_then(|()| band.SetContent(surface))
@@ -2145,12 +2096,8 @@ impl Layers {
                 let Some((r, fade)) = cover else {
                     return self.cover_clip.SetClip2(&D2D_RECT_F::default());
                 };
-                self.cover_clip.SetClip2(&D2D_RECT_F {
-                    left: r.left as f32,
-                    top: r.top as f32,
-                    right: r.right as f32,
-                    bottom: r.bottom as f32,
-                })?;
+                self.cover_clip
+                    .SetClip2(&crate::painter::rect(RectF::from(r)))?;
                 if shown.map(|s| s.1) == Some(fade.since) {
                     return Ok(());
                 }
@@ -2159,22 +2106,9 @@ impl Layers {
                     return set_opacity(&self.cover, &self.cover_effect, fade.to);
                 }
                 let a = &self.cover_animation;
-                a.Reset()?;
-                if let Ok(stats) = self.device.GetFrameStatistics()
-                    && stats.timeFrequency > 0
-                {
-                    let elapsed = Instant::now().saturating_duration_since(fade.since);
-                    let back = (elapsed.as_secs_f64() * stats.timeFrequency as f64) as i64;
-                    let _ = a.SetAbsoluteBeginTime(stats.currentTime - back);
-                }
-                a.AddCubic(
-                    0.0,
-                    fade.from,
-                    ((fade.to - fade.from) as f64 / length) as f32,
-                    0.0,
-                    0.0,
-                )?;
-                a.End(length, fade.to)?;
+                let curve = linear_curve(length).lerp(fade.from, fade.to);
+                let elapsed = Instant::now().saturating_duration_since(fade.since);
+                fill_animation(a, &curve, self.begin_for_elapsed(elapsed))?;
                 self.cover_effect.SetOpacity(a)?;
                 self.cover.SetEffect(&self.cover_effect)
             }
@@ -2214,11 +2148,7 @@ impl Layers {
     /// it shows later samples the curve that far in), then holds at its end. Nothing needs
     /// painting meanwhile. From the next commit.
     pub fn fade_dim(&self, curve: &CubicCurve) -> Result<(), WinError> {
-        let begin = self
-            .fade(&self.dim, &self.dim_effect, curve, 0)
-            .map_err(win("render: Layers::fade_dim"))?;
-        self.note_dim_fade(curve, begin);
-        Ok(())
+        self.fade_dim_begun(curve, 0)
     }
 
     /// As [`Layers::fade_dim`], the curve begun `frames_ago` compositor frames before now:
@@ -2230,15 +2160,11 @@ impl Layers {
         let begin = self
             .fade(&self.dim, &self.dim_effect, curve, frames_ago)
             .map_err(win("render: Layers::fade_dim_begun"))?;
-        self.note_dim_fade(curve, begin);
-        Ok(())
-    }
-
-    fn note_dim_fade(&self, curve: &CubicCurve, begin: Option<i64>) {
         *self.dim_set.borrow_mut() = DimSet::Fading {
             curve: curve.clone(),
             begin,
         };
+        Ok(())
     }
 
     /// How the dim's opacity was last set: held, or the curve it follows and when it began.
@@ -2322,12 +2248,7 @@ impl Layers {
                         Some(r) => {
                             set_vignette_transform(band, monitor)?;
                             band.SetContent(surface)?;
-                            clip.SetClip2(&D2D_RECT_F {
-                                left: r.left as f32,
-                                top: r.top as f32,
-                                right: r.right as f32,
-                                bottom: r.bottom as f32,
-                            })?;
+                            clip.SetClip2(&crate::painter::rect(RectF::from(r)))?;
                         }
                     }
                 }
@@ -2472,12 +2393,9 @@ impl Layers {
         // SAFETY: plain calls on a live visual of this device.
         unsafe {
             match rect {
-                Some(r) => self.highlight_guard.SetClip2(&D2D_RECT_F {
-                    left: r.left as f32,
-                    top: r.top as f32,
-                    right: r.right as f32,
-                    bottom: r.bottom as f32,
-                }),
+                Some(r) => self
+                    .highlight_guard
+                    .SetClip2(&crate::painter::rect(RectF::from(r))),
                 None => self.highlight_guard.SetClip(None::<&IDCompositionClip>),
             }
         }
@@ -2628,11 +2546,8 @@ impl Layers {
         if self.underlay_clip.get() == clip {
             return Ok(false);
         }
-        let d2d = clip.map_or_else(D2D_RECT_F::default, |r| D2D_RECT_F {
-            left: r.left as f32,
-            top: r.top as f32,
-            right: r.right as f32,
-            bottom: r.bottom as f32,
+        let d2d = clip.map_or_else(D2D_RECT_F::default, |r| {
+            crate::painter::rect(RectF::from(r))
         });
         // SAFETY: plain call on a live visual of this device.
         unsafe { self.underlay.SetClip2(&d2d) }
@@ -2812,6 +2727,14 @@ impl Layers {
     }
 }
 
+pub(crate) fn multiply_opacity(visual: &IDCompositionVisual) -> bool {
+    visual
+        .cast::<IDCompositionVisual2>()
+        // SAFETY: a plain call on a live visual.
+        .and_then(|v| unsafe { v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY) })
+        .is_ok()
+}
+
 /// `visual` at `opacity` through `effect`, or with no effect at all when fully opaque, which
 /// costs the compositor nothing.
 pub(crate) fn set_opacity(
@@ -2876,14 +2799,17 @@ pub struct SwapSample {
     pub sync_qpc: i64,
 }
 
-fn at_least_one(s: Size) -> Size {
+pub(crate) fn at_least_one(s: Size) -> Size {
     Size {
         w: s.w.max(1),
         h: s.h.max(1),
     }
 }
 
-fn props(options: D2D1_BITMAP_OPTIONS, alpha: D2D1_ALPHA_MODE) -> D2D1_BITMAP_PROPERTIES1 {
+pub(crate) fn props(
+    options: D2D1_BITMAP_OPTIONS,
+    alpha: D2D1_ALPHA_MODE,
+) -> D2D1_BITMAP_PROPERTIES1 {
     D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -3270,39 +3196,7 @@ impl Target {
     /// picture layer of [`Renderer::for_layered_window`]) it is a commit of the window's
     /// layers: changes made to the [`Layers`] before it show with it.
     pub fn present(&mut self) -> Result<(), WinError> {
-        self.pending.map_or(Ok(()), Err)?;
-        self.dev.check()?;
-        if let Some(s) = &self.surface {
-            // SAFETY: a plain call on a live device; the painting has ended.
-            let hr = unsafe { s.device.Commit() };
-            if let Err(e) = &hr
-                && is_loss(e.code().0)
-            {
-                self.dev.mark_lost();
-            }
-            let res = hr.map_err(win("render: IDCompositionDevice::Commit"));
-            #[cfg(any(test, feature = "test-support"))]
-            if res.is_ok()
-                && let Some(tracker) = &s.commit_tracker
-            {
-                tracker.record();
-            }
-            return res;
-        }
-        let Some(w) = &self.window else {
-            return Ok(());
-        };
-        // SAFETY: a live swap chain; painting has ended.
-        let hr = unsafe { w.swap.Present(1, DXGI_PRESENT(0)) };
-        if is_loss(hr.0) {
-            self.dev.mark_lost();
-        }
-        let res = hr.ok().map_err(win("render: Present"));
-        #[cfg(any(test, feature = "test-support"))]
-        if res.is_ok() {
-            self.synced_presents += 1;
-        }
-        res
+        self.present_with(1)
     }
 
     /// Shows what was painted without waiting for the next vblank (`SyncInterval = 0`).
@@ -3310,17 +3204,18 @@ impl Target {
     /// frames through a waitable frame latency object or compositor clock. Does nothing for
     /// an off-screen target.
     pub fn present_immediate(&mut self) -> Result<(), WinError> {
+        self.present_with(0)
+    }
+
+    fn present_with(&mut self, sync_interval: u32) -> Result<(), WinError> {
         self.pending.map_or(Ok(()), Err)?;
         self.dev.check()?;
         if let Some(s) = &self.surface {
             // SAFETY: a plain call on a live device; the painting has ended.
             let hr = unsafe { s.device.Commit() };
-            if let Err(e) = &hr
-                && is_loss(e.code().0)
-            {
-                self.dev.mark_lost();
-            }
-            let res = hr.map_err(win("render: IDCompositionDevice::Commit"));
+            let res = hr
+                .inspect_err(|e| self.dev.note_loss(e))
+                .map_err(win("render: IDCompositionDevice::Commit"));
             #[cfg(any(test, feature = "test-support"))]
             if res.is_ok()
                 && let Some(tracker) = &s.commit_tracker
@@ -3333,14 +3228,18 @@ impl Target {
             return Ok(());
         };
         // SAFETY: a live swap chain; painting has ended.
-        let hr = unsafe { w.swap.Present(0, DXGI_PRESENT(0)) };
-        if is_loss(hr.0) {
-            self.dev.mark_lost();
-        }
-        let res = hr.ok().map_err(win("render: Present"));
+        let hr = unsafe { w.swap.Present(sync_interval, DXGI_PRESENT(0)) };
+        let res = hr
+            .ok()
+            .inspect_err(|e| self.dev.note_loss(e))
+            .map_err(win("render: Present"));
         #[cfg(any(test, feature = "test-support"))]
         if res.is_ok() {
-            self.immediate_presents += 1;
+            if sync_interval == 0 {
+                self.immediate_presents += 1;
+            } else {
+                self.synced_presents += 1;
+            }
         }
         res
     }
@@ -3507,10 +3406,10 @@ impl Target {
         // SAFETY: a live swap chain; painting has ended; `params` points at `dirty`, which
         // outlives the call.
         let hr = unsafe { w.swap.Present1(sync_interval, DXGI_PRESENT(0), &params) };
-        if is_loss(hr.0) {
-            self.dev.mark_lost();
-        }
-        let res = hr.ok().map_err(win("render: Present1"));
+        let res = hr
+            .ok()
+            .inspect_err(|e| self.dev.note_loss(e))
+            .map_err(win("render: Present1"));
         #[cfg(any(test, feature = "test-support"))]
         if res.is_ok() {
             if sync_interval == 0 {
@@ -3816,17 +3715,6 @@ impl Target {
         }
     }
 
-    /// What was last painted, as an image to draw in another target's painting (never in
-    /// this one's), without copying it.
-    pub(crate) fn image(&self) -> Image {
-        Image {
-            bitmap: self.bitmap.clone(),
-            size: self.size,
-            dev: Rc::clone(&self.dev),
-            tiles: None,
-        }
-    }
-
     /// Changes the size (at least 1×1). The content is undefined until painted again.
     pub fn resize(&mut self, size: Size) -> Result<(), WinError> {
         self.dev.check()?;
@@ -4079,9 +3967,7 @@ impl ReadBack {
         match result {
             Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(None),
             Err(e) => {
-                if is_loss(e.code().0) {
-                    self.dev.mark_lost();
-                }
+                self.dev.note_loss(&e);
                 self.pending = false;
                 return Err(win("render: ID3D11DeviceContext::Map")(e));
             }

@@ -16,7 +16,7 @@ use snip_settings::{
 };
 use std::path::{Component, Path, PathBuf};
 
-use super::{Model, SELECT_WIDTH, setting_selector, switch_card, switch_card_disabled};
+use super::{Model, SELECT_WIDTH, setting_selector, switch_card};
 use crate::home::{MODES, mode_icon};
 use crate::theme::TypeRamp as _;
 use crate::widgets::card::{CardGroup, HeroState, SettingsCard, SummaryCard, section_header};
@@ -69,23 +69,21 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let ctrl_lens = sh.selection_magnifier == MagnifierMode::Ctrl;
 
     let capture = vec![
-        switch_card(
+        setting_switch!(
+            switch_card,
             model,
-            "screenshots.quick_markup",
+            screenshots.quick_markup,
             "Quick mark-up",
-            |s| s.screenshots.quick_markup,
-            |s, v| s.screenshots.quick_markup = v,
             cx,
         )
         .icon(glyph::EDIT)
         .description("Annotate the selection before capturing")
         .into_any_element(),
-        switch_card(
+        setting_switch!(
+            switch_card,
             model,
-            "screenshots.unified_overlay",
+            screenshots.unified_overlay,
             "Combined capture mode",
-            |s| s.screenshots.unified_overlay,
-            |s, v| s.screenshots.unified_overlay = v,
             cx,
         )
         .icon(glyph::CAMERA)
@@ -105,17 +103,10 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 Some(mode_icon),
             ))
             .into_any_element(),
-        switch_card(
-            model,
-            "screenshots.pointer",
-            "Mouse pointer",
-            |s| s.screenshots.pointer,
-            |s, v| s.screenshots.pointer = v,
-            cx,
-        )
-        .icon(glyph::MOUSE)
-        .description("Shown in screenshots")
-        .into_any_element(),
+        setting_switch!(switch_card, model, screenshots.pointer, "Mouse pointer", cx,)
+            .icon(glyph::MOUSE)
+            .description("Shown in screenshots")
+            .into_any_element(),
         CardGroup::new()
             .row(
                 SettingsCard::new(
@@ -137,12 +128,11 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             )
             // Only Ctrl's lens slows the pointer: the row folds away in the other modes.
             .row_if(
-                switch_card_disabled(
+                setting_switch!(
+                    switch_card_disabled,
                     model,
-                    "screenshots.magnifier_slow_pointer",
+                    screenshots.magnifier_slow_pointer,
                     "Slow the pointer while magnifying",
-                    |s| s.screenshots.magnifier_slow_pointer,
-                    |s, v| s.screenshots.magnifier_slow_pointer = v,
                     !ctrl_lens,
                     cx,
                 )
@@ -151,12 +141,11 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 ctrl_lens,
             )
             .into_any_element(),
-        switch_card(
+        setting_switch!(
+            switch_card,
             model,
-            "screenshots.magnetic_edges",
+            screenshots.magnetic_edges,
             "Snap to borders",
-            |s| s.screenshots.magnetic_edges,
-            |s, v| s.screenshots.magnetic_edges = v,
             cx,
         )
         .icon(SNAP_BORDERS_GLYPH)
@@ -221,12 +210,11 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
 
     let saving = CardGroup::new()
         .row(
-            switch_card(
+            setting_switch!(
+                switch_card,
                 model,
-                "screenshots.auto_save",
+                screenshots.auto_save,
                 "Automatically save original screenshots",
-                |s| s.screenshots.auto_save,
-                |s, v| s.screenshots.auto_save = v,
                 cx,
             )
             .icon(glyph::SAVE)
@@ -255,12 +243,11 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
 
     let picker = CardGroup::new()
         .row(
-            switch_card(
+            setting_switch!(
+                switch_card,
                 model,
-                "screenshots.picker_copy_on_click",
+                screenshots.picker_copy_on_click,
                 "Colour picker: copy on click",
-                |s| s.screenshots.picker_copy_on_click,
-                |s, v| s.screenshots.picker_copy_on_click = v,
                 cx,
             )
             .icon(glyph::EYEDROPPER)
@@ -297,12 +284,11 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     out.push(saving.into_any_element());
     out.push(section_header("After a capture", false, cx));
     out.push(
-        switch_card(
+        setting_switch!(
+            switch_card,
             model,
-            "screenshots.copied_toast",
+            screenshots.copied_toast,
             "Show \u{201c}copied\u{201d} messages",
-            |s| s.screenshots.copied_toast,
-            |s, v| s.screenshots.copied_toast = v,
             cx,
         )
         .icon(glyph::BELL)
@@ -310,40 +296,25 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         .into_any_element(),
     );
     out.push(
-        switch_card(
-            model,
-            "screenshots.sound",
-            "Capture sound",
-            |s| s.screenshots.sound,
-            |s, v| s.screenshots.sound = v,
-            cx,
-        )
-        .icon(glyph::VOLUME)
-        .description("Play Windows\u{2019} notification sound on copy")
-        .into_any_element(),
+        setting_switch!(switch_card, model, screenshots.sound, "Capture sound", cx,)
+            .icon(glyph::VOLUME)
+            .description("Play Windows\u{2019} notification sound on copy")
+            .into_any_element(),
     );
     out.push(
-        switch_card(
-            model,
-            "screenshots.pins",
-            "Pin to screen",
-            |s| s.screenshots.pins,
-            |s, v| s.screenshots.pins = v,
-            cx,
-        )
-        .icon(glyph::PIN)
-        .wrap_description()
-        .description("Keep screenshots on top of other windows. Off closes open pins")
-        .into_any_element(),
+        setting_switch!(switch_card, model, screenshots.pins, "Pin to screen", cx,)
+            .icon(glyph::PIN)
+            .wrap_description()
+            .description("Keep screenshots on top of other windows. Off closes open pins")
+            .into_any_element(),
     );
     out.push(section_header("Editor", false, cx));
     out.push(
-        switch_card(
+        setting_switch!(
+            switch_card,
             model,
-            "screenshots.auto_copy_edits",
+            screenshots.auto_copy_edits,
             "Automatically copy changes",
-            |s| s.screenshots.auto_copy_edits,
-            |s, v| s.screenshots.auto_copy_edits = v,
             cx,
         )
         .icon(glyph::COPY)

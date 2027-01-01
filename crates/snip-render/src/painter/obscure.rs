@@ -357,7 +357,7 @@ pub(crate) fn pieces(paints: Rect, need: Rect) -> Vec<(Rect, Rect)> {
             };
             if let (Some(core), Some(held)) = (
                 cell.intersect(&paints),
-                grow(cell, PIECE_OVERLAP).intersect(&paints),
+                cell.grow(PIECE_OVERLAP).intersect(&paints),
             ) {
                 out.push((core, held));
             }
@@ -366,10 +366,14 @@ pub(crate) fn pieces(paints: Rect, need: Rect) -> Vec<(Rect, Rect)> {
     out
 }
 
+fn bitmap_size(bitmap: &ID2D1Bitmap1) -> D2D_SIZE_U {
+    // SAFETY: a plain query on a live bitmap.
+    unsafe { bitmap.GetPixelSize() }
+}
+
 impl Obscured {
     fn bitmap_pixels(&self) -> u64 {
-        // SAFETY: a plain query on a live bitmap.
-        let s = unsafe { self.bitmap.GetPixelSize() };
+        let s = bitmap_size(&self.bitmap);
         u64::from(s.width) * u64::from(s.height)
     }
 
@@ -496,7 +500,7 @@ pub(crate) fn pixel_rect(b: &Blur) -> Option<Rect> {
 pub(crate) fn paint_rect(b: &Blur) -> Option<Rect> {
     let r = pixel_rect(b)?;
     Some(match b.look {
-        BlurLook::Blur => grow(r, blur_feather(b.strength) as i32),
+        BlurLook::Blur => r.grow(blur_feather(b.strength) as i32),
         BlurLook::Pixelate => r,
     })
 }
@@ -505,17 +509,8 @@ pub(crate) fn paint_rect(b: &Blur) -> Option<Rect> {
 /// picture by what holds it: transparent past it), a pixelation's box.
 fn read_rect(b: &Blur, rect: Rect) -> Rect {
     match b.look {
-        BlurLook::Blur => grow(rect, blur_reach(b.strength) as i32),
+        BlurLook::Blur => rect.grow(blur_reach(b.strength) as i32),
         BlurLook::Pixelate => rect,
-    }
-}
-
-fn grow(r: Rect, by: i32) -> Rect {
-    Rect {
-        left: r.left - by,
-        top: r.top - by,
-        right: r.right + by,
-        bottom: r.bottom + by,
     }
 }
 
@@ -527,7 +522,7 @@ pub(crate) fn input_area(b: &Blur, rect: Rect, out: Rect) -> Option<Rect> {
         BlurLook::Blur => {
             let n = blur_block_side(b);
             let margin = n * blur_margin_blocks(b.strength) as i32;
-            grid(PICTURE_GRID, grow(out, margin), n)
+            grid(PICTURE_GRID, out.grow(margin), n)
         }
         BlurLook::Pixelate => grid(rect, out, block(b)),
     };
@@ -621,7 +616,7 @@ fn taken(
     input: Rect,
     g: Rect,
 ) -> Option<(ID2D1Bitmap1, Point)> {
-    let around = grow(g, 1);
+    let around = g.grow(1);
     let own = p.scratch(around.size())?;
     let origin = out_origin(around);
     let src = rect(RectF::from(input.translate(-at.x, -at.y)));
@@ -731,11 +726,12 @@ fn blurred(
         D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0,
         blur_block_sigma(b.strength),
     )?;
+    let transform: [f32; 6] = [(n / FINE) as f32, 0.0, 0.0, (n / FINE) as f32, 0.0, 0.0];
     set(
         &fx.enlarge,
         D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0,
         D2D1_PROPERTY_TYPE_MATRIX_3X2,
-        &floats6(&[(n / FINE) as f32, 0.0, 0.0, (n / FINE) as f32, 0.0, 0.0]),
+        transform.map(f32::to_ne_bytes).as_flattened(),
     )?;
     // Each mean is weighted by how much of the block there is: past the picture there is
     // nothing, and the division by coverage, last, takes that out.
@@ -930,6 +926,17 @@ fn pixelated(
 
     let (bw, bh) = (g.width() / n as u32, g.height() / n as u32);
     let area = u64::from(rect.width()) * u64::from(rect.height());
+    let result = |small| {
+        Ok(Some(Obscured {
+            bitmap: small,
+            used: Size { w: bw, h: bh },
+            dest: g,
+            shown: out,
+            blocks: true,
+            feather: None,
+            cut: None,
+        }))
+    };
     if area <= DECIMATE_PIXELS || n <= 1 {
         // Small boxes have few pixels and favour one effect-graph draw over `bw + bh` strips.
         let Some((own, own_at)) = taken(p, fx, under, at, input, g) else {
@@ -999,15 +1006,7 @@ fn pixelated(
             p.give_back(small);
             return Ok(None);
         }
-        return Ok(Some(Obscured {
-            bitmap: small,
-            used: Size { w: bw, h: bh },
-            dest: g,
-            shown: out,
-            blocks: true,
-            feather: None,
-            cut: None,
-        }));
+        return result(small);
     }
 
     let Some(small) = p.scratch_for_result(Size { w: bw, h: bh }, kept) else {
@@ -1017,15 +1016,7 @@ fn pixelated(
         p.give_back(small);
         return Ok(None);
     }
-    Ok(Some(Obscured {
-        bitmap: small,
-        used: Size { w: bw, h: bh },
-        dest: g,
-        shown: out,
-        blocks: true,
-        feather: None,
-        cut: None,
-    }))
+    result(small)
 }
 
 /// Sets `fx.across` and `fx.down` to the mean of the `n` pixels around each, one way.
@@ -1035,7 +1026,7 @@ fn set_windows(fx: &Effects, n: i32) -> windows::core::Result<()> {
     let ones_bytes = ONES[..n as usize].as_flattened();
     // With an even side the window centred on a pixel falls between pixels: half a pixel
     // on, it lands on pixels again, `(n - 1) / 2` before the pixel and `n / 2` after.
-    let shift = if n % 2 == 0 { 0.5 } else { 0.0 };
+    let shift: f32 = if n % 2 == 0 { 0.5 } else { 0.0 };
     for (e, size, offset) in [
         (&fx.across, (n, 1), [shift, 0.0]),
         (&fx.down, (1, n), [0.0, shift]),
@@ -1063,7 +1054,7 @@ fn set_windows(fx: &Effects, n: i32) -> windows::core::Result<()> {
             e,
             D2D1_CONVOLVEMATRIX_PROP_KERNEL_OFFSET.0,
             D2D1_PROPERTY_TYPE_VECTOR2,
-            &floats2(&offset),
+            offset.map(f32::to_ne_bytes).as_flattened(),
         )?;
     }
     Ok(())
@@ -1244,7 +1235,7 @@ impl Painter<'_> {
                 return Some(visible);
             }
         }
-        grid(PICTURE_GRID, grow(visible, 1), blur_block_side(b)).intersect(&paints)
+        grid(PICTURE_GRID, visible.grow(1), blur_block_side(b)).intersect(&paints)
     }
 
     /// Draws a blur's result, clipped to what it shows.
@@ -1267,12 +1258,7 @@ impl Painter<'_> {
         } else {
             D2D1_INTERPOLATION_MODE_LINEAR
         };
-        let src = RectF {
-            left: 0.0,
-            top: 0.0,
-            right: o.used.w as f32,
-            bottom: o.used.h as f32,
-        };
+        let src = RectF::from(o.used);
         let bitmap = o.bitmap.clone();
         let inner = match o.feather {
             Some((b, _)) => o.shown.intersect(&b),
@@ -1529,58 +1515,7 @@ impl Painter<'_> {
             let rebuild_geos = feather.geos.as_ref().is_none_or(|g| g.key != geo_key);
             let draw = (|| -> windows::core::Result<()> {
                 if rebuild_geos {
-                    let side_rects = [
-                        Rect {
-                            left: l,
-                            top: t - w,
-                            right: r,
-                            bottom: t,
-                        },
-                        Rect {
-                            left: l,
-                            top: bo,
-                            right: r,
-                            bottom: bo + w,
-                        },
-                        Rect {
-                            left: l - w,
-                            top: t,
-                            right: l,
-                            bottom: bo,
-                        },
-                        Rect {
-                            left: r,
-                            top: t,
-                            right: r + w,
-                            bottom: bo,
-                        },
-                    ];
-                    let corner_rects = [
-                        Rect {
-                            left: l - w,
-                            top: t - w,
-                            right: l,
-                            bottom: t,
-                        },
-                        Rect {
-                            left: r,
-                            top: t - w,
-                            right: r + w,
-                            bottom: t,
-                        },
-                        Rect {
-                            left: l - w,
-                            top: bo,
-                            right: l,
-                            bottom: bo + w,
-                        },
-                        Rect {
-                            left: r,
-                            top: bo,
-                            right: r + w,
-                            bottom: bo + w,
-                        },
-                    ];
+                    use super::glow::rect_of;
                     let make_geo =
                         |rc: Rect| -> windows::core::Result<Option<ID2D1RectangleGeometry>> {
                             match rc.intersect(&o.shown) {
@@ -1591,16 +1526,16 @@ impl Painter<'_> {
                             }
                         };
                     let sides = [
-                        make_geo(side_rects[0])?,
-                        make_geo(side_rects[1])?,
-                        make_geo(side_rects[2])?,
-                        make_geo(side_rects[3])?,
+                        make_geo(rect_of(l, t - w, r, t))?,
+                        make_geo(rect_of(l, bo, r, bo + w))?,
+                        make_geo(rect_of(l - w, t, l, bo))?,
+                        make_geo(rect_of(r, t, r + w, bo))?,
                     ];
                     let corners = [
-                        make_geo(corner_rects[0])?,
-                        make_geo(corner_rects[1])?,
-                        make_geo(corner_rects[2])?,
-                        make_geo(corner_rects[3])?,
+                        make_geo(rect_of(l - w, t - w, l, t))?,
+                        make_geo(rect_of(r, t - w, r + w, t))?,
+                        make_geo(rect_of(l - w, bo, l, bo + w))?,
+                        make_geo(rect_of(r, bo, r + w, bo + w))?,
                     ];
                     feather.geos = Some(FeatherGeos {
                         key: geo_key,
@@ -1712,8 +1647,7 @@ impl Painter<'_> {
             ctx.SetTarget(bitmap);
         }
         self.set_transform([1.0, 0.0, 0.0, 1.0, -origin.x as f32, -origin.y as f32]);
-        // SAFETY: a plain query on a live bitmap.
-        let size = unsafe { bitmap.GetPixelSize() };
+        let size = bitmap_size(bitmap);
         let outer = self.offscreen_size.replace(Size {
             w: size.width,
             h: size.height,
@@ -1745,24 +1679,15 @@ impl Painter<'_> {
     /// decimated pass, grown geometrically and dropped on [`Scratch::trim`].
     fn scratch_f16(&mut self, size: Size) -> Option<ID2D1Bitmap1> {
         let (w, h) = (size.w.max(1), size.h.max(1));
-        if let Some(existing) = &self.target.res.scratch.horiz_f16 {
-            // SAFETY: a plain query on a live bitmap.
-            let s = unsafe { existing.GetPixelSize() };
+        let prev = if let Some(existing) = &self.target.res.scratch.horiz_f16 {
+            let s = bitmap_size(existing);
             if s.width >= w && s.height >= h {
                 return Some(existing.clone());
             }
-        }
-        let prev = self
-            .target
-            .res
-            .scratch
-            .horiz_f16
-            .as_ref()
-            .map_or((0, 0), |b| {
-                // SAFETY: a plain query on a live bitmap.
-                let s = unsafe { b.GetPixelSize() };
-                (s.width, s.height)
-            });
+            (s.width, s.height)
+        } else {
+            (0, 0)
+        };
         let side = |v: u32, have: u32| {
             let at_least = if v > have {
                 v.max(have.saturating_mul(GROW.0) / GROW.1)
@@ -1795,8 +1720,7 @@ impl Painter<'_> {
         let (w, h) = (size.w.max(1), size.h.max(1));
         let free = &mut self.target.res.scratch.free;
         let fits = |b: &ID2D1Bitmap1| {
-            // SAFETY: a plain query on a live bitmap.
-            let s = unsafe { b.GetPixelSize() };
+            let s = bitmap_size(b);
             (s.width >= w && s.height >= h).then_some(u64::from(s.width) * u64::from(s.height))
         };
         let best = free
@@ -1808,8 +1732,7 @@ impl Painter<'_> {
             return Some(free.swap_remove(i));
         }
         let largest = free.iter().fold((0, 0), |(lw, lh), b| {
-            // SAFETY: a plain query on a live bitmap.
-            let s = unsafe { b.GetPixelSize() };
+            let s = bitmap_size(b);
             (lw.max(s.width), lh.max(s.height))
         });
         let side = |v: u32, have: u32| {
@@ -1835,8 +1758,7 @@ impl Painter<'_> {
         let most = 2 * in_steps(size.w) * in_steps(size.h);
         let free = &mut self.target.res.scratch.free;
         let near = free.iter().position(|b| {
-            // SAFETY: a plain query on a live bitmap.
-            let s = unsafe { b.GetPixelSize() };
+            let s = bitmap_size(b);
             s.width >= size.w && s.height >= size.h && s.width * s.height <= most
         });
         match near {
@@ -1946,8 +1868,7 @@ impl Painter<'_> {
         free.push(bitmap);
         if free.len() > KEEP {
             let area = |b: &ID2D1Bitmap1| {
-                // SAFETY: a plain query on a live bitmap.
-                let s = unsafe { b.GetPixelSize() };
+                let s = bitmap_size(b);
                 u64::from(s.width) * u64::from(s.height)
             };
             if let Some(i) = (0..free.len()).min_by_key(|&i| area(&free[i])) {
@@ -2081,11 +2002,12 @@ fn make_effects(ctx: &ID2D1DeviceContext) -> windows::core::Result<Effects> {
         )?;
         set_enum(e, D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE.0, how.0)?;
     }
+    let transform: [f32; 6] = [FINE as f32, 0.0, 0.0, FINE as f32, 0.0, 0.0];
     set(
         &fx.finish,
         D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0,
         D2D1_PROPERTY_TYPE_MATRIX_3X2,
-        &floats6(&[FINE as f32, 0.0, 0.0, FINE as f32, 0.0, 0.0]),
+        transform.map(f32::to_ne_bytes).as_flattened(),
     )?;
     for e in [&fx.across, &fx.down] {
         set_enum(
@@ -2119,38 +2041,14 @@ fn make_effects(ctx: &ID2D1DeviceContext) -> windows::core::Result<Effects> {
         &fx.opaque,
         D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0,
         D2D1_PROPERTY_TYPE_MATRIX_5X4,
-        &floats20(&opaque),
+        opaque.map(f32::to_ne_bytes).as_flattened(),
     )?;
     Ok(fx)
 }
 
-fn floats2(values: &[f32; 2]) -> [u8; 8] {
-    let mut out = [0u8; 8];
-    for (dst, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
-        *dst = v.to_ne_bytes();
-    }
-    out
-}
-
-fn floats6(values: &[f32; 6]) -> [u8; 24] {
-    let mut out = [0u8; 24];
-    for (dst, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
-        *dst = v.to_ne_bytes();
-    }
-    out
-}
-
-fn floats20(values: &[f32; 20]) -> [u8; 80] {
-    let mut out = [0u8; 80];
-    for (dst, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
-        *dst = v.to_ne_bytes();
-    }
-    out
-}
-
 /// Sets property `index` (an effect's own, or a system property such as
 /// `D2D1_PROPERTY_PRECISION`, whose index has the top bit set).
-fn set(
+pub(super) fn set(
     e: &ID2D1Effect,
     index: i32,
     kind: D2D1_PROPERTY_TYPE,
@@ -2161,15 +2059,15 @@ fn set(
     unsafe { e.SetValue(index, kind, data) }
 }
 
-fn set_enum(e: &ID2D1Effect, index: i32, value: i32) -> windows::core::Result<()> {
+pub(super) fn set_enum(e: &ID2D1Effect, index: i32, value: i32) -> windows::core::Result<()> {
     set(e, index, D2D1_PROPERTY_TYPE_ENUM, &value.to_ne_bytes())
 }
 
-fn set_float(e: &ID2D1Effect, index: i32, value: f32) -> windows::core::Result<()> {
+pub(super) fn set_float(e: &ID2D1Effect, index: i32, value: f32) -> windows::core::Result<()> {
     set(e, index, D2D1_PROPERTY_TYPE_FLOAT, &value.to_ne_bytes())
 }
 
-fn effect(ctx: &ID2D1DeviceContext, id: &GUID) -> windows::core::Result<ID2D1Effect> {
+pub(super) fn effect(ctx: &ID2D1DeviceContext, id: &GUID) -> windows::core::Result<ID2D1Effect> {
     // SAFETY: a built-in effect's class id.
     unsafe { ctx.CreateEffect(id) }
 }
@@ -2257,7 +2155,7 @@ mod tests {
         assert_eq!(all.iter().map(|(c, _)| area(c)).sum::<u64>(), area(&paints));
         for (i, (cut, held)) in all.iter().enumerate() {
             assert_eq!(cut.intersect(held), Some(*cut));
-            assert!(fits_one_bitmap(grow(*held, 400)));
+            assert!(fits_one_bitmap(held.grow(400)));
             assert!(all[..i].iter().all(|(c, _)| c.intersect(cut).is_none()));
         }
         // Another part shown gives the same pieces, whole.

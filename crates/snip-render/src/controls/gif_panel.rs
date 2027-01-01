@@ -8,9 +8,9 @@
 
 use snip_geometry::{PointF, Rect, RectF, Size, dip_to_px};
 
+use super::capture_bar::control;
 use super::clip_bar::{
-    ClipLook, OPEN_GAP_DIP, clip_control, clip_label, opening_above, paint_panel,
-    paint_text_button, plain_bar,
+    ClipLook, OPEN_GAP_DIP, clip_label, opening_above, paint_panel, paint_text_button, plain_bar,
 };
 use super::content_dialog::{DialogContent, content_dialog, paint_content_dialog};
 use super::looks::segment_thumb_rect;
@@ -179,7 +179,7 @@ pub fn gif_panel(anchor: Rect, scale_percent: u32, state: &GifPanelState) -> Bar
         (ControlId::GifHigh, r.high, state.quality != 12),
         (ControlId::GifLow, r.low, state.quality == 12),
     ] {
-        let mut c = clip_control(id, choice(on));
+        let mut c = control(id, choice(on));
         c.rect = Rect {
             left: inner_left,
             top: rect.top + top,
@@ -199,7 +199,7 @@ pub fn gif_panel(anchor: Rect, scale_percent: u32, state: &GifPanelState) -> Bar
         let i = i as i32;
         let left = inner_left + seg + i * seg + room * i / 3;
         let right = inner_left + seg + i * seg + room * (i + 1) / 3;
-        let mut c = clip_control(ControlId::GifWidth(width), choice(state.width == width));
+        let mut c = control(ControlId::GifWidth(width), choice(state.width == width));
         c.rect = Rect {
             left,
             top,
@@ -226,7 +226,7 @@ fn action_buttons(rect: Rect, scale: u32) -> [super::Control; 2] {
         (ControlId::GifExport, export_left),
     ]
     .map(|(id, left)| {
-        let mut c = clip_control(id, ControlState::Normal);
+        let mut c = control(id, ControlState::Normal);
         c.rect = Rect {
             left,
             top,
@@ -271,7 +271,7 @@ impl GifPanelState {
         progress_fill: f32,
     ) {
         let scale = bar.scale_percent;
-        opening_above(p, look.motion, scale, |p| {
+        opening_above(p, None, look.motion, scale, |p| {
             paint_gif_panel_now(p, bar, self, look, radio_dots, pill_pos, progress_fill);
         });
     }
@@ -346,8 +346,8 @@ fn paint_gif_panel_now(
         match c.id {
             ControlId::GifHigh => radio_card(p, c, scale, dim, radio_dots[0], look),
             ControlId::GifLow => radio_card(p, c, scale, dim, radio_dots[1], look),
-            ControlId::GifCopy => paint_text_button(p, c, scale, false, look),
-            ControlId::GifExport => paint_text_button(p, c, scale, true, look),
+            ControlId::GifCopy => paint_text_button(p, c, clip_label(c.id), scale, false, look),
+            ControlId::GifExport => paint_text_button(p, c, clip_label(c.id), scale, true, look),
             _ => {}
         }
     }
@@ -362,7 +362,8 @@ fn paint_gif_panel_now(
     if state.progress.is_some() && work < 1.0 {
         p.opacity_within(around, 1.0 - work, |p| {
             for c in action_buttons(bar.rect, scale) {
-                paint_text_button(p, &c, scale, c.id == ControlId::GifExport, look);
+                let export = c.id == ControlId::GifExport;
+                paint_text_button(p, &c, clip_label(c.id), scale, export, look);
             }
         });
     }
@@ -460,20 +461,15 @@ fn radio_card(
     let radius = px(RADIUS_DIP);
     let w = px(1.0).max(1.0);
     let blend = look.motion.blend(c.id);
-    // How disabled it looks: the panel's dim, or its own state's share.
-    let off = {
-        let share = |s: ControlState| {
-            if s == ControlState::Disabled {
-                1.0
-            } else {
-                0.0
-            }
-        };
-        let own = blend.map_or(share(c.state), |b| {
-            share(b.from) + (share(c.state) - share(b.from)) * b.t.clamp(0.0, 1.0)
-        });
-        own.max(dim).clamp(0.0, 1.0)
+    let share = |target: ControlState| {
+        let weight = |state| if state == target { 1.0_f32 } else { 0.0 };
+        let to = weight(c.state);
+        blend.map_or(to, |b| {
+            let from = weight(b.from);
+            from + (to - from) * b.t.clamp(0.0, 1.0)
+        })
     };
+    let off = share(ControlState::Disabled).max(dim).clamp(0.0, 1.0);
     let dimmed = |on: [u8; 4], off_ink: [u8; 4]| mix(on, off_ink, off);
     let card_fill = |state: ControlState| match state {
         // A contrast theme marks the chosen card by its Highlight edge alone.
@@ -528,21 +524,7 @@ fn radio_card(
         x: r.left + px(CARD_PAD_DIP) + rad,
         y: ((r.top + r.bottom) / 2.0).round(),
     };
-    let checked_share = |state: ControlState| {
-        if state == ControlState::Checked {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    let checked = match blend {
-        Some(b) => {
-            let from = checked_share(b.from);
-            let to = checked_share(c.state);
-            from + (to - from) * b.t.clamp(0.0, 1.0)
-        }
-        None => checked_share(c.state),
-    };
+    let checked = share(ControlState::Checked);
     let settled_dot = [RADIO_DOT_DIP.0, RADIO_DOT_DIP.1, RADIO_DOT_DIP.2]
         .iter()
         .any(|&d| (dot_dip - d).abs() < 1e-4);

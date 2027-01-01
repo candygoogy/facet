@@ -81,12 +81,12 @@ impl History {
         self.done.push((step, next_revision()));
     }
 
-    /// A slider may amend the last replace, except across a saved point.
-    pub(crate) fn amend_replace(&mut self, index: usize) -> bool {
+    /// A slider may amend the last step, except across a saved point.
+    pub(crate) fn amend(&mut self, accepts: impl FnOnce(&Step) -> bool) -> bool {
         if self.undone.is_empty()
             && self.is_modified()
-            && let Some((Step::Replace { index: i, .. }, revision)) = self.done.last_mut()
-            && *i == index
+            && let Some((step, revision)) = self.done.last_mut()
+            && accepts(step)
         {
             *revision = next_revision();
             return true;
@@ -96,28 +96,6 @@ impl History {
 
     pub(crate) fn revision(&self) -> u64 {
         self.done.last().map_or(0, |(_, revision)| *revision)
-    }
-
-    pub(crate) fn amend_spotlight(&mut self) -> bool {
-        if self.undone.is_empty()
-            && self.is_modified()
-            && let Some((Step::Spotlight(_), revision)) = self.done.last_mut()
-        {
-            *revision = next_revision();
-            return true;
-        }
-        false
-    }
-
-    pub(crate) fn amend_frame(&mut self) -> bool {
-        if self.undone.is_empty()
-            && self.is_modified()
-            && let Some((Step::Frame { open: true, .. }, revision)) = self.done.last_mut()
-        {
-            *revision = next_revision();
-            return true;
-        }
-        false
     }
 
     pub(crate) fn finish_frame(&mut self) {

@@ -32,7 +32,7 @@ use snip_settings::{Key, Settings, Shortcut};
 use snip_win::screenclip::DEFAULT_APPS_PAGE;
 use tracing::warn;
 
-use super::{Model, open_off_thread, setting_selector, switch, switch_card, switch_card_disabled};
+use super::{Model, open_off_thread, setting_selector, switch};
 use crate::home::NOT_RUNNING_TITLE;
 use crate::theme::{RADIUS_CONTROL, palette};
 use crate::widgets::card::{
@@ -160,15 +160,7 @@ impl Which {
 
     /// The key's name in the settings file, as [`conflicts`] names it.
     fn name(self) -> &'static str {
-        match self {
-            Which::Screenshot => "screenshot",
-            Which::Record => "record",
-            Which::TextExtractor => "text_extractor",
-            Which::ColorPicker => "color_picker",
-            Which::PinClipboard => "pin_clipboard",
-            Which::ExtraScreenshot => "extra_screenshot",
-            Which::ExtraRecord => "extra_record",
-        }
+        self.key().trim_start_matches("shortcuts.")
     }
 
     /// The control's lookup key.
@@ -237,19 +229,6 @@ impl Which {
             Which::TextExtractor => "Reset to Win + Shift + T",
             Which::ColorPicker => "Reset to Win + Shift + C",
             Which::PinClipboard | Which::ExtraScreenshot | Which::ExtraRecord => "Reset to None",
-        }
-    }
-
-    /// Static prefix for the drop-in animation id when this shortcut changes.
-    const fn caps_in_id(self) -> &'static str {
-        match self {
-            Which::Screenshot => "caps-in-shortcuts.screenshot",
-            Which::Record => "caps-in-shortcuts.record",
-            Which::TextExtractor => "caps-in-shortcuts.text_extractor",
-            Which::ColorPicker => "caps-in-shortcuts.color_picker",
-            Which::PinClipboard => "caps-in-shortcuts.pin_clipboard",
-            Which::ExtraScreenshot => "caps-in-shortcuts.extra_screenshot",
-            Which::ExtraRecord => "caps-in-shortcuts.extra_record",
         }
     }
 
@@ -698,6 +677,74 @@ pub(super) fn key_hero(
     }
 }
 
+fn animated_caps(m: &Model, which: Which, caps: gpui::Div) -> AnyElement {
+    if m.keys_changed.contains(&which) {
+        div()
+            .relative()
+            .child(caps)
+            .with_animation(
+                (which.key(), m.keys_changes as usize),
+                Animation::new(KEYS_IN),
+                |this, t| {
+                    let (opacity, left) = drop_in(t, KEYS_IN);
+                    this.top(px(-SLIDE * left)).opacity(opacity)
+                },
+            )
+            .into_any_element()
+    } else {
+        caps.into_any_element()
+    }
+}
+
+fn shortcut_actions(
+    model: &Entity<Model>,
+    which: Which,
+    recording: bool,
+    changed: bool,
+    cx: &App,
+) -> (InlineReveal, InlineReveal) {
+    let stop = model.clone();
+    let cancel = PushButton::new(ElementId::from((ElementId::from(which.key()), "cancel")))
+        .kind(ButtonKind::Subtle)
+        .icon(glyph::CANCEL)
+        .accessible_label("Cancel")
+        .when(recording, |b| {
+            b.setting_selector_suffix(which.key(), ".cancel")
+        })
+        .on_click(move |_, _, cx| stop.update(cx, |m, cx| m.stop_recording(cx)));
+    let differs = !recording && changed;
+    let tip = which.reset_tip();
+    let reset_model = model.clone();
+    let reset = div()
+        .id(ElementId::from((ElementId::from(which.key()), "reset-tip")))
+        .tooltip(crate::widgets::tooltip::tip(tip))
+        .tooltip_show_delay(crate::widgets::tooltip::tip_delay_in(cx))
+        .child(
+            PushButton::new(ElementId::from((ElementId::from(which.key()), "reset")))
+                .kind(ButtonKind::Subtle)
+                .icon(glyph::UNDO)
+                .accessible_label(tip)
+                .when(differs, |b| {
+                    b.setting_selector_suffix(which.key(), ".reset")
+                })
+                .on_click(move |_, _, cx| {
+                    reset_model.update(cx, |m, cx| m.reset_shortcut(which, cx));
+                }),
+        );
+    (
+        InlineReveal::new(
+            ElementId::from((ElementId::from(which.key()), "cancel-slot")),
+            recording,
+            cancel,
+        ),
+        InlineReveal::new(
+            ElementId::from((ElementId::from(which.key()), "reset-slot")),
+            differs,
+            reset,
+        ),
+    )
+}
+
 /// The summary card: "Screenshot shortcut", where it stands, its clickable big keycaps
 /// (rebind inline, cancel, reset to default), and the switch that takes it over from Windows.
 fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
@@ -712,13 +759,9 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
         None => line.into(),
     };
     let status: AnyElement = match rec_state {
-        Some(RecorderState::Rejected(why)) => div()
-            .debug_selector(|| setting_selector("shortcuts.status"))
-            .child(*why)
-            .into_any_element(),
         Some(_) => div()
             .debug_selector(|| setting_selector("shortcuts.status"))
-            .child("Press a shortcut (Esc cancels)")
+            .child(status_text.clone())
             .into_any_element(),
         None => {
             let row = div()
@@ -751,52 +794,10 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
                         .big()
                         .dim(off),
                 );
-            if m.keys_changed.contains(&which) {
-                div()
-                    .relative()
-                    .child(caps)
-                    .with_animation(
-                        ("summary-caps-in", m.keys_changes as usize),
-                        Animation::new(KEYS_IN),
-                        |this, t| {
-                            let (opacity, left) = drop_in(t, KEYS_IN);
-                            this.top(px(-SLIDE * left)).opacity(opacity)
-                        },
-                    )
-                    .into_any_element()
-            } else {
-                caps.into_any_element()
-            }
+            animated_caps(m, which, caps)
         }
     };
-    let stop = model.clone();
-    let cancel = PushButton::new(ElementId::from((ElementId::from(which.key()), "cancel")))
-        .kind(ButtonKind::Subtle)
-        .icon(glyph::CANCEL)
-        .accessible_label("Cancel")
-        .when(recording, |b| {
-            b.setting_selector_suffix(which.key(), ".cancel")
-        })
-        .on_click(move |_, _, cx| stop.update(cx, |m, cx| m.stop_recording(cx)));
-    let differs = !recording && value != default;
-    let tip = which.reset_tip();
-    let reset_model = model.clone();
-    let reset = div()
-        .id(ElementId::from((ElementId::from(which.key()), "reset-tip")))
-        .tooltip(crate::widgets::tooltip::tip(tip))
-        .tooltip_show_delay(crate::widgets::tooltip::tip_delay_in(cx))
-        .child(
-            PushButton::new(ElementId::from((ElementId::from(which.key()), "reset")))
-                .kind(ButtonKind::Subtle)
-                .icon(glyph::UNDO)
-                .accessible_label(tip)
-                .when(differs, |b| {
-                    b.setting_selector_suffix(which.key(), ".reset")
-                })
-                .on_click(move |_, _, cx| {
-                    reset_model.update(cx, |m, cx| m.reset_shortcut(which, cx));
-                }),
-        );
+    let (cancel, reset) = shortcut_actions(model, which, recording, value != default, cx);
     let take_model = model.clone();
     let take_on = s.shortcuts.take_screenshot_key;
     let hero = key_hero(
@@ -820,16 +821,8 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
             value_text: keys_value,
             inner,
         })
-        .child(InlineReveal::new(
-            ElementId::from((ElementId::from(which.key()), "cancel-slot")),
-            recording,
-            cancel,
-        ))
-        .child(InlineReveal::new(
-            ElementId::from((ElementId::from(which.key()), "reset-slot")),
-            differs,
-            reset,
-        ))
+        .child(cancel)
+        .child(reset)
         .child(switch(
             "shortcuts.take_screenshot_key",
             which.title(),
@@ -1089,23 +1082,7 @@ fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which, cx: &App) -> An
                         .id(ElementId::from((ElementId::from(which.key()), "caps")))
                         .dim(left_to_windows),
                 );
-            let inner = if m.keys_changed.contains(&which) {
-                // New keys drop into place.
-                div()
-                    .relative()
-                    .child(caps)
-                    .with_animation(
-                        (which.caps_in_id(), m.keys_changes as usize),
-                        Animation::new(KEYS_IN),
-                        |this, t| {
-                            let (opacity, left) = drop_in(t, KEYS_IN);
-                            this.top(px(-SLIDE * left)).opacity(opacity)
-                        },
-                    )
-                    .into_any_element()
-            } else {
-                caps.into_any_element()
-            };
+            let inner = animated_caps(m, which, caps);
             KeysButton {
                 which,
                 model: model.clone(),
@@ -1117,37 +1094,7 @@ fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which, cx: &App) -> An
         }
     };
 
-    let stop = model.clone();
-    // ✕ while it listens, Reset (↶) once the keys differ from the default: each unfolds
-    // beside the keys as it comes and folds away as it goes.
-    let cancel = PushButton::new(ElementId::from((ElementId::from(which.key()), "cancel")))
-        .kind(ButtonKind::Subtle)
-        .icon(glyph::CANCEL)
-        .accessible_label("Cancel")
-        .when(recording, |b| {
-            b.setting_selector_suffix(which.key(), ".cancel")
-        })
-        .on_click(move |_, _, cx| stop.update(cx, |m, cx| m.stop_recording(cx)));
-    let differs = !recording && value != default;
-    let tip = which.reset_tip();
-    let reset = model.clone();
-    let reset = div()
-        .id(ElementId::from((ElementId::from(which.key()), "reset-tip")))
-        .tooltip(crate::widgets::tooltip::tip(tip))
-        .tooltip_show_delay(crate::widgets::tooltip::tip_delay_in(cx))
-        .child(
-            PushButton::new(ElementId::from((ElementId::from(which.key()), "reset")))
-                .kind(ButtonKind::Subtle)
-                .icon(glyph::UNDO)
-                .accessible_label(tip)
-                // Found only while it is there, not while it folds away.
-                .when(differs, |b| {
-                    b.setting_selector_suffix(which.key(), ".reset")
-                })
-                .on_click(move |_, _, cx| {
-                    reset.update(cx, |m, cx| m.reset_shortcut(which, cx));
-                }),
-        );
+    let (cancel, reset) = shortcut_actions(model, which, recording, value != default, cx);
     let mut card = SettingsCard::new(
         ElementId::from((ElementId::from(which.key()), "card")),
         which.title(),
@@ -1156,16 +1103,8 @@ fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which, cx: &App) -> An
     .description(description)
     .wrap_narrow()
     .child(keys_control)
-    .child(InlineReveal::new(
-        ElementId::from((ElementId::from(which.key()), "cancel-slot")),
-        recording,
-        cancel,
-    ))
-    .child(InlineReveal::new(
-        ElementId::from((ElementId::from(which.key()), "reset-slot")),
-        differs,
-        reset,
-    ));
+    .child(cancel)
+    .child(reset);
     if let Some((key, on, set)) = take {
         let model = model.clone();
         card = card.child(switch(
@@ -1280,24 +1219,22 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     out.push(
         CardGroup::new()
             .row(
-                switch_card(
+                setting_switch!(
+                    switch_card,
                     model,
-                    "shortcuts.take_print_screen",
+                    shortcuts.take_print_screen,
                     PRINT_SCREEN_TITLE,
-                    |s| s.shortcuts.take_print_screen,
-                    |s, v| s.shortcuts.take_print_screen = v,
                     cx,
                 )
                 .icon(glyph::MONITOR)
                 .description(PRINT_SCREEN_DESCRIPTION),
             )
             .row_if(
-                switch_card_disabled(
+                setting_switch!(
+                    switch_card_disabled,
                     model,
-                    "shortcuts.print_screen_full_screen",
+                    shortcuts.print_screen_full_screen,
                     "PrtScn takes the whole screen at once",
-                    |s| s.shortcuts.print_screen_full_screen,
-                    |s, v| s.shortcuts.print_screen_full_screen = v,
                     !s.shortcuts.take_print_screen,
                     cx,
                 )
@@ -1308,12 +1245,11 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             .into_any_element(),
     );
     out.push(
-        switch_card(
+        setting_switch!(
+            switch_card,
             model,
-            "shortcuts.take_window_key",
+            shortcuts.take_window_key,
             WINDOW_KEY_TITLE,
-            |s| s.shortcuts.take_window_key,
-            |s, v| s.shortcuts.take_window_key = v,
             cx,
         )
         .icon(WINDOW_KEY_ICON)

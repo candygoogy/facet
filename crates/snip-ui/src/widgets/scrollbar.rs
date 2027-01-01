@@ -85,8 +85,8 @@ fn fast_out_slow_in(t: f32) -> f32 {
     decelerate_at(t.clamp(0.0, 1.0))
 }
 
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t.clamp(0.0, 1.0)
+pub(super) fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
 }
 
 /// Computes the thumb's `(top, height)` inside the vertical lane `[lane_top, lane_top + lane_height]`.
@@ -304,11 +304,27 @@ impl ScrollBarState {
         self.interacting
     }
 
+    fn fade(&mut self, to: f32, now: Instant, reduce_motion: bool) {
+        self.visibility
+            .animate_to(to, FADE_DURATION, Curve::Linear, now, reduce_motion);
+    }
+
+    fn expand_to(&mut self, to: f32, now: Instant, reduce_motion: bool) {
+        self.expand.animate_to(
+            to,
+            EXPAND_DURATION,
+            Curve::FastOutSlowIn,
+            now,
+            reduce_motion,
+        );
+        self.chrome_opacity
+            .animate_to(to, FADE_DURATION, Curve::Linear, now, reduce_motion);
+    }
+
     /// Records scroll activity (wheel, touchpad, programmatic scroll while on the same page).
     pub fn on_scroll(&mut self, now: Instant, reduce_motion: bool) {
         self.advance(now, reduce_motion);
-        self.visibility
-            .animate_to(1.0, FADE_DURATION, Curve::Linear, now, reduce_motion);
+        self.fade(1.0, now, reduce_motion);
         if !self.hovered && !self.interacting {
             self.hide_at = Some(now + HIDE_DELAY);
         }
@@ -322,26 +338,12 @@ impl ScrollBarState {
         }
         self.hovered = over;
         if over {
-            self.visibility
-                .animate_to(1.0, FADE_DURATION, Curve::Linear, now, reduce_motion);
+            self.fade(1.0, now, reduce_motion);
             self.hide_at = None;
             self.contract_at = None;
             if self.expand.value_at(now) > 0.001 {
                 self.expand_at = None;
-                self.expand.animate_to(
-                    1.0,
-                    EXPAND_DURATION,
-                    Curve::FastOutSlowIn,
-                    now,
-                    reduce_motion,
-                );
-                self.chrome_opacity.animate_to(
-                    1.0,
-                    FADE_DURATION,
-                    Curve::Linear,
-                    now,
-                    reduce_motion,
-                );
+                self.expand_to(1.0, now, reduce_motion);
             } else {
                 self.expand_at = Some(now + EXPAND_DELAY);
             }
@@ -363,17 +365,8 @@ impl ScrollBarState {
         self.hide_at = None;
         self.contract_at = None;
         self.expand_at = None;
-        self.visibility
-            .animate_to(1.0, FADE_DURATION, Curve::Linear, now, reduce_motion);
-        self.expand.animate_to(
-            1.0,
-            EXPAND_DURATION,
-            Curve::FastOutSlowIn,
-            now,
-            reduce_motion,
-        );
-        self.chrome_opacity
-            .animate_to(1.0, FADE_DURATION, Curve::Linear, now, reduce_motion);
+        self.fade(1.0, now, reduce_motion);
+        self.expand_to(1.0, now, reduce_motion);
     }
 
     /// Ends an active pointer interaction.
@@ -410,51 +403,19 @@ impl ScrollBarState {
                 0 => {
                     self.expand_at = None;
                     if self.hovered || self.interacting {
-                        self.expand.animate_to(
-                            1.0,
-                            EXPAND_DURATION,
-                            Curve::FastOutSlowIn,
-                            at,
-                            reduce_motion,
-                        );
-                        self.chrome_opacity.animate_to(
-                            1.0,
-                            FADE_DURATION,
-                            Curve::Linear,
-                            at,
-                            reduce_motion,
-                        );
+                        self.expand_to(1.0, at, reduce_motion);
                     }
                 }
                 1 => {
                     self.contract_at = None;
                     if !self.hovered && !self.interacting {
-                        self.expand.animate_to(
-                            0.0,
-                            EXPAND_DURATION,
-                            Curve::FastOutSlowIn,
-                            at,
-                            reduce_motion,
-                        );
-                        self.chrome_opacity.animate_to(
-                            0.0,
-                            FADE_DURATION,
-                            Curve::Linear,
-                            at,
-                            reduce_motion,
-                        );
+                        self.expand_to(0.0, at, reduce_motion);
                     }
                 }
                 _ => {
                     self.hide_at = None;
                     if !self.hovered && !self.interacting {
-                        self.visibility.animate_to(
-                            0.0,
-                            FADE_DURATION,
-                            Curve::Linear,
-                            at,
-                            reduce_motion,
-                        );
+                        self.fade(0.0, at, reduce_motion);
                     }
                 }
             }
@@ -647,23 +608,15 @@ impl RenderOnce for ScrollBar {
         let max_scroll = self.handle.max_offset().y.as_f32().max(0.0);
         let offset_y = self.handle.offset().y.as_f32().clamp(-max_scroll, 0.0);
         if max_scroll <= SCROLLABLE_EPSILON {
-            let needs_reset = {
-                let m = model.read(cx);
-                m.epoch != self.reset_key
-                    || m.state.is_hovered()
-                    || m.state.is_interacting()
-                    || m.timer_task.is_some()
-                    || m.repeat_task.is_some()
-                    || m.last_offset != Some(offset_y)
-            };
-            if needs_reset {
+            let m = model.read(cx);
+            let needs_reset = m.epoch != self.reset_key
+                || m.state.is_hovered()
+                || m.state.is_interacting()
+                || m.timer_task.is_some()
+                || m.repeat_task.is_some();
+            if needs_reset || m.last_offset != Some(offset_y) {
                 model.update(cx, |m, _| {
-                    if m.epoch != self.reset_key
-                        || m.state.is_hovered()
-                        || m.state.is_interacting()
-                        || m.timer_task.is_some()
-                        || m.repeat_task.is_some()
-                    {
+                    if needs_reset {
                         m.reset(self.reset_key, Some(offset_y));
                     } else {
                         m.last_offset = Some(offset_y);
@@ -694,13 +647,12 @@ impl RenderOnce for ScrollBar {
                         }
                     };
                     if timer_ok {
-                        let measured_h = f32::from(m.bounds.size.height);
-                        let h = if measured_h > 0.0 {
-                            measured_h
-                        } else {
-                            handle_h
-                        };
-                        Some((snap, h, m.hover_part, m.interaction))
+                        Some((
+                            snap,
+                            f32::from(m.bounds.size.height),
+                            m.hover_part,
+                            m.interaction,
+                        ))
                     } else {
                         None
                     }
@@ -710,7 +662,7 @@ impl RenderOnce for ScrollBar {
             }
         };
 
-        let (snapshot, bounds_h, hover_part, interaction) = match fast {
+        let (snapshot, measured_h, hover_part, interaction) = match fast {
             Some(values) => values,
             None => {
                 let now = cx.background_executor().now();
@@ -755,15 +707,19 @@ impl RenderOnce for ScrollBar {
                         m.timer_deadline = None;
                     }
 
-                    let measured_h = f32::from(m.bounds.size.height);
-                    let h = if measured_h > 0.0 {
-                        measured_h
-                    } else {
-                        handle_h
-                    };
-                    (snap, h, m.hover_part, m.interaction)
+                    (
+                        snap,
+                        f32::from(m.bounds.size.height),
+                        m.hover_part,
+                        m.interaction,
+                    )
                 })
             }
+        };
+        let bounds_h = if measured_h > 0.0 {
+            measured_h
+        } else {
+            handle_h
         };
 
         if snapshot.is_animating {
@@ -860,27 +816,28 @@ impl RenderOnce for ScrollBar {
         let track_selector = self.selector.clone();
         let thumb_selector = self.selector.clone();
 
-        let up_pressed = matches!(interaction, Some(Interaction::UpArrow));
-        let down_pressed = matches!(interaction, Some(Interaction::DownArrow));
-        let up_color = if up_pressed || hover_part == Some(HoverPart::UpArrow) {
-            p.text_secondary
-        } else {
-            p.strong_fill
-        };
-        let down_color = if down_pressed || hover_part == Some(HoverPart::DownArrow) {
-            p.text_secondary
-        } else {
-            p.strong_fill
-        };
-        let up_size = if up_pressed {
-            ARROW_GLYPH_SIZE * ARROW_PRESSED_SCALE
-        } else {
-            ARROW_GLYPH_SIZE
-        };
-        let down_size = if down_pressed {
-            ARROW_GLYPH_SIZE * ARROW_PRESSED_SCALE
-        } else {
-            ARROW_GLYPH_SIZE
+        let arrow = |code, top, part, pressed: bool| {
+            let color = if pressed || hover_part == Some(part) {
+                p.text_secondary
+            } else {
+                p.strong_fill
+            };
+            let size = if pressed {
+                ARROW_GLYPH_SIZE * ARROW_PRESSED_SCALE
+            } else {
+                ARROW_GLYPH_SIZE
+            };
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(top))
+                .h(px(ARROW_BUTTON_HEIGHT))
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(snapshot.chrome_opacity)
+                .child(glyph(code, size).text_color(color))
         };
 
         div()
@@ -1022,32 +979,18 @@ impl RenderOnce for ScrollBar {
                             this.debug_selector(move || s.format_with(".track"))
                         }),
                 )
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .top(px(track_top))
-                        .h(px(ARROW_BUTTON_HEIGHT))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .opacity(snapshot.chrome_opacity)
-                        .child(glyph(ARROW_UP, up_size).text_color(up_color)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .top(px(track_top + track_height - ARROW_BUTTON_HEIGHT))
-                        .h(px(ARROW_BUTTON_HEIGHT))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .opacity(snapshot.chrome_opacity)
-                        .child(glyph(ARROW_DOWN, down_size).text_color(down_color)),
-                )
+                .child(arrow(
+                    ARROW_UP,
+                    track_top,
+                    HoverPart::UpArrow,
+                    matches!(interaction, Some(Interaction::UpArrow)),
+                ))
+                .child(arrow(
+                    ARROW_DOWN,
+                    track_top + track_height - ARROW_BUTTON_HEIGHT,
+                    HoverPart::DownArrow,
+                    matches!(interaction, Some(Interaction::DownArrow)),
+                ))
             })
             .when(show_thumb, |this| {
                 this.when_some(thumb, |this, (thumb_top, thumb_h)| {

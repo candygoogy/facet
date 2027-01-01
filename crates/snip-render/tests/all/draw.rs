@@ -3,6 +3,7 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
+use crate::common::p;
 use snip_draw::{
     Blur, BlurLook, Color, Document, Input, Mods, Object, Redaction, Shape, ShapeKind, Stroke,
     Tool, ToolState, default_style,
@@ -32,10 +33,6 @@ const YELLOW: Color = Color {
     b: 0x00,
     a: 102,
 };
-
-fn p(x: f32, y: f32) -> PointF {
-    PointF { x, y }
-}
 
 /// Every pixel a hiding object paints on, wholly or partly, counts as hidden (what the text
 /// and code checks ask), however flat an oval is and however wide its outline, turned or not,

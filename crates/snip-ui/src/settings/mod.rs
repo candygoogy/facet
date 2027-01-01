@@ -10,6 +10,19 @@
 //! Every page is built from [`crate::widgets`]' cards and [`crate::widgets::facet_menu::FacetSelect`]
 //! drop-downs. Labels are Snipping Tool's where its settings page has them, else snip's own.
 
+macro_rules! setting_switch {
+    ($card:ident, $model:expr, $section:ident.$field:ident, $title:expr, $($arg:expr),+ $(,)?) => {
+        super::$card(
+            $model,
+            concat!(stringify!($section), ".", stringify!($field)),
+            $title,
+            |s| s.$section.$field,
+            |s, v| s.$section.$field = v,
+            $($arg),+
+        )
+    };
+}
+
 mod about;
 mod general;
 mod recording;

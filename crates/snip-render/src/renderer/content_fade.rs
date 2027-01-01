@@ -6,12 +6,9 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use snip_win::WinError;
-use windows::Win32::Graphics::DirectComposition::{
-    DCOMPOSITION_OPACITY_MODE_MULTIPLY, IDCompositionEffectGroup, IDCompositionVisual2,
-};
-use windows::core::Interface;
+use windows::Win32::Graphics::DirectComposition::IDCompositionEffectGroup;
 
-use super::{Target, is_loss, set_opacity, win};
+use super::{Target, multiply_opacity, set_opacity, win};
 use crate::easing::{CubicCurve, linear_curve};
 use crate::pin_layer::compositor_animation;
 
@@ -59,10 +56,7 @@ impl Target {
                 // Multiplied in as it is composed, without the off-screen surface a group's
                 // opacity otherwise takes (Windows 8.1 and later; without it the result is
                 // the same, at a higher cost).
-                if let Ok(v) = c.visual.cast::<IDCompositionVisual2>() {
-                    // SAFETY: a plain call on a live visual.
-                    let _ = unsafe { v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY) };
-                }
+                multiply_opacity(&c.visual);
                 c.fade.insert(ContentFade {
                     effect,
                     curve: None,
@@ -93,12 +87,8 @@ impl Target {
         fade.target = to;
         // SAFETY: a plain call on a live device.
         let committed = set.and_then(|()| unsafe { c.device.Commit() });
-        if let Err(e) = &committed
-            && is_loss(e.code().0)
-        {
-            dev.mark_lost();
-        }
         committed
+            .inspect_err(|e| dev.note_loss(e))
             .map(|()| true)
             .map_err(win("render: Target::fade_content"))
     }

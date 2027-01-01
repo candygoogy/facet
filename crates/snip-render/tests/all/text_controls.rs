@@ -5,9 +5,11 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use crate::common::{centre, default_accent, ids, inside, paint_offscreen, rect};
+use crate::common::{
+    centre, control_rect, default_accent, ids, inside, paint_offscreen, rect, row_control,
+};
 use snip_draw::{Tool, default_style};
-use snip_geometry::{Point, PointF, Rect, RectF, Size, dip_to_px};
+use snip_geometry::{Point, PointF, RectF, Size, dip_to_px};
 use snip_render::{
     Backdrop, Backend, Bar, ControlId, ControlState, FlyoutKind, Highlights, Motion, RecordAction,
     Renderer, TextAlign, TextMenuItem, TextMenuKind, TextStyle, TextTools, ToolbarKind, UI_FONT,
@@ -31,10 +33,6 @@ fn toolbar(kind: ToolbarKind, text: TextTools) -> Bar {
     )
 }
 
-fn control_rect(bar: &Bar, id: ControlId) -> Rect {
-    bar.controls.iter().find(|c| c.id == id).unwrap().rect
-}
-
 #[test]
 fn text_tools_hidden_off_and_on() {
     use ControlId::*;
@@ -55,7 +53,7 @@ fn text_tools_hidden_off_and_on() {
         ]
         .concat()
     );
-    let scan = off.controls.iter().find(|c| c.id == ScanText).unwrap();
+    let scan = row_control(&off, ScanText);
     assert_eq!(scan.state, ControlState::Normal);
     // Its own group: a divider's room on both sides, wider than the gap between buttons.
     let gap = |a, b| control_rect(&off, b).left - control_rect(&off, a).right;
@@ -78,7 +76,7 @@ fn text_tools_hidden_off_and_on() {
         ]
         .concat()
     );
-    let scan = on.controls.iter().find(|c| c.id == ScanText).unwrap();
+    let scan = row_control(&on, ScanText);
     assert_eq!(scan.state, ControlState::Checked, "Scan text pressed");
     assert!(
         control_rect(&on, RedactOptions).right - control_rect(&on, RedactOptions).left
@@ -635,16 +633,24 @@ fn the_text_extractor_bar_has_its_two_switches_copy_all_text_and_close() {
     // Snipping Tool's labels.
     assert_eq!(tip(ExtractorAutoCopy), "Automatically copy text");
     assert_eq!(tip(ExtractorRemoveLineBreaks), "Remove line breaks");
-    let state = |bar: &Bar, id| bar.controls.iter().find(|c| c.id == id).unwrap().state;
-    assert_eq!(state(&bar, ExtractorAutoCopy), ControlState::Checked);
-    assert_eq!(state(&bar, ExtractorRemoveLineBreaks), ControlState::Normal);
-    // "Copy all text" waits for words.
-    assert_eq!(state(&bar, CopyAllText), ControlState::Disabled);
-    let words = snip_render::extractor_bar(&m, false, true, true, false);
-    assert_eq!(state(&words, CopyAllText), ControlState::Normal);
-    assert_eq!(state(&words, ExtractorAutoCopy), ControlState::Normal);
     assert_eq!(
-        state(&words, ExtractorRemoveLineBreaks),
+        row_control(&bar, ExtractorAutoCopy).state,
+        ControlState::Checked
+    );
+    assert_eq!(
+        row_control(&bar, ExtractorRemoveLineBreaks).state,
+        ControlState::Normal
+    );
+    // "Copy all text" waits for words.
+    assert_eq!(row_control(&bar, CopyAllText).state, ControlState::Disabled);
+    let words = snip_render::extractor_bar(&m, false, true, true, false);
+    assert_eq!(row_control(&words, CopyAllText).state, ControlState::Normal);
+    assert_eq!(
+        row_control(&words, ExtractorAutoCopy).state,
+        ControlState::Normal
+    );
+    assert_eq!(
+        row_control(&words, ExtractorRemoveLineBreaks).state,
         ControlState::Checked
     );
 }

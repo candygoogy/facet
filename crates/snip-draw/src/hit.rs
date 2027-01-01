@@ -66,13 +66,9 @@ pub fn covered_reach(doc: &Document, id: ObjectId, area: RectF) -> RectF {
 /// [`covered_reach`] for the objects `above` it, back to front.
 pub(crate) fn covered_by<'a>(above: impl Iterator<Item = &'a Object>, area: RectF) -> RectF {
     above.fold(area, |acc, o| match o {
-        Object::Blur(b) if overlap(acc, reads(b)) => acc.union(&bounds(o)),
+        Object::Blur(b) if acc.overlaps(&reads(b)) => acc.union(&bounds(o)),
         _ => acc,
     })
-}
-
-fn overlap(a: RectF, b: RectF) -> bool {
-    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
 /// Squared distance from `p` to the segment from `a` to `b`.
@@ -138,24 +134,7 @@ fn shape_hit(s: &Shape, p: PointF, tolerance: f32) -> bool {
                     .any(|&(u, v)| distance_sq_to_segment(p, u, v) <= tol_sq)
         }
         ShapeKind::Rectangle => {
-            let corners = [
-                PointF {
-                    x: r.left,
-                    y: r.top,
-                },
-                PointF {
-                    x: r.right,
-                    y: r.top,
-                },
-                PointF {
-                    x: r.right,
-                    y: r.bottom,
-                },
-                PointF {
-                    x: r.left,
-                    y: r.bottom,
-                },
-            ];
+            let corners = Shape { angle: 0.0, ..*s }.corners();
             (s.fill.is_some() && inside(r, p))
                 || (0..4).any(|i| {
                     distance_sq_to_segment(p, corners[i], corners[(i + 1) % 4]) <= reach_sq

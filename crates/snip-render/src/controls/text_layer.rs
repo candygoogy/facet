@@ -179,10 +179,6 @@ fn union_of(words: &[Word]) -> Option<RectF> {
     words.iter().map(|w| w.rect).reduce(|a, b| a.union(&b))
 }
 
-fn meets(a: &RectF, b: &RectF) -> bool {
-    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
-}
-
 /// Paints the words of `h` in picture pixels, placed by `view`, in `accent`
 /// (`[b, g, r, a]` with its alpha replaced). A faint tint covers each unselected
 /// word. Selected words get one stronger band per line, gaps included. Only lines and
@@ -262,12 +258,12 @@ pub(crate) fn paint_text_highlights(
             .iter()
             .zip(&lines.lines)
             .enumerate()
-            .filter(|(_, (_, (_, bounds)))| bounds.is_some_and(|l| meets(&l, &area)))
+            .filter(|(_, (_, (_, bounds)))| bounds.is_some_and(|l| l.overlaps(&area)))
             .map(|(i, (l, _))| (i, span(selected, i, l.words.len()), l.words.as_slice()))
     };
     for (line_idx, (start, end), words) in visible() {
         for (word_idx, w) in words.iter().enumerate() {
-            if (word_idx < start || word_idx >= end) && meets(&w.rect, &area) {
+            if (word_idx < start || word_idx >= end) && w.rect.overlaps(&area) {
                 let is_hovered = hovered
                     == Some(WordIndex {
                         line: line_idx,
@@ -282,7 +278,7 @@ pub(crate) fn paint_text_highlights(
     }
     for (_, (start, end), words) in visible() {
         if let Some(band) = words.get(start..end).and_then(union_of)
-            && meets(&band, &area)
+            && band.overlaps(&area)
         {
             p.fill_round_rect(view.rect(band), RADIUS_PX, [b, g, red, selected_alpha]);
         }

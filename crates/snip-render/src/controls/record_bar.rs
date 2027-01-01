@@ -22,16 +22,16 @@ use std::time::{Duration, Instant};
 
 use snip_geometry::design::motion as table;
 use snip_geometry::video::{even_size, recording_zone};
-use snip_geometry::{Mode, Rect, RectF, Size, dip_to_px};
+use snip_geometry::{Rect, RectF, Size, dip_to_px};
 
 use super::capture_bar::{CANCEL_RECORDING, PAUSE_GLYPH, START_LABEL, STRIP_GAP_DIP, control};
 use super::chip::paint_accent_button;
-use super::layout::{BUTTON_DIP, Group, place_toolbar, row};
+use super::layout::{BUTTON_DIP, group, place_toolbar, row};
 use super::paint::{
-    BAR_RADIUS_DIP, GlyphFade, Insides, Theme, acrylic_layers, fade, glyph, labelled_fill,
-    paint_bar_button, paint_bar_insides, paint_labelled_insides, theme,
+    BAR_RADIUS_DIP, GlyphFade, Insides, Theme, acrylic_layers, blend, fade, glyph, labelled_fill,
+    morph_alphas, paint_bar_button, paint_bar_insides, paint_labelled_insides, theme,
 };
-use super::{Bar, Control, ControlId, ControlState, Menu, Motion};
+use super::{Bar, Control, ControlId, ControlState, Motion};
 use crate::controls::preview::Surface;
 use crate::easing::{decelerate, glide};
 use crate::painter::{ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT, measure_width};
@@ -124,7 +124,7 @@ const HALO_DIP: f32 = 3.0;
 const HALO_ALPHA: f32 = 0.22;
 /// While paused: the mark (`F8AE`, a filled pause) and the word that takes
 /// turns with the time, each shown 1 s, cross-fading over the table's fast 167 ms.
-const PAUSED_MARK: char = '\u{F8AE}';
+pub(super) const PAUSED_MARK: char = '\u{F8AE}';
 const PAUSED_TEXT: &str = "Paused";
 const PAUSED_TURN_MS: u64 = 1_000;
 const PAUSED_FADE_MS: f32 = table::FAST_MS as f32;
@@ -319,12 +319,7 @@ pub fn glide_slot_px(from: i32, to: i32, share: f32) -> i32 {
 /// percent.
 pub fn border_rect(zone: Rect, scale_percent: u32) -> Rect {
     let w = dip_to_px(BORDER_DIP, scale_percent);
-    Rect {
-        left: zone.left - w,
-        top: zone.top - w,
-        right: zone.right + w,
-        bottom: zone.bottom + w,
-    }
+    zone.grow(w)
 }
 
 /// Paints the zone border in `rect` (from [`border_rect`]): a [`BORDER_DIP`] band of
@@ -498,10 +493,6 @@ fn recording_row(
     actions: Vec<(Control, f32)>,
     (zone, area, scale_percent): (Rect, Rect, u32),
 ) -> Bar {
-    let group = |controls| Group {
-        controls,
-        track: false,
-    };
     // The width in DIPs that comes back to `slot_px` pixels.
     let slot_dip = slot_px as f32 * 100.0 / scale_percent.max(1) as f32;
     let groups = vec![
@@ -522,16 +513,7 @@ fn recording_row(
         x: (placed.x + start_width - width).max(area.left),
         y: placed.y,
     };
-    let bar = Bar {
-        rect,
-        controls,
-        scale_percent,
-        mode: Mode::Rectangle,
-        menu: Menu::none(),
-        menu_aside: None,
-        ink: Vec::new(),
-        tool_keys: None,
-    };
+    let bar = super::clip_bar::plain_bar(rect, controls, scale_percent);
     bar.translate(at.x - rect.left, at.y - rect.top)
 }
 
@@ -585,16 +567,13 @@ pub fn paint_record_bar(p: &mut Painter<'_>, view: &RecordBarView<'_>) {
     paint_insides(p, view);
 }
 
-/// Paints only the record bar's controls and time slot (no background surface), for use
-/// inside a morphing acrylic pill during the overlay-to-recording hand-off.
-pub(crate) fn paint_record_bar_insides(
-    p: &mut Painter<'_>,
-    bar: &Bar,
-    state: &RecordBarState,
+fn countdown_view<'a>(
+    bar: &'a Bar,
+    state: &'a RecordBarState,
     dark: bool,
     accent: [u8; 4],
-) {
-    let view = RecordBarView {
+) -> RecordBarView<'a> {
+    RecordBarView {
         bar,
         state,
         since_ms: 0,
@@ -604,11 +583,23 @@ pub(crate) fn paint_record_bar_insides(
         accent,
         surface: Surface::Solid,
         focus: None,
-        motion: &Motion::SETTLED,
+        motion: Motion::settled(),
         animate: false,
         mic_level: 0.0,
         dot_layer: false,
-    };
+    }
+}
+
+/// Paints only the record bar's controls and time slot (no background surface), for use
+/// inside a morphing acrylic pill during the overlay-to-recording hand-off.
+pub(crate) fn paint_record_bar_insides(
+    p: &mut Painter<'_>,
+    bar: &Bar,
+    state: &RecordBarState,
+    dark: bool,
+    accent: [u8; 4],
+) {
+    let view = countdown_view(bar, state, dark, accent);
     paint_insides(p, &view);
 }
 
@@ -633,22 +624,14 @@ pub(crate) fn paint_start_to_record_morph(
     dark: bool,
     accent: [u8; 4],
 ) -> bool {
-    let cell = |bar: &Bar, id: ControlId| {
-        bar.controls
-            .iter()
-            .find(|c| c.id == id)
-            .map(|c| RectF::from(c.rect))
-    };
-    let (Some(slot), Some(discard), Some(stop)) = (
+    let (Some(slot), Some(discard), Some(stop_ctrl)) = (
         cell(to, ControlId::RecTime),
         cell(to, ControlId::RecDiscard),
-        cell(to, ControlId::RecStop),
+        to.controls.iter().find(|c| c.id == ControlId::RecStop),
     ) else {
         return false;
     };
-    let Some(stop_ctrl) = to.controls.iter().find(|c| c.id == ControlId::RecStop) else {
-        return false;
-    };
+    let stop = RectF::from(stop_ctrl.rect);
     let Some(start_ctrl) = from.controls.iter().find(|c| c.id == ControlId::RecStart) else {
         return false;
     };
@@ -658,8 +641,7 @@ pub(crate) fn paint_start_to_record_morph(
         .find(|c| matches!(c.id, ControlId::RecZoneSize(_)))
         .map(|c| RectF::from(c.rect));
 
-    let out_alpha = (1.0 - t * 2.1).clamp(0.0, 1.0);
-    let in_alpha = ((t - 0.28) / 0.72).clamp(0.0, 1.0);
+    let (out_alpha, in_alpha) = morph_alphas(t);
     let from_dx = panel.right - from.rect.right as f32;
     let from_dy = panel.top - from.rect.top as f32;
     let to_dx = panel.right - to.rect.right as f32;
@@ -696,29 +678,8 @@ pub(crate) fn paint_start_to_record_morph(
         bottom: panel.bottom,
     };
 
-    let view = RecordBarView {
-        bar: to,
-        state,
-        since_ms: 0,
-        changed: false,
-        word_from: 0.0,
-        dark,
-        accent,
-        surface: Surface::Solid,
-        focus: None,
-        motion: &Motion::SETTLED,
-        animate: false,
-        mic_level: 0.0,
-        dot_layer: false,
-    };
-    let from_look = Insides {
-        dark,
-        accent,
-        focus: None,
-        motion: &Motion::SETTLED,
-        glyph_fade: None,
-        mark_reach: None,
-    };
+    let view = countdown_view(to, state, dark, accent);
+    let from_look = Insides::settled(dark, accent);
 
     // 1. Shared switches, dividers and disabled Pause stay at 100% opacity anchored to right.
     p.clip(shared, |p| {
@@ -824,7 +785,7 @@ fn paint_insides(p: &mut Painter<'_>, view: &RecordBarView<'_>) {
         (ControlId::RecPause, old, change)
     });
     paint_bar_insides(p, bar, &insides(view, glyph_fade));
-    if let Some(slot) = time_slot(bar) {
+    if let Some(slot) = cell(bar, ControlId::RecTime) {
         paint_time(p, view, slot, change);
     }
 }
@@ -834,7 +795,7 @@ fn paint_insides(p: &mut Painter<'_>, view: &RecordBarView<'_>) {
 /// changes, and nothing is allocated: for the dot's pulse and the clock between whole
 /// repaints ([`paint_record_bar`]).
 pub fn paint_time_slot(p: &mut Painter<'_>, view: &RecordBarView<'_>) {
-    let Some(slot) = time_slot(view.bar) else {
+    let Some(slot) = cell(view.bar, ControlId::RecTime) else {
         return;
     };
     p.clip(slot, |p| {
@@ -875,10 +836,7 @@ pub fn paint_mic_cell(p: &mut Painter<'_>, view: &RecordBarView<'_>) {
 
 /// The microphone switch's rectangle in `bar`.
 pub fn mic_cell(bar: &Bar) -> Option<RectF> {
-    bar.controls
-        .iter()
-        .find(|c| c.id == ControlId::RecMicrophone)
-        .map(|c| RectF::from(c.rect))
+    cell(bar, ControlId::RecMicrophone)
 }
 
 /// How loud a peak of `peak` (a sample's absolute value, 0.0 to 1.0) reads on the
@@ -1004,7 +962,7 @@ pub fn time_slot_repaint_ms(view: &RecordBarView<'_>) -> u64 {
 /// `view.since_ms` counts from) while the recording runs with "Animation effects" on, held
 /// otherwise; as [`paint_record_bar`] paints it. `None` when no dot shows (paused).
 pub fn record_dot(view: &RecordBarView<'_>, pulse_from: Instant) -> Option<Dot> {
-    let slot = time_slot(view.bar)?;
+    let slot = cell(view.bar, ControlId::RecTime)?;
     let change = change_share(view);
     let paused = view.state.paused;
     let dot = if paused { 1.0 - change } else { change };
@@ -1053,11 +1011,10 @@ fn dot_centre(slot: RectF, mark: RectF) -> snip_geometry::PointF {
     }
 }
 
-/// The time slot's rectangle in `bar`.
-fn time_slot(bar: &Bar) -> Option<RectF> {
+fn cell(bar: &Bar, id: ControlId) -> Option<RectF> {
     bar.controls
         .iter()
-        .find(|c| c.id == ControlId::RecTime)
+        .find(|c| c.id == id)
         .map(|c| RectF::from(c.rect))
 }
 
@@ -1109,6 +1066,20 @@ pub fn paused_word_share(since_ms: u64, animate: bool) -> f32 {
     }
 }
 
+pub(super) fn paint_record_dot(
+    p: &mut Painter<'_>,
+    centre: snip_geometry::PointF,
+    scale: u32,
+    colour: [u8; 4],
+    opacity: f32,
+) {
+    let px = |dip: f32| dip_to_px(dip, scale) as f32;
+    let halo = px(DOT_DIP / 2.0 + HALO_DIP);
+    p.fill_ellipse(centre, halo, halo, fade(colour, opacity * HALO_ALPHA));
+    let d = px(DOT_DIP / 2.0);
+    p.fill_ellipse(centre, d, d, fade(colour, opacity));
+}
+
 /// The time slot of `view` in `slot`: the mark (the pulsing dot, or the amber pause mark)
 /// and the time, or "Paused" in turns with it; `change` is how far the last pause or
 /// resume has got.
@@ -1131,10 +1102,7 @@ fn paint_time(p: &mut Painter<'_>, view: &RecordBarView<'_>, slot: RectF, change
         };
         let centre = dot_centre(slot, mark);
         let a = dot * pulse;
-        let halo = px(DOT_DIP / 2.0 + HALO_DIP);
-        p.fill_ellipse(centre, halo, halo, fade(t.critical, a * HALO_ALPHA));
-        let d = px(DOT_DIP / 2.0);
-        p.fill_ellipse(centre, d, d, fade(t.critical, a));
+        paint_record_dot(p, centre, view.bar.scale_percent, t.critical, a);
     }
     if pause_mark > 0.0 {
         let style = TextStyle {
@@ -1219,16 +1187,12 @@ pub(crate) fn paint_instant_record_badge(
     scale_percent: u32,
     t: &Theme,
 ) {
-    let px = |dip: f32| dip_to_px(dip, scale_percent) as f32;
     let mark = slot_mark_rect(slot, scale_percent);
     let centre = snip_geometry::PointF {
         x: (mark.left + mark.right) / 2.0,
         y: ((slot.top + slot.bottom) / 2.0).round(),
     };
-    let halo = px(DOT_DIP / 2.0 + HALO_DIP);
-    p.fill_ellipse(centre, halo, halo, fade(t.critical, HALO_ALPHA));
-    let d = px(DOT_DIP / 2.0);
-    p.fill_ellipse(centre, d, d, t.critical);
+    paint_record_dot(p, centre, scale_percent, t.critical, 1.0);
     let (style, rect) = (
         slot_text_style(scale_percent),
         slot_text_rect(slot, scale_percent),
@@ -1266,15 +1230,6 @@ fn slot_text_rect(slot: RectF, scale_percent: u32) -> RectF {
         bottom: slot.bottom - raise,
         ..slot
     }
-}
-
-/// `a` turning into `b` at `k` (0.0 to 1.0), channel by channel.
-fn blend(a: [u8; 4], b: [u8; 4], k: f32) -> [u8; 4] {
-    let k = k.clamp(0.0, 1.0);
-    std::array::from_fn(|i| {
-        let (x, y) = (f32::from(a[i]), f32::from(b[i]));
-        (x + (y - x) * k).round() as u8
-    })
 }
 
 #[cfg(test)]

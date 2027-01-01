@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used)]
 
 use snip_geometry::{Bitmap, Monitor, MonitorId, Point, PointF, Rect, Size};
-use snip_render::{Backend, Bar, ControlId, Painter, Renderer};
+use snip_render::{Backend, Bar, Control, ControlId, Painter, Renderer};
 
 /// Backends to test: hardware and software, skipping software when hardware already fell
 /// back to it (such as a GPU-less CI runner) so identical work is not run twice.
@@ -17,6 +17,12 @@ pub fn backends() -> Vec<Backend> {
     } else {
         vec![Backend::Hardware, Backend::Software]
     }
+}
+
+pub fn solid_bitmap(size: Size, bgra: [u8; 4]) -> Bitmap {
+    let mut b = Bitmap::new(size);
+    b.bgra.as_chunks_mut::<4>().0.fill(bgra);
+    b
 }
 
 /// Paint once on a fresh target. Tests of incremental painting manage their own targets.
@@ -107,6 +113,16 @@ pub fn ids(bar: &Bar) -> Vec<ControlId> {
     bar.controls.iter().map(|c| c.id).collect()
 }
 
+#[track_caller]
+pub fn row_control(bar: &Bar, id: ControlId) -> &Control {
+    bar.controls.iter().find(|c| c.id == id).unwrap()
+}
+
+#[track_caller]
+pub fn control_rect(bar: &Bar, id: ControlId) -> Rect {
+    row_control(bar, id).rect
+}
+
 /// WCAG's contrast ratio of two opaque colours, `[b, g, r, a]`.
 pub fn contrast(a: [u8; 4], b: [u8; 4]) -> f32 {
     let lum = |c: [u8; 4]| {
@@ -127,7 +143,7 @@ pub fn contrast(a: [u8; 4], b: [u8; 4]) -> f32 {
 /// Where the copy glyph of the value `id` paints in `bar` at 150 %: the value's last 28
 /// DIPs but 4.
 pub fn copy_glyph_box(bar: &Bar, id: ControlId) -> Rect {
-    let value = bar.controls.iter().find(|c| c.id == id).unwrap().rect;
+    let value = control_rect(bar, id);
     Rect {
         left: value.right - 42,
         right: value.right - 6,

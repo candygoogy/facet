@@ -108,7 +108,7 @@ impl Layout {
 }
 
 /// Squared distance from `p` to the nearest pixel of `r`; 0 inside.
-fn edge_distance(r: &Rect, p: Point) -> u128 {
+pub(crate) fn edge_distance(r: &Rect, p: Point) -> u128 {
     let axis = |v: i32, start: i32, end: i32| -> u128 {
         let (v, first, last) = (i64::from(v), i64::from(start), i64::from(end) - 1);
         (first - v).max(v - last).max(0) as u128

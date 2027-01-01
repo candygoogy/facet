@@ -9,7 +9,7 @@ use snip_draw::{BLUR_STRENGTHS, BlurToolLook, Color, PALETTE, ShapeKind, Style, 
 use snip_geometry::design::{keycap, menu, motion as table};
 use snip_geometry::{Point, PointF, Rect, RectF, dip_to_px};
 
-use super::capture_bar::{CHEVRON, control, menu_keys};
+use super::capture_bar::{CHEVRON, checked_if, control, menu_keys};
 use super::looks::thumb_centre_dip;
 use super::motion::{FLYOUT_SLIDE_DIP, Motion};
 use super::paint::{
@@ -18,7 +18,7 @@ use super::paint::{
 };
 use super::slider::Slider;
 use super::{CaptionCommand, Control, ControlId, ControlState, TextMenuKind};
-use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT, Under};
+use crate::painter::{Backdrop, Painter, TextAlign, TextStyle, Under};
 use crate::renderer::Image;
 use snip_text::REDACT_WARNING;
 
@@ -696,14 +696,6 @@ fn keep_inside(at: i32, len: i32, lo: i32, hi: i32, margin: i32) -> i32 {
     }
 }
 
-fn checked_if(on: bool) -> ControlState {
-    if on {
-        ControlState::Checked
-    } else {
-        ControlState::Normal
-    }
-}
-
 fn sized(w: i32, h: i32) -> Rect {
     Rect {
         left: 0,
@@ -900,6 +892,18 @@ pub struct Behind<'a> {
     pub origin: Point,
 }
 
+impl<'a> Behind<'a> {
+    pub(super) fn under(self, backdrop: &'a Backdrop) -> Under<'a> {
+        Under {
+            image: self.image,
+            origin: self.origin,
+            backdrop,
+            dim: 0.0,
+            hole: &[],
+        }
+    }
+}
+
 /// [`paint_flyout`], keeping its shadow in `backdrop` between frames: acrylic over
 /// `behind` (Windows' "Transparency effects" on), its blurred backdrop kept in `backdrop`
 /// for as long as the flyout stays where it is and `behind` is the same picture; opaque
@@ -917,13 +921,7 @@ pub fn paint_flyout_with(
     backdrop: &Backdrop,
     behind: Option<Behind<'_>>,
 ) {
-    let under = behind.map(|b| Under {
-        image: b.image,
-        origin: b.origin,
-        backdrop,
-        dim: 0.0,
-        hole: &[],
-    });
+    let under = behind.map(|b| b.under(backdrop));
     paint_flyout_in(p, f, dark, accent, focus, motion, backdrop, under.as_ref());
 }
 
@@ -1020,12 +1018,7 @@ impl FlyoutPainting<'_> {
     }
 
     fn text(&self, size: f32, weight: u16, align: TextAlign) -> TextStyle {
-        TextStyle {
-            family: UI_FONT,
-            size: self.px(size),
-            weight,
-            align,
-        }
+        TextStyle::ui(self.px(size), weight, align)
     }
 
     fn paint(&self, p: &mut Painter<'_>) {
@@ -1034,7 +1027,7 @@ impl FlyoutPainting<'_> {
             p,
             f.rect,
             f.scale_percent,
-            self.dark,
+            t,
             8.0,
             self.backdrop,
             self.under,
@@ -1200,6 +1193,13 @@ impl FlyoutPainting<'_> {
         }
     }
 
+    fn paint_hover(&self, p: &mut Painter<'_>, c: &Control, r: RectF, radius: f32) {
+        let fill = self.fill(c);
+        if fill[3] > 0 {
+            p.fill_round_rect(r, radius, fill);
+        }
+    }
+
     /// The bars' focus visual round `c` when it has the keyboard focus.
     fn focus_ring(&self, p: &mut Painter<'_>, c: &Control, radius: f32) {
         if self.focus == Some(c.id) {
@@ -1260,12 +1260,7 @@ impl FlyoutPainting<'_> {
                 } else {
                     [0xff, 0xff, 0xff, 0xff]
                 };
-                let style = TextStyle {
-                    family: ICON_FONT,
-                    size: self.px(12.0),
-                    weight: 400,
-                    align: TextAlign::Center,
-                };
+                let style = TextStyle::icon(self.px(12.0));
                 glyph(p, '\u{E73E}', r, &style, fade(check, checked));
             }
             self.focus_ring(p, c, rad);
@@ -1353,24 +1348,11 @@ impl FlyoutPainting<'_> {
 
     fn shapes(&self, p: &mut Painter<'_>) {
         let t = theme(self.dark);
-        let shapes = self.f.controls.iter().filter(|c| {
-            matches!(
-                c.id,
-                ControlId::ShapeRectangle
-                    | ControlId::ShapeOval
-                    | ControlId::ShapeLine
-                    | ControlId::ShapeArrow
-            )
-        });
+        let shapes = self.f.controls.iter().filter(|c| is_segment(c.id));
         let Some(radius) = self.segment_track(p, shapes.clone()) else {
             return;
         };
-        let icon = TextStyle {
-            family: ICON_FONT,
-            size: self.px(16.0),
-            weight: 400,
-            align: TextAlign::Center,
-        };
+        let icon = TextStyle::icon(self.px(16.0));
         for c in shapes {
             let r = RectF::from(c.rect);
             let checked = self.weight(c, |s| s == ControlState::Checked);
@@ -1426,10 +1408,7 @@ impl FlyoutPainting<'_> {
             if chosen.is_none() && c.state == ControlState::Checked {
                 chosen = Some(i as f32);
             }
-            let fill = self.fill(c);
-            if fill[3] > 0 {
-                p.fill_round_rect(RectF::from(c.rect), radius, fill);
-            }
+            self.paint_hover(p, c, RectF::from(c.rect), radius);
         }
         if let Some(thumb) = self
             .motion
@@ -1447,21 +1426,11 @@ impl FlyoutPainting<'_> {
     /// in the primary ink and the others in the secondary, as the GIF panel's widths.
     fn looks(&self, p: &mut Painter<'_>) {
         let t = theme(self.dark);
-        let looks = self.f.controls.iter().filter(|c| {
-            matches!(
-                c.id,
-                ControlId::BlurLookBlur | ControlId::BlurLookPixelate | ControlId::BlurLookBlackBox
-            )
-        });
+        let looks = self.f.controls.iter().filter(|c| is_segment(c.id));
         let Some(radius) = self.segment_track(p, looks.clone()) else {
             return;
         };
-        let icon = TextStyle {
-            family: ICON_FONT,
-            size: self.px(16.0),
-            weight: 400,
-            align: TextAlign::Center,
-        };
+        let icon = TextStyle::icon(self.px(16.0));
         let label = self.text(14.0, 400, TextAlign::Start);
         for c in looks {
             let r = RectF::from(c.rect);
@@ -1494,15 +1463,9 @@ impl FlyoutPainting<'_> {
         let t = theme(self.dark);
         let r = RectF::from(c.rect);
         let radius = self.px(4.0);
-        p.fill_round_rect(r, radius, t.raised);
+        self.raised(p, r, radius, 1.0);
         let w = self.px(1.0).max(1.0);
-        if let Some(edge) = t.raised_edge {
-            p.stroke_round_rect(r.grow(-w / 2.0), radius - w / 2.0, w, edge);
-        }
-        let fill = self.fill(c);
-        if fill[3] > 0 {
-            p.fill_round_rect(r, radius, fill);
-        }
+        self.paint_hover(p, c, r, radius);
         let current = self.current_color(c.id);
         let rad = self.px(8.0);
         let centre = PointF {
@@ -1544,12 +1507,7 @@ impl FlyoutPainting<'_> {
             top: r.top + dip,
             bottom: r.bottom + dip,
         };
-        let style = TextStyle {
-            family: ICON_FONT,
-            size: self.px(10.0),
-            weight: 400,
-            align: TextAlign::Center,
-        };
+        let style = TextStyle::icon(self.px(10.0));
         glyph(
             p,
             CHEVRON,
@@ -1594,10 +1552,7 @@ impl FlyoutPainting<'_> {
         let t = theme(self.dark);
         let r = RectF::from(c.rect);
         let radius = self.px(4.0);
-        let fill = self.fill(c);
-        if fill[3] > 0 {
-            p.fill_round_rect(r, radius, fill);
-        }
+        self.paint_hover(p, c, r, radius);
         let reach = self.px(SWITCH_REACH);
         let (tw, th) = (self.px(SWITCH_TRACK_DIP.0), self.px(SWITCH_TRACK_DIP.1));
         let top = ((r.top + r.bottom) / 2.0 - th / 2.0).round();
@@ -1643,15 +1598,8 @@ impl FlyoutPainting<'_> {
         let t = theme(self.dark);
         let r = RectF::from(c.rect);
         let radius = self.px(4.0);
-        p.fill_round_rect(r, radius, t.raised);
-        let w = self.px(1.0).max(1.0);
-        if let Some(edge) = t.raised_edge {
-            p.stroke_round_rect(r.grow(-w / 2.0), radius - w / 2.0, w, edge);
-        }
-        let fill = self.fill(c);
-        if fill[3] > 0 {
-            p.fill_round_rect(r, radius, fill);
-        }
+        self.raised(p, r, radius, 1.0);
+        self.paint_hover(p, c, r, radius);
         p.text(
             c.tooltip,
             r,
@@ -1665,16 +1613,8 @@ impl FlyoutPainting<'_> {
         let t = theme(self.dark);
         let r = RectF::from(c.rect);
         let radius = self.px(4.0);
-        let fill = self.fill(c);
-        if fill[3] > 0 {
-            p.fill_round_rect(r, radius, fill);
-        }
-        let icon = TextStyle {
-            family: ICON_FONT,
-            size: self.px(16.0),
-            weight: 400,
-            align: TextAlign::Center,
-        };
+        self.paint_hover(p, c, r, radius);
+        let icon = TextStyle::icon(self.px(16.0));
         let icon_r = RectF {
             left: r.left + self.px(12.0),
             right: r.left + self.px(28.0),
@@ -1735,12 +1675,7 @@ fn copy_as_png_has_room_for_its_label_and_three_keys_at_every_scale() {
             .iter()
             .find(|c| c.id == ControlId::MenuCopyPngFile)
             .unwrap();
-        let label = TextStyle {
-            family: UI_FONT,
-            size: px(14.0),
-            weight: 400,
-            align: TextAlign::Start,
-        };
+        let label = TextStyle::ui(px(14.0), 400, TextAlign::Start);
         let text_end =
             row.rect.left as f32 + px(menu::LABEL) + painter.text_width(row.tooltip, &label).ceil();
         let keys = menu_keys(row.id);

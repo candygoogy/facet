@@ -33,13 +33,9 @@ use windows::Win32::System::Variant::{VT_I2, VT_I4, VT_UI1, VT_UI2, VT_UI4};
 use windows::core::{Interface, w};
 
 use crate::com::Com;
-use crate::encode::{MAX_DECODED_BYTES, pastable};
+use crate::encode::pastable;
 
 pub mod wallpaper;
-
-/// The most bytes a decoded picture may take (1 GiB of BGRA pixels = 268,435,456 pixels),
-/// matching [`crate::encode::MAX_DECODED_BYTES`] and the editor's tiled renderer.
-pub const MAX_OPEN_BYTES: u64 = MAX_DECODED_BYTES;
 
 /// The most pixels an opened picture may have along either side (16 tiles of 4,096 px in
 /// `snip-render`'s tiled bitmap renderer, keeping tall panoramas openable while
@@ -102,14 +98,9 @@ pub enum OpenError {
     },
 }
 
-/// Whether `w` by `h` fits within [`MAX_OPEN_BYTES`] and [`MAX_OPEN_SIDE`].
+/// Whether `w` by `h` fits the [frame size limits](snip_geometry::frame::byte_len).
 pub fn openable_size(w: u32, h: u32) -> bool {
-    if w == 0 || h == 0 || w > MAX_OPEN_SIDE || h > MAX_OPEN_SIDE {
-        return false;
-    }
-    (u64::from(w) * u64::from(h))
-        .checked_mul(4)
-        .is_some_and(|bytes| bytes <= MAX_OPEN_BYTES)
+    snip_geometry::frame::byte_len(Size { w, h }).is_some()
 }
 
 /// Whether `path` has one of the four picture extensions Facet opens (case-insensitive).
@@ -290,37 +281,27 @@ fn check_size((w, h): (u32, u32), fits: fn(u32, u32) -> bool) -> Result<(), Open
 /// signature and extracts its stated dimensions.
 fn inspect_header<R: BufRead + Seek>(r: &mut R, total_len: u64) -> Result<HeaderInfo, OpenError> {
     r.seek(SeekFrom::Start(0)).map_err(|_| OpenError::Broken)?;
-    let mut head = [0u8; 32];
-    let n = read_up_to(r, &mut head)?;
+    let mut head = Vec::with_capacity(32);
+    let n = r
+        .take(32)
+        .read_to_end(&mut head)
+        .map_err(|_| OpenError::Broken)?;
     if n < 2 {
         return Err(OpenError::Broken);
     }
     if n >= 8 && head[..8] == *b"\x89PNG\r\n\x1a\n" {
-        return inspect_png(&head[..n]);
+        return inspect_png(&head);
     }
     if head[0] == 0xFF && head[1] == 0xD8 {
         return inspect_jpeg(r);
     }
     if n >= 2 && head[..2] == *b"BM" {
-        return inspect_bmp(&head[..n], total_len);
+        return inspect_bmp(&head, total_len);
     }
     if n >= 12 && head[..4] == *b"RIFF" && head[8..12] == *b"WEBP" {
-        return inspect_webp(&head[..n], total_len);
+        return inspect_webp(&head, total_len);
     }
     Err(OpenError::Broken)
-}
-
-fn read_up_to<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize, OpenError> {
-    let mut total = 0;
-    while total < buf.len() {
-        match r.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(OpenError::Broken),
-        }
-    }
-    Ok(total)
 }
 
 fn inspect_png(head: &[u8]) -> Result<HeaderInfo, OpenError> {

@@ -12,7 +12,7 @@ use super::capture_bar::control;
 use super::paint::{fade, glyph, mix, panel, theme};
 use super::tooltip::{Tooltip, tooltip_below};
 use super::{Control, ControlId, ControlState, CopyFade, paint_copy_glyph};
-use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT, Under};
+use crate::painter::{Backdrop, Painter, TextAlign, TextStyle, Under};
 
 // Sizes in DIPs, on the 4-DIP grid.
 /// The chip's height (the markup toolbar's) and its padding round the buttons: buttons are
@@ -132,15 +132,15 @@ impl Chip {
             right: canvas.right - edge,
             bottom: canvas.bottom - edge,
         };
-        let h = high(first.rect);
+        let h = first.rect.height() as i32;
         let obstacles = codes.iter().copied().chain(notice).chain(zoom);
         // Prefer the canvas outside the picture. Inside it, only use blank space.
         let aligned = (0..chips.len()).all(|i| {
             let code = codes[i];
             let (placed, rest) = chips.split_at_mut(i);
             let chip = &mut rest[0];
-            let w = wide(chip.rect);
-            if w > wide(bounds) {
+            let w = chip.rect.width() as i32;
+            if w > bounds.width() as i32 {
                 return false;
             }
             let x = ((code.left + code.right - w) / 2).clamp(bounds.left, bounds.right - w);
@@ -173,7 +173,7 @@ impl Chip {
         // margin may be the only available space.
         let top = notice.map_or(canvas.top, |r| r.bottom) + gap;
         let slot = |w: i32, top: i32, avoid: &[Rect]| {
-            if w > wide(bounds) {
+            if w > bounds.width() as i32 {
                 return None;
             }
             let centre = (bounds.left + bounds.right - w) / 2;
@@ -190,21 +190,25 @@ impl Chip {
                 obstacles.clone().chain(avoid.iter().copied()),
             )
         };
-        let width = chips.iter().map(|c| wide(c.rect) + gap).sum::<i32>() - gap;
+        let width = chips
+            .iter()
+            .map(|c| c.rect.width() as i32 + gap)
+            .sum::<i32>()
+            - gap;
         // A page full of text can leave no blank band. The grouped fallback can
         // cover words in that case, but never a code or another control.
         let group = |w, y| slot(w, y, words).or_else(|| slot(w, y, &[]));
         if let Some((mut x, y)) = group(width, top) {
             for chip in chips.iter_mut() {
                 chip.translate(x - chip.rect.left, y - chip.rect.top);
-                x += wide(chip.rect) + gap;
+                x += chip.rect.width() as i32 + gap;
             }
             return chips.len();
         }
         let mut next = top;
         let mut stacked = 0;
         for chip in chips.iter_mut() {
-            let Some((x, y)) = group(wide(chip.rect), next) else {
+            let Some((x, y)) = group(chip.rect.width() as i32, next) else {
                 break;
             };
             chip.translate(x - chip.rect.left, y - chip.rect.top);
@@ -218,7 +222,8 @@ impl Chip {
         for (i, &code) in codes[..count].iter().enumerate().skip(stacked) {
             let (placed, rest) = chips.split_at_mut(i);
             let chip = &mut rest[0];
-            let start = chip_rect(code, visible, wide(chip.rect), h, gap).clamp_to(&canvas);
+            let start =
+                chip_rect(code, visible, chip.rect.width() as i32, h, gap).clamp_to(&canvas);
             let from_top = start.translate(0, canvas.top - start.top);
             let controls = notice.into_iter().chain(zoom);
             let blockers = controls.clone().chain(placed.iter().map(|c| c.rect));
@@ -266,7 +271,7 @@ fn free_slot(
     gap: i32,
     obstacles: impl Iterator<Item = Rect> + Clone,
 ) -> Option<(i32, i32)> {
-    for x in [start.left, bounds.left, bounds.right - wide(start)] {
+    for x in [start.left, bounds.left, bounds.right - start.width() as i32] {
         let mut panel = start.translate(x - start.left, 0);
         while panel.bottom <= bounds.bottom {
             let blocker = obstacles
@@ -399,14 +404,18 @@ pub fn place_qr_row(
     let gaps = gap_px.saturating_mul(n - 1);
     let row_w = chips
         .iter()
-        .fold(gaps, |w, c| w.saturating_add(wide(c.rect)));
-    let column = row_w > wide(monitor);
+        .fold(gaps, |w, c| w.saturating_add(c.rect.width() as i32));
+    let column = row_w > monitor.width() as i32;
     let total_h = if column {
         chips
             .iter()
-            .fold(gaps, |h, c| h.saturating_add(high(c.rect)))
+            .fold(gaps, |h, c| h.saturating_add(c.rect.height() as i32))
     } else {
-        chips.iter().map(|c| high(c.rect)).max().unwrap_or(0)
+        chips
+            .iter()
+            .map(|c| c.rect.height() as i32)
+            .max()
+            .unwrap_or(0)
     };
     let below = toolbar.bottom.saturating_add(gap_px);
     let above = toolbar.top.saturating_sub(gap_px).saturating_sub(total_h);
@@ -427,7 +436,7 @@ pub fn place_qr_row(
     let mut x = inside(centre.saturating_sub(row_w / 2), row_w);
     let mut y = top;
     for c in chips {
-        let (w, h) = (wide(c.rect), high(c.rect));
+        let (w, h) = (c.rect.width() as i32, c.rect.height() as i32);
         let left = if column {
             inside(centre.saturating_sub(w / 2), w)
         } else {
@@ -440,15 +449,6 @@ pub fn place_qr_row(
             x = x.saturating_add(w).saturating_add(gap_px);
         }
     }
-}
-
-/// `r`'s width and height in pixels, as signed numbers (0 for an empty one).
-fn wide(r: Rect) -> i32 {
-    r.right.saturating_sub(r.left).max(0)
-}
-
-fn high(r: Rect) -> i32 {
-    r.bottom.saturating_sub(r.top).max(0)
 }
 
 /// An estimate of `text`'s width in DIPs in Segoe UI Variable Text at 14 DIPs (the layout
@@ -674,21 +674,11 @@ pub(crate) fn paint_chip_in(
     let t = theme(dark);
     let scale = c.scale_percent;
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
-    panel(p, c.rect, scale, dark, RADIUS, backdrop, under);
+    panel(p, c.rect, scale, t, RADIUS, backdrop, under);
     let r = RectF::from(c.rect);
     let raise = px(TEXT_RAISE);
-    let body = TextStyle {
-        family: UI_FONT,
-        size: px(TEXT),
-        weight: 400,
-        align: TextAlign::Start,
-    };
-    let icon = TextStyle {
-        family: ICON_FONT,
-        size: px(ICON),
-        weight: 400,
-        align: TextAlign::Center,
-    };
+    let body = TextStyle::ui(px(TEXT), 400, TextAlign::Start);
+    let icon = TextStyle::icon(px(ICON));
 
     // The kind's glyph, and the label after it up to the buttons.
     let glyph_left = r.left + px(GLYPH_INSET);
@@ -960,8 +950,8 @@ mod tests {
     fn qr_chips_line_up_beside_the_toolbar_away_from_the_selection() {
         let monitor = r(0, 0, 1920, 1080);
         let laid = chips(2, "https://example.com");
-        let w = wide(laid[0].rect);
-        let h = high(laid[0].rect);
+        let w = laid[0].rect.width() as i32;
+        let h = laid[0].rect.height() as i32;
         // The toolbar below the selection: one row under it, centred on it.
         let toolbar = r(200, 408, 600, 456);
         let mut row = laid.clone();

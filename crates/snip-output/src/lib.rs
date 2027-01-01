@@ -20,8 +20,8 @@ pub use drag::{drag_out, drag_thumbnail};
 pub use encode::{encode_jpg, encode_png};
 pub use names::{Kind, LocalTime, file_name, unique_path};
 pub use open::{
-    MAX_OPEN_BYTES, MAX_OPEN_SIDE, OpenError, PictureKind, open_picture, open_picture_bytes,
-    openable_size, supported_extension,
+    MAX_OPEN_SIDE, OpenError, PictureKind, open_picture, open_picture_bytes, openable_size,
+    supported_extension,
 };
 pub use save::{
     SaveOutcome, SaveStage, UniqueFile, encode_for_file, format_of, save_as_dialog_in,

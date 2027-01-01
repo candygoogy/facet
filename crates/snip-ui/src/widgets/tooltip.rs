@@ -23,7 +23,7 @@ use gpui::{
     SharedString, Style, Styled as _, Window, WindowId, deferred, div, px,
 };
 
-use crate::theme::{FONT_SMALL, RADIUS_INNER, TypeRamp as _, palette};
+use crate::theme::{RADIUS_INNER, TypeRamp as _, palette};
 use crate::widgets::motion::FAST;
 
 /// Cached `SPI_GETMOUSEHOVERTIME` in milliseconds (`0` = not read yet).
@@ -94,7 +94,6 @@ fn body(text: SharedString, cx: &App) -> Div {
             ])
         })
         .type_caption()
-        .font_family(FONT_SMALL)
         .text_color(p.text)
         .child(text)
 }
@@ -218,12 +217,7 @@ impl Trail {
     }
 
     fn is_warm_in(&self, window: WindowId, now: Instant) -> bool {
-        self.last
-            .as_ref()
-            .is_some_and(|l| l.window == window && l.gone_at.is_none())
-            || self
-                .warm_until
-                .is_some_and(|(w, until)| w == window && now < until)
+        self.warm_until.is_some_and(|(w, _)| w == window) && self.is_warm(now)
     }
 }
 

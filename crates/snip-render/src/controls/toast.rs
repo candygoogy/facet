@@ -31,7 +31,7 @@ use snip_win::WinError;
 use super::flyout::Behind;
 use super::magnifier::ColorFormat;
 use super::motion::landed_left;
-use super::paint::{SHADOW_REACH_DIP, acrylic_layers, panel};
+use super::paint::{SHADOW_REACH_DIP, acrylic_layers, panel, theme};
 use super::preview::Surface;
 use crate::easing::decelerate;
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT, Under};
@@ -276,7 +276,7 @@ const GAP_DIP: f32 = 12.0;
 const ICON_DIP: f32 = 16.0;
 const ICON_TOP_DIP: f32 = (HEIGHT_DIP - ICON_DIP) / 2.0;
 /// Body text: 14 px.
-const TEXT_SIZE_DIP: f32 = 14.0;
+pub(super) const TEXT_SIZE_DIP: f32 = 14.0;
 /// The text's widest line before it wraps, in DIPs, and the most lines it takes.
 const TEXT_MAX_DIP: f32 = 480.0;
 const MAX_LINES: u8 = 3;
@@ -290,17 +290,17 @@ const SWATCH_EDGE_DIP: f32 = 1.0;
 const VALUE_GAP_DIP: f32 = 8.0;
 
 /// Icon font glyphs: the InfoBar's filled circle and what is drawn on it.
-const STATUS_CIRCLE: &str = "\u{F136}";
-const STATUS_CHECK: &str = "\u{F13E}";
-const STATUS_INFO: &str = "\u{F13F}";
-const STATUS_EXCLAMATION: &str = "\u{F13C}";
+pub(super) const STATUS_CIRCLE: &str = "\u{F136}";
+pub(super) const STATUS_CHECK: &str = "\u{F13E}";
+pub(super) const STATUS_INFO: &str = "\u{F13F}";
+pub(super) const STATUS_EXCLAMATION: &str = "\u{F13C}";
 /// The Pin glyph, smaller than the status glyphs (which fill the circle's em box) so it
 /// sits inside the circle.
 const STATUS_PIN: &str = "\u{E718}";
 const PIN_GLYPH_DIP: f32 = 10.0;
 
 /// The text's style at `scale_percent`: Body, regular.
-fn text_style(scale_percent: u32) -> TextStyle {
+pub(super) fn text_style(scale_percent: u32) -> TextStyle {
     TextStyle {
         family: UI_FONT,
         size: dip_to_px(TEXT_SIZE_DIP, scale_percent) as f32,
@@ -620,12 +620,7 @@ impl BarToast<'_> {
     pub fn area(&self) -> Rect {
         let reach = dip_to_px(SHADOW_REACH_DIP, self.scale) + 1;
         let r = self.now();
-        Rect {
-            left: r.left - reach,
-            top: r.top - reach,
-            right: r.right + reach,
-            bottom: r.bottom + reach,
-        }
+        r.grow(reach)
     }
 
     /// Where it paints at rest, shadow included, pixels: [`BarToast::area`] before its
@@ -738,22 +733,22 @@ pub struct ToastView<'a> {
 }
 
 /// The colours of one theme.
-struct Theme {
+pub(super) struct Theme {
     /// AcrylicBackgroundFillColorDefault's tint, as the opaque fallback.
     solid: [u8; 4],
     /// SurfaceStrokeColorFlyout.
     surface_stroke: [u8; 4],
     /// TextFillColorPrimary.
-    text: [u8; 4],
+    pub(super) text: [u8; 4],
     /// SystemFillColorSuccess.
-    success: [u8; 4],
+    pub(super) success: [u8; 4],
     /// A fixed blue, never the accent (an accent may be red and read as an error): the
     /// light and dark accent defaults, #005FB8 and #60CDFF.
-    note: [u8; 4],
+    pub(super) note: [u8; 4],
     /// SystemFillColorCaution.
-    caution: [u8; 4],
+    pub(super) caution: [u8; 4],
     /// The glyph on the circle (TextFillColorInverse).
-    on_status: [u8; 4],
+    pub(super) on_status: [u8; 4],
     /// A colour's value (TextFillColorSecondary).
     value: [u8; 4],
     /// A colour swatch's edge: the board's 40 % white on dark, its match on light.
@@ -762,8 +757,8 @@ struct Theme {
 
 /// The colours of theme `dark`, or of the contrast theme while one is on: Window with a
 /// WindowText edge and text, the status circles in WindowText with a Window glyph.
-fn toast_theme(dark: bool) -> Theme {
-    match crate::contrast::current() {
+pub(super) fn toast_theme(dark: bool, contrast: Option<crate::contrast::Contrast>) -> Theme {
+    match contrast {
         Some(c) => Theme {
             solid: c.window,
             surface_stroke: c.text,
@@ -815,7 +810,7 @@ pub fn paint_toast(p: &mut Painter<'_>, view: &ToastView<'_>) {
 /// Paints only the surface of [`paint_toast`]'s toast (its acrylic layers or its opaque
 /// fill and edge), without its icon and text: under a newer toast's cross-fade.
 pub fn paint_toast_surface(p: &mut Painter<'_>, view: &ToastView<'_>) {
-    let t = &toast_theme(view.dark);
+    let t = &toast_theme(view.dark, crate::contrast::current());
     let l = view.layout;
     let r = RectF::from(l.toast);
     let radius = dip_to_px(RADIUS_DIP, l.scale_percent) as f32;
@@ -841,7 +836,7 @@ pub fn paint_toast_surface(p: &mut Painter<'_>, view: &ToastView<'_>) {
 /// The icon and the text of `message` laid out by `l`: for a colour, its swatch in the
 /// icon's place and its value after the text.
 fn paint_insides(p: &mut Painter<'_>, l: &ToastLayout, message: &ToastMessage<'_>, dark: bool) {
-    let t = &toast_theme(dark);
+    let t = &toast_theme(dark, crate::contrast::current());
     let px = |dip: f32| dip_to_px(dip, l.scale_percent) as f32;
     let icon = RectF::from(l.icon);
     let status = match message.kind {
@@ -927,7 +922,7 @@ pub(crate) fn paint_bar_toast_in(
             p,
             toast.rest,
             toast.scale,
-            dark,
+            theme(dark),
             RADIUS_DIP,
             backdrop,
             under,
@@ -965,7 +960,15 @@ pub fn paint_bar_toast_replacing(
     // Each layer is made no larger than what it holds, as in `paint_bar_toast_in`.
     let (from_area, to_area) = (from.rest_area(), to.rest_area());
     let paint = |p: &mut Painter<'_>| {
-        panel(p, to.rest, to.scale, dark, RADIUS_DIP, backdrop, None);
+        panel(
+            p,
+            to.rest,
+            to.scale,
+            theme(dark),
+            RADIUS_DIP,
+            backdrop,
+            None,
+        );
         if t < 1.0 {
             p.opacity_within(from_area, 1.0 - t, |p| {
                 paint_insides(p, &old, &from.message, dark);
@@ -993,13 +996,7 @@ pub fn paint_bar_toast(
     backdrop: &Backdrop,
     behind: Option<Behind<'_>>,
 ) {
-    let under = behind.map(|b| Under {
-        image: b.image,
-        origin: b.origin,
-        backdrop,
-        dim: 0.0,
-        hole: &[],
-    });
+    let under = behind.map(|b| b.under(backdrop));
     paint_bar_toast_in(p, toast, dark, backdrop, under.as_ref());
 }
 

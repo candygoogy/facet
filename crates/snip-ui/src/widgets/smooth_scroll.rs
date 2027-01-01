@@ -343,6 +343,14 @@ struct SmoothScrollState {
 }
 
 impl SmoothScrollState {
+    fn write_position(&mut self, handle: &ScrollHandle) {
+        let y = self.animator.position();
+        let mut offset = handle.offset();
+        offset.y = px(y);
+        handle.set_offset(offset);
+        self.last_written = Some(y);
+    }
+
     fn external_change(&self, actual: f32) -> bool {
         self.last_written
             .is_none_or(|written| (actual - written).abs() > EXTERNAL_EPSILON)
@@ -440,11 +448,7 @@ impl Element for SmoothScroll {
                 } else {
                     s.animator.step(now, max_scroll)
                 };
-                let next_y = s.animator.position();
-                let mut offset = self.handle.offset();
-                offset.y = px(next_y);
-                self.handle.set_offset(offset);
-                s.last_written = Some(next_y);
+                s.write_position(&self.handle);
                 if s.animator.is_active() || moved {
                     window.request_animation_frame();
                 }
@@ -502,10 +506,7 @@ impl Element for SmoothScroll {
                         && s.animator
                             .add_wheel_delta(delta.as_f32(), fresh_max, now, reduced)
                     {
-                        let mut offset = self.handle.offset();
-                        offset.y = px(s.animator.position());
-                        self.handle.set_offset(offset);
-                        s.last_written = Some(offset.y.as_f32());
+                        s.write_position(&self.handle);
                         window.request_animation_frame();
                     }
                 }
@@ -580,21 +581,13 @@ impl Element for SmoothScroll {
                 let delta_y = pixel_delta.y.as_f32();
                 let needs_redraw = if event.delta.precise() {
                     let moved = s.animator.apply_pixel_delta(delta_y, max_scroll, now);
-                    let next_y = s.animator.position();
-                    let mut offset = handle.offset();
-                    offset.y = px(next_y);
-                    handle.set_offset(offset);
-                    s.last_written = Some(next_y);
+                    s.write_position(&handle);
                     moved
                 } else {
                     let changed = s
                         .animator
                         .add_wheel_delta(delta_y, max_scroll, now, reduced);
-                    let next_y = s.animator.position();
-                    let mut offset = handle.offset();
-                    offset.y = px(next_y);
-                    handle.set_offset(offset);
-                    s.last_written = Some(next_y);
+                    s.write_position(&handle);
                     changed || s.animator.is_active()
                 };
                 drop(s);

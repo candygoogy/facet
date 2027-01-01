@@ -395,6 +395,44 @@ pub(crate) fn encode_with_rows(
     let stripes = target_stripes.min(h).max(1);
     let stream_as_ready = !fast || pixels >= FAST_STREAM_PIXELS;
 
+    let encode = |s: usize, not_opaque: &AtomicBool| {
+        let y0 = s * h / stripes;
+        let y1 = (s + 1) * h / stripes;
+        let is_last = s + 1 == stripes;
+        if fast {
+            encode_fast_stripe_rows(
+                b,
+                edited,
+                w,
+                bpp,
+                row_bytes,
+                filtered_row,
+                y0,
+                y1,
+                s == 0,
+                is_last,
+                rgb,
+                not_opaque,
+                stop_atomic,
+                |_| {},
+            )
+        } else {
+            encode_default_stripe(
+                b,
+                edited,
+                w,
+                bpp,
+                row_bytes,
+                filtered_row,
+                y0,
+                y1,
+                s == 0,
+                is_last,
+                rgb,
+                not_opaque,
+            )
+        }
+    };
     if stream_as_ready {
         let initial_cap = (pixels.saturating_mul(bpp) / 64).clamp(4096, 2 * 1024 * 1024);
         let mut out = Vec::with_capacity(initial_cap);
@@ -420,42 +458,7 @@ pub(crate) fn encode_with_rows(
                 {
                     return;
                 }
-                let y0 = s * h / stripes;
-                let y1 = (s + 1) * h / stripes;
-                let is_last = s + 1 == stripes;
-                let stripe_out = if fast {
-                    encode_fast_stripe(
-                        b,
-                        edited,
-                        w,
-                        bpp,
-                        row_bytes,
-                        filtered_row,
-                        y0,
-                        y1,
-                        s == 0,
-                        is_last,
-                        rgb,
-                        &not_opaque,
-                        stop_atomic,
-                    )
-                } else {
-                    encode_default_stripe(
-                        b,
-                        edited,
-                        w,
-                        bpp,
-                        row_bytes,
-                        filtered_row,
-                        y0,
-                        y1,
-                        s == 0,
-                        is_last,
-                        rgb,
-                        &not_opaque,
-                    )
-                };
-                match stripe_out {
+                match encode(s, &not_opaque) {
                     Ok(Some(part)) => {
                         let mut guard = stream.lock().unwrap_or_else(PoisonError::into_inner);
                         if guard.submit(s, part, stop_atomic).is_err() {
@@ -497,26 +500,7 @@ pub(crate) fn encode_with_rows(
     // Cancellable fast encodes under `FAST_STREAM_PIXELS`: defer output allocation and IDAT
     // CRC32 until all stripes finish so cancellation pays zero assembly cost, then pre-size
     // `out` once and drop each stripe buffer immediately as its IDAT chunks are written.
-    let parts = collect_stripes(fast, stripes, stop, stop_atomic, &|s, not_opaque| {
-        let y0 = s * h / stripes;
-        let y1 = (s + 1) * h / stripes;
-        let is_last = s + 1 == stripes;
-        encode_fast_stripe(
-            b,
-            edited,
-            w,
-            bpp,
-            row_bytes,
-            filtered_row,
-            y0,
-            y1,
-            s == 0,
-            is_last,
-            rgb,
-            not_opaque,
-            stop_atomic,
-        )
-    })?;
+    let parts = collect_stripes(fast, stripes, stop, stop_atomic, &encode)?;
     assemble_fast_parts(size, colour, parts, stop_atomic)
 }
 
@@ -626,6 +610,18 @@ fn png_rows<'a>(
     }
 }
 
+fn convert_row(src: &[u8], dst: &mut [u8], rgb: bool, not_opaque: &AtomicBool) -> bool {
+    if rgb {
+        if !to_rgb(src, dst) {
+            not_opaque.store(true, Ordering::Release);
+            return false;
+        }
+    } else {
+        to_rgba(src, dst);
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments, reason = "stripe geometry and mode flags")]
 fn encode_default_stripe(
     b: &Bitmap,
@@ -650,13 +646,8 @@ fn encode_default_stripe(
     let row = png_rows(b, edited, w);
     if y0 > 0 {
         let src = row(y0 - 1);
-        if rgb {
-            if !to_rgb(src, &mut state.prev) {
-                not_opaque.store(true, Ordering::Release);
-                return Ok(None);
-            }
-        } else {
-            to_rgba(src, &mut state.prev);
+        if !convert_row(src, &mut state.prev, rgb, not_opaque) {
+            return Ok(None);
         }
     } else {
         state.prev.fill(0);
@@ -693,13 +684,8 @@ fn encode_default_stripe(
                 .band_filtered
                 .resize(state.band_filtered.len() + row_bytes, 0);
         } else {
-            if rgb {
-                if !to_rgb(src, &mut state.cur) {
-                    not_opaque.store(true, Ordering::Release);
-                    return Ok(None);
-                }
-            } else {
-                to_rgba(src, &mut state.cur);
+            if !convert_row(src, &mut state.cur, rgb, not_opaque) {
+                return Ok(None);
             }
             let (ftype, off) = filter_adaptive(
                 bpp,
@@ -742,40 +728,6 @@ fn encode_default_stripe(
 }
 
 #[allow(clippy::too_many_arguments, reason = "stripe geometry and mode flags")]
-fn encode_fast_stripe(
-    b: &Bitmap,
-    edited: Option<&crate::save::EditedPicture>,
-    w: usize,
-    bpp: usize,
-    row_bytes: usize,
-    filtered_row: usize,
-    y0: usize,
-    y1: usize,
-    is_first: bool,
-    is_last: bool,
-    rgb: bool,
-    not_opaque: &AtomicBool,
-    stop_atomic: Option<&AtomicBool>,
-) -> StripeResult {
-    encode_fast_stripe_rows(
-        b,
-        edited,
-        w,
-        bpp,
-        row_bytes,
-        filtered_row,
-        y0,
-        y1,
-        is_first,
-        is_last,
-        rgb,
-        not_opaque,
-        stop_atomic,
-        |_| {},
-    )
-}
-
-#[allow(clippy::too_many_arguments, reason = "stripe geometry and mode flags")]
 #[inline(always)]
 fn encode_fast_stripe_rows(
     b: &Bitmap,
@@ -804,13 +756,8 @@ fn encode_fast_stripe_rows(
     let row = png_rows(b, edited, w);
     if y0 > 0 {
         let src = row(y0 - 1);
-        if rgb {
-            if !to_rgb(src, &mut state.prev) {
-                not_opaque.store(true, Ordering::Release);
-                return Ok(None);
-            }
-        } else {
-            to_rgba(src, &mut state.prev);
+        if !convert_row(src, &mut state.prev, rgb, not_opaque) {
+            return Ok(None);
         }
     } else {
         state.prev.fill(0);
@@ -850,13 +797,8 @@ fn encode_fast_stripe_rows(
             bw.write_bits(u64::from(tables.codes[4]), tables.lens[4]);
             bw.write_zero_run(row_bytes, tables);
         } else {
-            if rgb {
-                if !to_rgb(src, &mut state.cur) {
-                    not_opaque.store(true, Ordering::Release);
-                    return Ok(None);
-                }
-            } else {
-                to_rgba(src, &mut state.cur);
+            if !convert_row(src, &mut state.cur, rgb, not_opaque) {
+                return Ok(None);
             }
             filter_paeth(bpp, &state.prev, &state.cur, &mut state.filtered[1..]);
             adler = adler32(adler, &state.filtered);

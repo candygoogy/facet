@@ -13,16 +13,14 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE, ID2D1DeviceContext,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCOMPOSITION_OPACITY_MODE_MULTIPLY, IDCompositionDevice, IDCompositionEffectGroup,
-    IDCompositionSurface, IDCompositionVisual, IDCompositionVisual2,
+    IDCompositionDevice, IDCompositionEffectGroup, IDCompositionSurface, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
-use windows::core::Interface;
 
-use super::{DeviceState, Target, d2d_rect, is_loss, props, set_opacity, surface_area, win};
+use super::{DeviceState, Target, multiply_opacity, props, set_opacity, surface_area, win};
 use snip_geometry::Size;
 
 /// A dot over a window's content: a disc in `colour` over a halo disc in `halo_colour`,
@@ -130,9 +128,7 @@ impl DotLayer {
                     .map_err(win("render: dot CreateVisual"))?;
                 // The opacity is applied as the pixels are composed, without an off-screen
                 // surface (Windows 8.1 and later; otherwise the same, at a higher cost).
-                let _ = visual
-                    .cast::<IDCompositionVisual2>()
-                    .and_then(|v| v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY));
+                multiply_opacity(&visual);
                 let effect = device
                     .CreateEffectGroup()
                     .map_err(win("render: dot CreateEffectGroup"))?;
@@ -197,11 +193,7 @@ impl DotLayer {
             self.drawn = None;
             for (part, disc) in [(&mut self.halo, look.halo), (&mut self.core, look.core)] {
                 let surface = disc_surface(&self.ctx, device, look.size, look.centre, disc)
-                    .inspect_err(|e| {
-                        if is_loss(e.code().0) {
-                            dev.mark_lost();
-                        }
-                    })?;
+                    .inspect_err(|e| dev.note_loss(e))?;
                 // SAFETY: a live visual and surface of one device.
                 unsafe { part.visual.SetContent(&surface)? };
                 part.surface = Some(surface);
@@ -308,7 +300,7 @@ fn disc_surface(
             ctx.BeginDraw();
             // The surface may be a part of a larger one: only its pixels, from `at`.
             let area = surface_area(at, size);
-            ctx.PushAxisAlignedClip(&d2d_rect(area), D2D1_ANTIALIAS_MODE_ALIASED);
+            ctx.PushAxisAlignedClip(&crate::painter::rect(area), D2D1_ANTIALIAS_MODE_ALIASED);
             ctx.Clear(Some(&D2D1_COLOR_F::default()));
             // The point's type is reached through the ellipse (`windows` does not re-export
             // `windows_numerics`).
@@ -358,12 +350,8 @@ impl Target {
         if changed {
             // SAFETY: a plain call on a live device.
             let hr = unsafe { c.device.Commit() };
-            if let Err(e) = &hr
-                && is_loss(e.code().0)
-            {
-                dev.mark_lost();
-            }
-            hr.map_err(win("render: IDCompositionDevice::Commit"))?;
+            hr.inspect_err(|e| dev.note_loss(e))
+                .map_err(win("render: IDCompositionDevice::Commit"))?;
         }
         Ok(true)
     }

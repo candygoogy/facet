@@ -335,13 +335,8 @@ fn white(alpha: f32) -> Hsla {
     Hsla::white().opacity(alpha)
 }
 
-fn rgba_of([r, g, b]: [u8; 3]) -> Rgba {
-    Rgba {
-        r: f32::from(r) / 255.0,
-        g: f32::from(g) / 255.0,
-        b: f32::from(b) / 255.0,
-        a: 1.0,
-    }
+fn rgba_of([r, g, b]: [u8; 3]) -> Hsla {
+    rgba_u8([r, g, b, 255])
 }
 
 /// Relative luminance approximation in `[0, 1]` for deciding whether a High Contrast window
@@ -358,10 +353,10 @@ impl Palette {
         if let Some(hc) = theme.high_contrast {
             return Palette::high_contrast(&hc);
         }
-        let accent_hsla: Hsla = rgba_of(theme.accent).into();
-        let accent_text: Hsla = rgba_of(theme.accent_text.primary).into();
-        let accent_text_hover: Hsla = rgba_of(theme.accent_text.secondary).into();
-        let accent_text_pressed: Hsla = rgba_of(theme.accent_text.tertiary).into();
+        let accent_hsla = rgba_of(theme.accent);
+        let accent_text = rgba_of(theme.accent_text.primary);
+        let accent_text_hover = rgba_of(theme.accent_text.secondary);
+        let accent_text_pressed = rgba_of(theme.accent_text.tertiary);
         if theme.dark {
             Palette {
                 dark: true,
@@ -514,14 +509,14 @@ impl Palette {
     /// overlays).
     pub fn high_contrast(hc: &HighContrastColors) -> Palette {
         let dark = is_dark_rgb(hc.window);
-        let window: Hsla = rgba_of(hc.window).into();
-        let window_text: Hsla = rgba_of(hc.window_text).into();
-        let highlight: Hsla = rgba_of(hc.highlight).into();
-        let highlight_text: Hsla = rgba_of(hc.highlight_text).into();
-        let gray_text: Hsla = rgba_of(hc.gray_text).into();
-        let hotlight: Hsla = rgba_of(hc.hotlight).into();
-        let btn_face: Hsla = rgba_of(hc.btn_face).into();
-        let btn_text: Hsla = rgba_of(hc.btn_text).into();
+        let window = rgba_of(hc.window);
+        let window_text = rgba_of(hc.window_text);
+        let highlight = rgba_of(hc.highlight);
+        let highlight_text = rgba_of(hc.highlight_text);
+        let gray_text = rgba_of(hc.gray_text);
+        let hotlight = rgba_of(hc.hotlight);
+        let btn_face = rgba_of(hc.btn_face);
+        let btn_text = rgba_of(hc.btn_text);
         let none = transparent_black();
         Palette {
             dark,
@@ -609,29 +604,10 @@ pub fn apply(theme: Theme, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// WCAG's contrast ratio of `fg` laid over the opaque `bg`.
-#[cfg(test)]
-fn contrast(fg: Hsla, bg: Rgba) -> f32 {
-    let fg = Rgba::from(fg);
-    let over = |f: f32, b: f32| f * fg.a + b * (1.0 - fg.a);
-    let lum = |r: f32, g: f32, b: f32| {
-        let lin = |c: f32| {
-            if c <= 0.039_28 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
-    };
-    let l1 = lum(over(fg.r, bg.r), over(fg.g, bg.g), over(fg.b, bg.b));
-    let l2 = lum(bg.r, bg.g, bg.b);
-    (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::widgets::a11y::contrast_ratio;
 
     /// `#AARRGGBB` of a colour.
     fn to_argb(c: Hsla) -> u32 {
@@ -690,7 +666,7 @@ mod tests {
             b: over(edge.b, fly.b),
             a: 1.0,
         };
-        let c = contrast(seen.into(), gpui::rgb(0x28292c));
+        let c = contrast_ratio(seen.into(), gpui::rgb(0x28292c));
         assert!(c >= 1.5, "edge against the stage: {c}");
     }
 
@@ -701,8 +677,8 @@ mod tests {
         let accent = [0x00, 0x5f, 0xb8];
         for dark in [false, true] {
             let p = Palette::new(Theme::standard(dark, accent));
-            let ok_c = contrast(p.on_accent, Rgba::from(p.ok));
-            let warn_c = contrast(p.on_accent, Rgba::from(p.warn));
+            let ok_c = contrast_ratio(p.on_accent, Rgba::from(p.ok));
+            let warn_c = contrast_ratio(p.on_accent, Rgba::from(p.warn));
             assert!(ok_c >= 4.5, "dark={dark} ok contrast: {ok_c}");
             assert!(warn_c >= 4.5, "dark={dark} warn contrast: {warn_c}");
         }
@@ -710,7 +686,7 @@ mod tests {
 
     #[test]
     fn a11y_all_themes_meet_wcag_contrast() {
-        use crate::widgets::a11y::{contrast_ratio, windows_contrast_themes};
+        use crate::widgets::a11y::windows_contrast_themes;
 
         for (dark, layer_bg) in [(false, gpui::rgb(0xFAFAFA)), (true, gpui::rgb(0x2B2B2B))] {
             let p = Palette::new(Theme::standard(dark, [0x00, 0x5f, 0xb8]));

@@ -23,7 +23,7 @@ use windows::Win32::Foundation::{D2DERR_WRONG_RESOURCE_DOMAIN, E_UNEXPECTED};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_HARD, D2D1_COLOR_F,
     D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT, D2D1_COMPOSITE_MODE_SOURCE_OVER,
-    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_ALTERNATE, D2D1_PIXEL_FORMAT,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_ALTERNATE,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BLEND_MODE_COLOR, D2D1_BLEND_MODE_LUMINOSITY,
@@ -32,25 +32,24 @@ use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1Blend, CLSID_D2D1Border, CLSID_D2D1ColorMatrix, CLSID_D2D1Flood,
     CLSID_D2D1GaussianBlur, CLSID_D2D1Scale, CLSID_D2D1Shadow, D2D1_ANTIALIAS_MODE_ALIASED,
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS,
-    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_BLEND_PROP_MODE, D2D1_BORDER_EDGE_MODE_MIRROR, D2D1_BORDER_PROP_EDGE_MODE_X,
-    D2D1_BORDER_PROP_EDGE_MODE_Y, D2D1_BRUSH_PROPERTIES, D2D1_COLORMATRIX_PROP_ALPHA_MODE,
-    D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
-    D2D1_COMBINE_MODE_EXCLUDE, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP, D2D1_FLOOD_PROP_COLOR,
-    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BLEND_PROP_MODE,
+    D2D1_BORDER_EDGE_MODE_MIRROR, D2D1_BORDER_PROP_EDGE_MODE_X, D2D1_BORDER_PROP_EDGE_MODE_Y,
+    D2D1_BRUSH_PROPERTIES, D2D1_COLORMATRIX_PROP_ALPHA_MODE, D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT,
+    D2D1_COLORMATRIX_PROP_COLOR_MATRIX, D2D1_COMBINE_MODE_EXCLUDE,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_EXTEND_MODE_WRAP, D2D1_FLOOD_PROP_COLOR, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
+    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE,
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_PROPERTY_TYPE, D2D1_PROPERTY_TYPE_BOOL, D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT,
-    D2D1_PROPERTY_TYPE_MATRIX_5X4, D2D1_PROPERTY_TYPE_VECTOR2, D2D1_PROPERTY_TYPE_VECTOR4,
-    D2D1_SCALE_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR, D2D1_SCALE_PROP_BORDER_MODE,
-    D2D1_SCALE_PROP_INTERPOLATION_MODE, D2D1_SCALE_PROP_SCALE,
+    D2D1_PROPERTY_TYPE_BOOL, D2D1_PROPERTY_TYPE_MATRIX_5X4, D2D1_PROPERTY_TYPE_VECTOR2,
+    D2D1_PROPERTY_TYPE_VECTOR4, D2D1_SCALE_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR,
+    D2D1_SCALE_PROP_BORDER_MODE, D2D1_SCALE_PROP_INTERPOLATION_MODE, D2D1_SCALE_PROP_SCALE,
     D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR, ID2D1Bitmap1,
     ID2D1BitmapBrush1, ID2D1Brush, ID2D1DeviceContext, ID2D1Effect, ID2D1Geometry, ID2D1Image,
     ID2D1SolidColorBrush,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::core::{GUID, Interface};
+use windows::core::Interface;
 
+use super::obscure::{effect, set, set_enum, set_float};
 use super::{Painter, color, rect, rounded};
 use crate::backdrop::DIM_RGB;
 use crate::renderer::{DeviceState, Image, win};
@@ -661,12 +660,7 @@ impl Painter<'_> {
             );
             return;
         }
-        let dest = RectF {
-            left: r.left - margin,
-            top: r.top - margin,
-            right: r.right + margin,
-            bottom: r.bottom + margin,
-        };
+        let dest = r.grow(margin);
         // SAFETY: drawing a bitmap of this device between BeginDraw and EndDraw.
         unsafe {
             self.target.res.ctx.DrawBitmap(
@@ -752,15 +746,16 @@ fn brush_properties_scaled(opacity: f32, at: (f32, f32), scale: f32) -> D2D1_BRU
 
 /// A brush painting `bitmap`, beyond its edges by `extend`. Brushes work in every device
 /// context of the device, so the backdrop's own context makes them for the painters'.
-fn bitmap_brush(
+pub(super) fn bitmap_brush(
     ctx: &ID2D1DeviceContext,
     bitmap: &ID2D1Bitmap1,
     extend: D2D1_EXTEND_MODE,
+    interpolation: D2D1_INTERPOLATION_MODE,
 ) -> windows::core::Result<ID2D1BitmapBrush1> {
     let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
         extendModeX: extend,
         extendModeY: extend,
-        interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+        interpolationMode: interpolation,
     };
     // SAFETY: a bitmap of this device; the properties outlive the call.
     unsafe { ctx.CreateBitmapBrush(bitmap, Some(&props), None) }
@@ -816,14 +811,7 @@ fn around(outer: RectF, hole: RectF) -> impl Iterator<Item = RectF> {
 
 /// Whether the bounds of `polygon` overlap `r`.
 fn overlaps(polygon: &[PointF], r: RectF) -> bool {
-    let (mut left, mut top, mut right, mut bottom) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for p in polygon {
-        left = left.min(p.x);
-        top = top.min(p.y);
-        right = right.max(p.x);
-        bottom = bottom.max(p.y);
-    }
-    left < r.right && right > r.left && top < r.bottom && bottom > r.top
+    super::points_bounds(polygon).overlaps(&r)
 }
 
 /// Whether the closed outline through `points` stays clear of `area` by more than `reach`
@@ -945,12 +933,7 @@ fn surface(
         };
         s.made += 1;
         if s.surfaces.len() >= KEEP {
-            let evict = s
-                .surfaces
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, x)| x.used)
-                .map_or(0, |(i, _)| i);
+            let evict = super::oldest(&s.surfaces, |e| e.used);
             let old = std::mem::replace(&mut s.surfaces[evict], fresh);
             if let Some(t) = old.plain {
                 recycle_target(&mut s.pool, t);
@@ -1025,7 +1008,7 @@ fn make_acrylic_effects(ctx: &ID2D1DeviceContext) -> windows::core::Result<Acryl
         &scale_down,
         D2D1_SCALE_PROP_SCALE.0,
         D2D1_PROPERTY_TYPE_VECTOR2,
-        &floats2(&[inv, inv]),
+        [inv, inv].map(f32::to_ne_bytes).as_flattened(),
     )?;
     set_enum(
         &scale_down,
@@ -1118,30 +1101,6 @@ fn dim_matrix(s: f32, dim: f32) -> [f32; 20] {
     ]
 }
 
-fn floats2(values: &[f32; 2]) -> [u8; 8] {
-    let mut out = [0u8; 8];
-    for (dst, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
-        *dst = v.to_ne_bytes();
-    }
-    out
-}
-
-fn floats4(values: &[f32; 4]) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    for (dst, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
-        *dst = v.to_ne_bytes();
-    }
-    out
-}
-
-fn floats20(values: &[f32; 20]) -> [u8; 80] {
-    let mut out = [0u8; 80];
-    for (dst, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
-        *dst = v.to_ne_bytes();
-    }
-    out
-}
-
 /// Premultiplied RGBA of `bgra` (straight alpha), as the flood effect hands colours on.
 fn premultiplied(bgra: [u8; 4]) -> [f32; 4] {
     let [r, g, b, a] = rgba(bgra);
@@ -1154,48 +1113,15 @@ fn rgba(bgra: [u8; 4]) -> [f32; 4] {
     [r, g, b, a]
 }
 
-fn set(
-    e: &ID2D1Effect,
-    index: i32,
-    kind: D2D1_PROPERTY_TYPE,
-    data: &[u8],
-) -> windows::core::Result<()> {
-    let index = u32::try_from(index).unwrap_or_default();
-    // SAFETY: `data` holds a value of `kind`, as the property expects.
-    unsafe { e.SetValue(index, kind, data) }
-}
-
-fn set_enum(e: &ID2D1Effect, index: i32, value: i32) -> windows::core::Result<()> {
-    set(e, index, D2D1_PROPERTY_TYPE_ENUM, &value.to_ne_bytes())
-}
-
-fn set_float(e: &ID2D1Effect, index: i32, value: f32) -> windows::core::Result<()> {
-    set(e, index, D2D1_PROPERTY_TYPE_FLOAT, &value.to_ne_bytes())
-}
-
-fn effect(ctx: &ID2D1DeviceContext, id: &GUID) -> windows::core::Result<ID2D1Effect> {
-    // SAFETY: a built-in effect's class id.
-    unsafe { ctx.CreateEffect(id) }
-}
-
 /// A new bitmap of `size`, premultiplied BGRA, holding `data` (rows of `size.width * 4`
 /// bytes) when given.
-fn new_bitmap(
+pub(super) fn new_bitmap(
     ctx: &ID2D1DeviceContext,
     size: D2D_SIZE_U,
     options: D2D1_BITMAP_OPTIONS,
     data: Option<&[u8]>,
 ) -> windows::core::Result<ID2D1Bitmap1> {
-    let props = D2D1_BITMAP_PROPERTIES1 {
-        pixelFormat: D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-        },
-        dpiX: 96.0,
-        dpiY: 96.0,
-        bitmapOptions: options,
-        ..Default::default()
-    };
+    let props = crate::renderer::props(options, D2D1_ALPHA_MODE_PREMULTIPLIED);
     // SAFETY: `data`, when given, holds `size.height` rows of `size.width * 4` bytes (the
     // callers make it so); `props` outlives the call.
     unsafe {
@@ -1352,7 +1278,9 @@ fn build_surface_variants(
                     &fx.lum_flood,
                     D2D1_FLOOD_PROP_COLOR.0,
                     D2D1_PROPERTY_TYPE_VECTOR4,
-                    &floats4(&premultiplied(r.luminosity)),
+                    premultiplied(r.luminosity)
+                        .map(f32::to_ne_bytes)
+                        .as_flattened(),
                 )?;
                 // SAFETY: live effects of this device.
                 image = unsafe {
@@ -1365,7 +1293,7 @@ fn build_surface_variants(
                     &fx.tint_flood,
                     D2D1_FLOOD_PROP_COLOR.0,
                     D2D1_PROPERTY_TYPE_VECTOR4,
-                    &floats4(&premultiplied(r.tint)),
+                    premultiplied(r.tint).map(f32::to_ne_bytes).as_flattened(),
                 )?;
                 // SAFETY: live effects of this device.
                 image = unsafe {
@@ -1378,11 +1306,12 @@ fn build_surface_variants(
             fx.blurred.clone()
         };
         let mut paint = |d: f32| -> windows::core::Result<CachedTarget> {
+            let matrix = dim_matrix(r.saturation, d);
             set(
                 &fx.matrix,
                 D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0,
                 D2D1_PROPERTY_TYPE_MATRIX_5X4,
-                &floats20(&dim_matrix(r.saturation, d)),
+                matrix.map(f32::to_ne_bytes).as_flattened(),
             )?;
             let draw = |ctx: &ID2D1DeviceContext| -> windows::core::Result<()> {
                 let origin = vec2!(0.0, 0.0);
@@ -1412,7 +1341,8 @@ fn build_surface_variants(
                 Ok(target)
             } else {
                 let bitmap = paint_into(ctx, size, draw)?;
-                let brush = bitmap_brush(ctx, &bitmap, D2D1_EXTEND_MODE_CLAMP)?;
+                let mode = D2D1_INTERPOLATION_MODE_LINEAR;
+                let brush = bitmap_brush(ctx, &bitmap, D2D1_EXTEND_MODE_CLAMP, mode)?;
                 Ok(CachedTarget {
                     size,
                     bitmap,
@@ -1517,7 +1447,7 @@ fn shadow(
                     e,
                     D2D1_SHADOW_PROP_COLOR.0,
                     D2D1_PROPERTY_TYPE_VECTOR4,
-                    &floats4(&rgba(l.color)),
+                    rgba(l.color).map(f32::to_ne_bytes).as_flattened(),
                 )?;
                 outputs.push((e.GetOutput()?, l.dy));
             }
@@ -1549,12 +1479,7 @@ fn shadow(
         used: now_tick,
     };
     if s.shadows.len() >= KEEP_SHADOWS {
-        let evict = s
-            .shadows
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, x)| x.used)
-            .map_or(0, |(i, _)| i);
+        let evict = super::oldest(&s.shadows, |e| e.used);
         s.shadows[evict] = entry;
     } else {
         s.shadows.push(entry);
@@ -1588,7 +1513,14 @@ fn noise(s: &mut State) -> Result<ID2D1BitmapBrush1, WinError> {
         height: NOISE_TILE,
     };
     let made = new_bitmap(&ctx, size, D2D1_BITMAP_OPTIONS_NONE, Some(&data))
-        .and_then(|tile| bitmap_brush(&ctx, &tile, D2D1_EXTEND_MODE_WRAP))
+        .and_then(|tile| {
+            bitmap_brush(
+                &ctx,
+                &tile,
+                D2D1_EXTEND_MODE_WRAP,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+            )
+        })
         .map_err(win("render: noise tile"))?;
     s.noise = Some(made.clone());
     Ok(made)

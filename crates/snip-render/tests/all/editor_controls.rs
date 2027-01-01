@@ -4,7 +4,7 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use crate::common::{mica, on_grey, paint_offscreen, rect, window_accent};
+use crate::common::{control_rect, mica, on_grey, paint_offscreen, rect, window_accent};
 use snip_draw::{Tool, default_style};
 use snip_geometry::{Bitmap, Rect, Size};
 use snip_render::{
@@ -27,10 +27,6 @@ fn editor_bar(scale: u32) -> Bar {
     )
 }
 
-fn control(bar: &Bar, id: ControlId) -> Rect {
-    bar.controls.iter().find(|c| c.id == id).unwrap().rect
-}
-
 /// No two buttons overlap, and they keep their order left to right.
 fn in_order(bar: &Bar) -> bool {
     bar.controls
@@ -46,10 +42,10 @@ fn command_row_spreads_left_centre_and_right() {
         let px = |dip: i32| dip * scale / 100;
         let row = command_row(&editor_bar(scale as u32), px(1200));
         assert_eq!(row.rect, rect(0, 0, px(1200), px(48)));
-        assert_eq!(control(&row, ControlId::Undo).left, px(8));
-        assert_eq!(control(&row, ControlId::More).right, px(1192));
-        let first = control(&row, ControlId::Select);
-        let pick = control(&row, ControlId::ColorPick);
+        assert_eq!(control_rect(&row, ControlId::Undo).left, px(8));
+        assert_eq!(control_rect(&row, ControlId::More).right, px(1192));
+        let first = control_rect(&row, ControlId::Select);
+        let pick = control_rect(&row, ControlId::ColorPick);
         assert!(((first.left + pick.right) / 2 - px(600)).abs() <= 1);
         for c in &row.controls {
             assert_eq!((c.rect.top, c.rect.bottom), (px(4), px(44)), "{:?}", c.id);
@@ -73,9 +69,13 @@ fn a_narrow_row_keeps_its_clusters_apart() {
         assert!(in_order(&row), "width {width}");
         assert!(row.controls.iter().all(|c| c.rect.right <= width - 8));
         // The tools never come closer to Redo or Spotlight than a divider's room.
-        assert!(control(&row, ControlId::Select).left - control(&row, ControlId::Redo).right >= 9);
         assert!(
-            control(&row, ControlId::Spotlight).left - control(&row, ControlId::ColorPick).right
+            control_rect(&row, ControlId::Select).left - control_rect(&row, ControlId::Redo).right
+                >= 9
+        );
+        assert!(
+            control_rect(&row, ControlId::Spotlight).left
+                - control_rect(&row, ControlId::ColorPick).right
                 >= 9
         );
     }
@@ -127,8 +127,11 @@ fn narrow_editor_keeps_all_commands_when_scan_text_or_crop_opens() {
 #[test]
 fn crop_row_puts_apply_and_cancel_at_the_right() {
     let row = command_row(&crop_toolbar(100), 1000);
-    assert_eq!(control(&row, ControlId::CropCancel).right, 992);
-    assert!(control(&row, ControlId::CropApply).right <= control(&row, ControlId::CropCancel).left);
+    assert_eq!(control_rect(&row, ControlId::CropCancel).right, 992);
+    assert!(
+        control_rect(&row, ControlId::CropApply).right
+            <= control_rect(&row, ControlId::CropCancel).left
+    );
     assert!(in_order(&row));
 }
 
@@ -327,7 +330,13 @@ fn short_narrow_panels() {
             } else {
                 ControlId::Frame
             };
-            let fly = flyout(kind, control(&row, owner), bounds, 100, &default_style());
+            let fly = flyout(
+                kind,
+                control_rect(&row, owner),
+                bounds,
+                100,
+                &default_style(),
+            );
             paint_flyout(p, &fly, false, window_accent(false), None, &Motion::SETTLED);
         }
     });
@@ -401,11 +410,7 @@ fn editor_canvas_in(
     canvas: Rect,
 ) {
     let picture = rect(315, 96, 765, 321);
-    p.clear(if dark {
-        [0x20, 0x20, 0x20, 0xff]
-    } else {
-        [0xf3, 0xf3, 0xf3, 0xff]
-    });
+    p.clear(mica(dark));
     paint_canvas_faded(p, canvas, picture, 1.0, dark, 150);
     p.bitmap(
         image,
@@ -657,7 +662,7 @@ fn the_editor_s_picker_bar_is_the_overlay_s_under_the_command_row() {
 
 /// Each flyout the command row's buttons open, with the button it hangs from.
 fn row_flyouts(row: &Bar) -> Vec<(FlyoutKind, Rect)> {
-    let at = |id| control(row, id);
+    let at = |id| control_rect(row, id);
     vec![
         (FlyoutKind::Pen, at(ControlId::Pen)),
         (FlyoutKind::Highlighter, at(ControlId::Highlighter)),
@@ -740,7 +745,7 @@ fn every_flyout_of_the_command_row_fits_small_windows_under_its_button() {
                 }
             }
             // The last button's menu ends at the window's right margin, under it.
-            let more = control(&row, ControlId::More);
+            let more = control_rect(&row, ControlId::More);
             let f = flyout(
                 FlyoutKind::More {
                     save: true,

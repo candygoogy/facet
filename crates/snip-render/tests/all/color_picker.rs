@@ -5,17 +5,13 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use crate::common::{centre, ids, inside, monitor, on_grey, rect};
-use snip_geometry::{Bitmap, Mode, Point, Rect, Size};
+use crate::common::{centre, control_rect, ids, inside, monitor, on_grey, rect};
+use snip_geometry::{Bitmap, Mode, Point, Size};
 use snip_render::{
     Backdrop, Backend, Bar, BarResponse, ColorFormat, ControlId, ControlState, MAGNIFIER_CELLS,
     Magnifier, Renderer, ToolKeys, assert_picture, capture_bar, cells_around, color_picker_bar,
     format_hex, format_rgb, magnifier, paint_bar, paint_magnifier, tooltip_for,
 };
-
-fn button(bar: &Bar, id: ControlId) -> Rect {
-    bar.controls.iter().find(|c| c.id == id).unwrap().rect
-}
 
 // ---------- values ----------
 
@@ -163,7 +159,7 @@ fn more_tools_lists_the_colour_picker() {
     let mut bar = full_bar();
     // With video unavailable, Photo/Video are absent and More tools sits before Close.
     assert_eq!(ids(&bar), [ModeMenu, QuickMarkup, MoreTools, Close]);
-    let more = button(&bar, MoreTools);
+    let more = control_rect(&bar, MoreTools);
     assert_eq!(
         bar.click(centre(more)),
         BarResponse::Handled,
@@ -182,7 +178,7 @@ fn more_tools_lists_the_colour_picker() {
     assert!(!bar.menu_open());
     // The mode menu is still the mode drop-down's, the mode unchanged.
     assert_eq!(bar.mode, Mode::Rectangle);
-    bar.click(centre(button(&bar, ModeMenu)));
+    bar.click(centre(control_rect(&bar, ModeMenu)));
     assert!(bar.menu_open());
     assert_eq!(bar.menu.button, ModeMenu);
     assert_eq!(bar.menu.items.len(), 4);
@@ -285,7 +281,7 @@ fn colour_picker_bar_has_back_value_format_and_close() {
         Some(ControlState::Checked)
     );
     // The format drop-down: HEX and RGB, the current one checked.
-    bar.click(centre(button(&bar, ColorFormat)));
+    bar.click(centre(control_rect(&bar, ColorFormat)));
     assert!(bar.menu_open());
     let items: Vec<(ControlId, &str, ControlState)> = bar
         .menu
@@ -313,7 +309,7 @@ fn colour_picker_bar_has_back_value_format_and_close() {
         "RGB checked"
     );
     // Clicking the value activates it (the overlay copies it).
-    let value = centre(button(&bar, HexValue));
+    let value = centre(control_rect(&bar, HexValue));
     assert_eq!(bar.click(value), BarResponse::Activated(HexValue));
     // No colour yet: the value cannot be clicked.
     let none = color_picker_bar(&m, [0; 4], snip_render::ColorFormat::Hex, false);
@@ -333,10 +329,10 @@ fn colour_picker_pictures() {
     let size = Size { w: 400, h: 180 };
     let m = monitor(rect(0, 0, 400, 180), 100);
     let mut more = capture_bar(&m, Mode::Rectangle, true, false, false, false);
-    more.click(centre(button(&more, ControlId::MoreTools)));
+    more.click(centre(control_rect(&more, ControlId::MoreTools)));
     more.hover(Some(centre(more.menu.items[0].rect)));
     let mut picker = color_picker_bar(&m, PICKED, ColorFormat::Hex, false);
-    picker.hover(Some(centre(button(&picker, ControlId::HexValue))));
+    picker.hover(Some(centre(control_rect(&picker, ControlId::HexValue))));
     // The RGB value with its Copy glyph needs a wider screen than the others.
     let wide = Size { w: 460, h: 180 };
     let mut rgb = color_picker_bar(
@@ -345,7 +341,7 @@ fn colour_picker_pictures() {
         ColorFormat::Rgb,
         false,
     );
-    rgb.click(centre(button(&rgb, ControlId::ColorFormat)));
+    rgb.click(centre(control_rect(&rgb, ControlId::ColorFormat)));
     // Before a pick: the colour under the pointer, live (secondary ink, Copy disabled).
     let mut live = color_picker_bar(&m, [0; 4], ColorFormat::Hex, false);
     live.ink = vec![(ControlId::HexValue, PICKED)];
@@ -356,7 +352,7 @@ fn colour_picker_pictures() {
     });
     let mut keyed =
         capture_bar(&m, Mode::Rectangle, false, true, false, false).with_tool_keys(&keys, &m);
-    keyed.click(centre(button(&keyed, ControlId::MoreTools)));
+    keyed.click(centre(control_rect(&keyed, ControlId::MoreTools)));
     for (dark, theme) in [(true, "dark"), (false, "light")] {
         for (name, bar, area) in [
             ("more-tools", &more, size),
@@ -521,7 +517,7 @@ fn a_fixed_colour_blends_from_the_live_inks() {
             );
         })
     };
-    let value = button(&fixed, ControlId::HexValue);
+    let value = control_rect(&fixed, ControlId::HexValue);
     let region = |b: &Bitmap| b.crop(value).unwrap();
     let fixed_picture = paint(&fixed, None);
     assert_eq!(

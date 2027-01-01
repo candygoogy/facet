@@ -2469,7 +2469,7 @@ fn stage_line(
     let line_for = |words: &StageWords| -> gpui::Div {
         match words {
             StageWords::Rest => rest_keys(),
-            StageWords::Drop => div()
+            StageWords::Drop | StageWords::WrongKind => div()
                 .h(px(26.0))
                 .flex()
                 .items_center()
@@ -2477,16 +2477,11 @@ fn stage_line(
                 .type_caption()
                 .text_color(p.text_secondary)
                 .whitespace_nowrap()
-                .child(DROP_LINE),
-            StageWords::WrongKind => div()
-                .h(px(26.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .type_caption()
-                .text_color(p.text_secondary)
-                .whitespace_nowrap()
-                .child(WRONG_DRAG_LINE),
+                .child(if matches!(words, StageWords::Drop) {
+                    DROP_LINE
+                } else {
+                    WRONG_DRAG_LINE
+                }),
             StageWords::Opening(_) => div().h(px(26.0)),
         }
     };
@@ -2703,6 +2698,24 @@ fn new_options_entries(home: &WeakEntity<Home>, offer: &Offer) -> Vec<MenuEntry>
     entries
 }
 
+pub(crate) fn sheet(p: &crate::theme::Palette) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .bg(p.layer)
+        .border_t_1()
+        .border_color(p.layer_stroke)
+        .when(!p.high_contrast, |this| {
+            this.shadow(vec![
+                BoxShadow::new(px(0.0), px(1.0), p.layer_highlight).inset(),
+            ])
+        })
+        .overflow_hidden()
+}
+
 impl Render for Home {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !cx.has_active_drag() && self.drag_over.is_some() {
@@ -2719,21 +2732,7 @@ impl Render for Home {
         // Full-bleed Plane-2 `LayerOnMicaBaseAlt` stage sheet below the 32-DIP title bar and
         // 44-DIP Mica Alt command bar, flush left/right/bottom with a 1 px top hairline, matching
         // Windows 11 Snipping Tool.
-        let sheet = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .bg(p.layer)
-            .border_t_1()
-            .border_color(p.layer_stroke)
-            .when(!p.high_contrast, |this| {
-                this.shadow(vec![
-                    BoxShadow::new(px(0.0), px(1.0), p.layer_highlight).inset(),
-                ])
-            })
-            .overflow_hidden()
+        let sheet = sheet(&p)
             .debug_selector(|| SHEET_SELECTOR.into())
             .child(stage);
         div()

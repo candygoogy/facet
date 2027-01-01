@@ -649,6 +649,13 @@ impl RenderOnce for TitleBar {
                         }
                     });
                 let outgoing_title = m.outgoing_title;
+                let end_gap = || {
+                    div()
+                        .flex_none()
+                        .w(px(TRAILING_GAP))
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag)
+                };
                 div()
                     .flex()
                     .flex_1()
@@ -704,13 +711,7 @@ impl RenderOnce for TitleBar {
                         Some(trailing) => {
                             let more_in = ((1.0 - t - 0.12) / 0.88).clamp(0.0, 1.0);
                             this.child(div().flex_none().opacity(more_in).child(trailing))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .w(px(TRAILING_GAP))
-                                        .h_full()
-                                        .window_control_area(WindowControlArea::Drag),
-                                )
+                                .child(end_gap())
                         }
                         None if m.fade_more_ghost => {
                             let more_out = ((0.45 - t) / 0.45).clamp(0.0, 1.0) * active_alpha;
@@ -727,13 +728,7 @@ impl RenderOnce for TitleBar {
                                         .opacity(more_out)
                                         .child(glyph(glyph::MORE, 14.0)),
                                 )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .w(px(TRAILING_GAP))
-                                        .h_full()
-                                        .window_control_area(WindowControlArea::Drag),
-                                )
+                                .child(end_gap())
                             })
                         }
                         None => this,

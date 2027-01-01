@@ -485,23 +485,12 @@ fn pack_row(row_black: &[u8], out_words: &mut [MaybeUninit<u64>]) {
 }
 
 fn pack_row_scalar(row_black: &[u8], out_words: &mut [MaybeUninit<u64>]) {
-    let w = row_black.len();
-    let full = w / 64;
-    for (k, dst) in out_words.iter_mut().take(full).enumerate() {
+    for (pixels, dst) in row_black.chunks(64).zip(out_words) {
         let mut word = 0u64;
-        let base = k * 64;
-        for i in 0..64 {
-            word |= u64::from(row_black[base + i]) << i;
+        for (i, &pixel) in pixels.iter().enumerate() {
+            word |= u64::from(pixel) << i;
         }
         dst.write(word);
-    }
-    let rem = w - full * 64;
-    if rem > 0 {
-        let mut word = 0u64;
-        for i in 0..rem {
-            word |= u64::from(row_black[full * 64 + i]) << i;
-        }
-        out_words[full].write(word);
     }
 }
 
@@ -523,14 +512,7 @@ unsafe fn pack_row_avx2(row_black: &[u8], out_words: &mut [MaybeUninit<u64>]) {
         };
         dst.write(word);
     }
-    let rem = w - full * 64;
-    if rem > 0 {
-        let mut word = 0u64;
-        for i in 0..rem {
-            word |= u64::from(row_black[full * 64 + i]) << i;
-        }
-        out_words[full].write(word);
-    }
+    pack_row_scalar(&row_black[full * 64..], &mut out_words[full..]);
 }
 
 /// Counts horizontal `1:1:3:1:1` finder candidates in one bit-packed row, matching

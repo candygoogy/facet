@@ -4,32 +4,18 @@
 
 use std::sync::Arc;
 
+use crate::common::{control_rect, rect, solid_bitmap};
 use snip_draw::frame::{Background, Frame};
 use snip_draw::spotlight::{Light, Spotlight};
 use snip_draw::{Blur, BlurLook, Document, Object, Redaction, Tool, default_style};
 use snip_geometry::frame::wallpaper::{Position, Wallpaper};
 use snip_geometry::frame::{Layout, Ratio, Shape};
-use snip_geometry::{Bitmap, Point, Rect, RectF, Region, Size, dip_to_px};
+use snip_geometry::{Bitmap, Point, RectF, Region, Size, dip_to_px};
 use snip_render::frame::{Picture, Prepared, compose, preview};
 use snip_render::{
     Backend, ControlId, FlyoutKind, FrameItem, FramePanel, FrameSlider, RecordAction, Renderer,
     SpotItem, SpotPanel, TextTools, ToolbarKind, command_row, flatten, flyout, markup_toolbar,
 };
-
-fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
-    Rect {
-        left,
-        top,
-        right,
-        bottom,
-    }
-}
-
-fn solid_bitmap(size: Size, bgra: [u8; 4]) -> Bitmap {
-    let mut b = Bitmap::new(size);
-    b.bgra.as_chunks_mut::<4>().0.fill(bgra);
-    b
-}
 
 fn wallpaper_bg(size: Size, bgra: [u8; 4], blur: u8) -> Background {
     let area = rect(0, 0, size.w as i32, size.h as i32);
@@ -546,12 +532,7 @@ fn frame_and_spotlight_flyouts_100_to_225_percent() {
             let row = command_row(&bar, w);
 
             // Frame flyout across all 5 looks (including expanded custom RGB on look=2, swatch=5).
-            let frame_anchor = row
-                .controls
-                .iter()
-                .find(|c| c.id == ControlId::Frame)
-                .unwrap()
-                .rect;
+            let frame_anchor = control_rect(&row, ControlId::Frame);
             for look in 0..5 {
                 let model = FramePanel {
                     on: true,
@@ -601,12 +582,7 @@ fn frame_and_spotlight_flyouts_100_to_225_percent() {
             }
 
             // Spotlight flyout at every scale from 100 to 225%.
-            let spot_anchor = row
-                .controls
-                .iter()
-                .find(|c| c.id == ControlId::Spotlight)
-                .unwrap()
-                .rect;
+            let spot_anchor = control_rect(&row, ControlId::Spotlight);
             let spot_panel = SpotPanel {
                 label: "Button",
                 size: Size { w: 120, h: 40 },

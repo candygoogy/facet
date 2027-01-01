@@ -288,20 +288,27 @@ pub fn paint_drop_frame(
     }
 
     // 2. 2 px marching dashed outline (6 DIP dash, 4 DIP gap, clockwise).
-    paint_rect_dashes(origin, (x, y, w, h), phase, accent, window);
+    paint_rect_dashes(
+        origin,
+        (x, y, w, h),
+        (DROP_STROKE, DROP_DASH, DROP_DASH_PERIOD),
+        phase,
+        accent,
+        window,
+    );
 
     // 3. Four corner L-arms: 18 DIP arms, 4 px thick, rounded caps.
     paint_corner_arms(origin, (x, y, w, h), accent, window);
 }
 
-fn paint_rect_dashes(
+pub(crate) fn paint_rect_dashes(
     origin: Point<Pixels>,
     (rx, ry, w, h): (f32, f32, f32, f32),
+    (t, dash, period): (f32, f32, u8),
     phase: u8,
     colour: Hsla,
     window: &mut Window,
 ) {
-    let t = DROP_STROKE;
     let perimeter = 2.0 * (w + h);
     let piece = |from: f32, to: f32| -> Bounds<Pixels> {
         let (x, y, pw, ph) = if from < w {
@@ -316,9 +323,9 @@ fn paint_rect_dashes(
         Bounds::new(origin + point(px(rx + x), px(ry + y)), size(px(pw), px(ph)))
     };
     let corners = [w, w + h, 2.0 * w + h, perimeter];
-    let mut start = f32::from(phase) - f32::from(DROP_DASH_PERIOD);
+    let mut start = f32::from(phase) - f32::from(period);
     while start < perimeter {
-        let (mut a, b) = (start.max(0.0), (start + DROP_DASH).min(perimeter));
+        let (mut a, b) = (start.max(0.0), (start + dash).min(perimeter));
         while a < b {
             let corner = corners
                 .iter()
@@ -329,7 +336,7 @@ fn paint_rect_dashes(
             window.paint_quad(fill(piece(a, end), colour));
             a = end;
         }
-        start += f32::from(DROP_DASH_PERIOD);
+        start += f32::from(period);
     }
 }
 

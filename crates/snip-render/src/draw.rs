@@ -551,12 +551,7 @@ fn moved_blurs(
         let of = Averaged {
             picture: b.image.bitmap.clone(),
             at: b.origin,
-            covers: Rect {
-                left: placed.left - past,
-                top: placed.top - past,
-                right: placed.right + past,
-                bottom: placed.bottom + past,
-            },
+            covers: placed.grow(past),
             marks: Some(marks.finish()),
         };
         let Some(cells) = cells_around(&of, blur, s.input) else {
@@ -983,12 +978,7 @@ pub fn paint_selection_frame(
                 right: s.a.x.max(s.b.x),
                 bottom: s.a.y.max(s.b.y),
             });
-            let frame = RectF {
-                left: r.left - g,
-                top: r.top - g,
-                right: r.right + g,
-                bottom: r.bottom + g,
-            };
+            let frame = r.grow(g);
             if s.angle == 0.0 {
                 p.stroke_rect(frame, 1.0, accent);
             } else {
@@ -1590,12 +1580,7 @@ mod tests {
                     right: sz.w as i32,
                     bottom: sz.h as i32,
                 },
-                RectF {
-                    left: 0.0,
-                    top: 0.0,
-                    right: sz.w as f32,
-                    bottom: sz.h as f32,
-                },
+                RectF::from(sz),
             );
             paint_document(
                 &mut p,

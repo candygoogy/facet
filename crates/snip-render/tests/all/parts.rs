@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::panic, reason = "a test fails by panicking")]
 
-use crate::common::{paint_offscreen, rect};
+use crate::common::{control_rect, paint_offscreen, rect};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -549,13 +549,7 @@ fn the_picker_bars_live_colour_repaints_only_its_value() {
     let none = picker_with_live([0; 4]);
     let red = picker_with_live([0x30, 0x3b, 0xff, 0xff]);
     let blue = picker_with_live([0xff, 0x80, 0x10, 0xff]);
-    let value = none
-        .bar
-        .controls
-        .iter()
-        .find(|c| c.id == ControlId::HexValue)
-        .unwrap()
-        .rect;
+    let value = control_rect(&none.bar, ControlId::HexValue);
     // 4 DIPs of room at 125 %.
     let room = Rect {
         left: value.left - 5,
@@ -1739,12 +1733,7 @@ fn start_bar_record_morph_paints_identically_by_parts_and_keeps_shared_controls_
         _ => false,
     };
 
-    let sound = to
-        .controls
-        .iter()
-        .find(|c| c.id == ControlId::RecSystemSound)
-        .unwrap()
-        .rect;
+    let sound = control_rect(&to, ControlId::RecSystemSound);
     for y in sound.top + 4..sound.bottom - 4 {
         for x in sound.left + 4..sound.right - 4 {
             let (ux, uy) = (x as u32, y as u32);
@@ -1761,12 +1750,7 @@ fn start_bar_record_morph_paints_identically_by_parts_and_keeps_shared_controls_
             );
         }
     }
-    let stop = to
-        .controls
-        .iter()
-        .find(|c| c.id == ControlId::RecStop)
-        .unwrap()
-        .rect;
+    let stop = control_rect(&to, ControlId::RecStop);
     // Sample the accent fill just inside the Start/Stop button's top-right fill interior
     // (away from the centred glyph and label).
     let (fill_x, fill_y) = ((stop.right - 8) as u32, (stop.top + 8) as u32);

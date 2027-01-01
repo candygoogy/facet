@@ -554,24 +554,7 @@ pub(crate) fn tolerance_at(scale: f32) -> f32 {
 
 /// The smallest rectangle around `points`, grown by `by`.
 fn around(points: &[PointF], by: f32) -> RectF {
-    let mut r = RectF {
-        left: f32::MAX,
-        top: f32::MAX,
-        right: f32::MIN,
-        bottom: f32::MIN,
-    };
-    for q in points {
-        r.left = r.left.min(q.x);
-        r.top = r.top.min(q.y);
-        r.right = r.right.max(q.x);
-        r.bottom = r.bottom.max(q.y);
-    }
-    RectF {
-        left: r.left - by,
-        top: r.top - by,
-        right: r.right + by,
-        bottom: r.bottom + by,
-    }
+    super::points_bounds(points).grow(by)
 }
 
 #[cfg(test)]

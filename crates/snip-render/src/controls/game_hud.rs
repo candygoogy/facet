@@ -20,12 +20,14 @@ use super::motion::landed_left;
 use super::paint::{
     BAR_RADIUS_DIP, SHADOW_REACH_DIP, fade, glyph, keycap_style, paint_keycap, shadow_layers, theme,
 };
+use super::record_bar::{PAUSED_MARK, paint_record_dot};
 use super::toast::{
-    HEIGHT_DIP as TOAST_HEIGHT_DIP, TOAST_ENTER_FADE, TOAST_ENTER_MOTION, TOAST_ENTER_MOVE,
-    TOAST_LEAVE, ToastKind,
+    HEIGHT_DIP as TOAST_HEIGHT_DIP, STATUS_CHECK, STATUS_CIRCLE, STATUS_EXCLAMATION, STATUS_INFO,
+    TEXT_SIZE_DIP, TOAST_ENTER_FADE, TOAST_ENTER_MOTION, TOAST_ENTER_MOVE, TOAST_LEAVE,
+    Theme as StatusPalette, ToastKind, text_style, toast_theme,
 };
 use crate::easing::{decelerate, glide};
-use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT, measure_width};
+use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, measure_width};
 
 /// Distance from the recorded monitor's top and right edges, in DIPs (matches `Toast`).
 pub const GAME_HUD_INSET_DIP: f32 = 16.0;
@@ -54,23 +56,11 @@ const CAPS_GAP_DIP: f32 = 10.0;
 const PAD_RIGHT_CAPS_DIP: f32 = 12.0;
 /// Distance from an expanded pill's left edge to the centre of its dot / status icon.
 const EXPANDED_ICON_CENTER_DIP: f32 = PAD_LEFT_DIP + ICON_DIP / 2.0;
-/// Body text size, in DIPs (matches `Toast`).
-const TEXT_SIZE_DIP: f32 = 14.0;
 /// Optical vertical lift for DirectWrite Body text, in DIPs (matches `record_bar.rs` / `paint.rs`).
 const TEXT_RAISE_DIP: f32 = 1.0;
 
 /// Recording dot and pause mark geometry, matching `record_bar.rs`.
-const DOT_DIP: f32 = 8.0;
-const HALO_DIP: f32 = 3.0;
-const HALO_ALPHA: f32 = 0.22;
-const PAUSED_MARK: char = '\u{F8AE}';
 const PAUSED_MARK_DIP: f32 = 12.0;
-
-/// InfoBar status icon glyphs, matching `toast.rs`.
-const STATUS_CIRCLE: &str = "\u{F136}";
-const STATUS_CHECK: &str = "\u{F13E}";
-const STATUS_INFO: &str = "\u{F13F}";
-const STATUS_EXCLAMATION: &str = "\u{F13C}";
 
 /// Rich translucent Fluent surface fills without DWM blur (`[b, g, r, a]`, straight alpha).
 const SURFACE_DARK: [u8; 4] = [0x2c, 0x2c, 0x2c, 0xeb];
@@ -79,31 +69,6 @@ const SURFACE_LIGHT: [u8; 4] = [0xfc, 0xfc, 0xfc, 0xf0];
 /// the outer 1 px stroke so the surface catches light like native Windows 11 Flyouts).
 const TOP_RIM_DARK: [u8; 4] = [0xff, 0xff, 0xff, 0x24];
 const TOP_RIM_LIGHT: [u8; 4] = [0xff, 0xff, 0xff, 0xd8];
-
-/// Text and InfoBar status colours matching `toast.rs` (`[b, g, r, a]`).
-struct StatusPalette {
-    text: [u8; 4],
-    success: [u8; 4],
-    note: [u8; 4],
-    caution: [u8; 4],
-    on_status: [u8; 4],
-}
-
-const STATUS_DARK: StatusPalette = StatusPalette {
-    text: [0xff, 0xff, 0xff, 0xff],
-    success: [0x5f, 0xcb, 0x6c, 0xff],
-    note: [0xff, 0xcd, 0x60, 0xff],
-    caution: [0x00, 0xe1, 0xfc, 0xff],
-    on_status: [0x00, 0x00, 0x00, 0xff],
-};
-
-const STATUS_LIGHT: StatusPalette = StatusPalette {
-    text: [0x00, 0x00, 0x00, 0xe4],
-    success: [0x0f, 0x7b, 0x0f, 0xff],
-    note: [0xb8, 0x5f, 0x00, 0xff],
-    caution: [0x00, 0x5d, 0x9d, 0xff],
-    on_status: [0xff, 0xff, 0xff, 0xff],
-};
 
 /// Shared motion durations from `snip_geometry::design::motion` and `toast.rs`.
 const ENTER_DURATION: Duration = if TOAST_ENTER_MOVE.as_nanos() > TOAST_ENTER_FADE.as_nanos() {
@@ -1300,12 +1265,7 @@ pub fn paint_game_hud_with(
     }
 
     let size = metrics.window_size();
-    let window_bounds = RectF {
-        left: 0.0,
-        top: 0.0,
-        right: size.w as f32,
-        bottom: size.h as f32,
-    };
+    let window_bounds = RectF::from(size);
     let dy = frame.offset_y.round();
 
     let draw_translated = |p: &mut Painter<'_>| {
@@ -1341,19 +1301,7 @@ fn paint_pill(
     let scale = metrics.scale_percent;
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
     let t = theme(dark);
-    // A contrast theme: everything in WindowText on Window, status glyphs in Window.
-    let contrast = t.contrast.map(|c| StatusPalette {
-        text: c.text,
-        success: c.text,
-        note: c.text,
-        caution: c.text,
-        on_status: c.window,
-    });
-    let palette = match &contrast {
-        Some(c) => c,
-        None if dark => &STATUS_DARK,
-        None => &STATUS_LIGHT,
-    };
+    let palette = &toast_theme(dark, t.contrast);
 
     let pill = RectF {
         left: frame.pill_rect.left.round(),
@@ -1543,11 +1491,7 @@ fn paint_icon_slot(
         let pause_a = dot_base * pause_blend;
 
         if dot_a > 0.0 {
-            let centre = PointF { x: cx, y: cy };
-            let halo = px(DOT_DIP / 2.0 + HALO_DIP);
-            p.fill_ellipse(centre, halo, halo, fade(t.critical, dot_a * HALO_ALPHA));
-            let d = px(DOT_DIP / 2.0);
-            p.fill_ellipse(centre, d, d, fade(t.critical, dot_a));
+            paint_record_dot(p, PointF { x: cx, y: cy }, scale, t.critical, dot_a);
         }
 
         if pause_a > 0.0 {
@@ -1727,16 +1671,6 @@ fn outcome_rest_frame(
         outcome_content_alpha: 1.0,
         outcome: Some(outcome),
         morphing: false,
-    }
-}
-
-/// Body text style at `scale_percent` (`UI_FONT`, `14 DIP` regular, matching `toast.rs`).
-fn text_style(scale_percent: u32) -> TextStyle {
-    TextStyle {
-        family: UI_FONT,
-        size: dip_to_px(TEXT_SIZE_DIP, scale_percent) as f32,
-        weight: 400,
-        align: TextAlign::Start,
     }
 }
 

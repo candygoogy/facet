@@ -404,16 +404,7 @@ pub(crate) fn to_picture(mut w: Word, tile: &Tile) -> Word {
 
 /// True when `a` and `b` are one word seen twice.
 fn same_word(a: &Word, b: &Word) -> bool {
-    if a.text != b.text {
-        return false;
-    }
-    let w = a.rect.right.min(b.rect.right) - a.rect.left.max(b.rect.left);
-    let h = a.rect.bottom.min(b.rect.bottom) - a.rect.top.max(b.rect.top);
-    if w <= 0.0 || h <= 0.0 {
-        return false;
-    }
-    let area = |r: &RectF| (r.right - r.left) * (r.bottom - r.top);
-    w * h > area(&a.rect).min(area(&b.rect)) / 2.0
+    a.text == b.text && crate::bands::same_place(&a.rect, &b.rect)
 }
 
 #[cfg(test)]

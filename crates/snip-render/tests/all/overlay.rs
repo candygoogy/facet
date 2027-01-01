@@ -18,7 +18,7 @@ use snip_render::{
     selection_strip, vignette_alpha,
 };
 
-use crate::common::{default_accent, paint_offscreen, rect, write_readme_still};
+use crate::common::{control_rect, default_accent, paint_offscreen, rect, write_readme_still};
 
 const MONITOR: Rect = Rect {
     left: 0,
@@ -568,7 +568,7 @@ fn key_tips_stand_under_their_controls() {
             ("X", ControlId::Close),
         ]
     );
-    let rect_of = |id| bar.controls.iter().find(|c| c.id == id).unwrap().rect;
+    let rect_of = |id| control_rect(&bar, id);
     for t in &tips.tips {
         let under = match t.id {
             ControlId::Video => rect_of(ControlId::Photo).union(&rect_of(ControlId::Video)),
@@ -1965,157 +1965,6 @@ fn the_check_cross_fades_with_copy_s_glyph() {
     // Between the two, the copy button shows neither glyph for an instant.
     let glyph = crate::common::copy_glyph_box(&bar, ControlId::HexValue);
     assert!(crate::common::glyph_contrast(&gap, glyph) < 1.1);
-}
-
-/// Writes preview pictures to the folder `SNIP_TOAST_PREVIEWS` at 150 %, on the synthetic
-/// desktop: per theme, the extractor's and Scan text's toasts at rest, and the extractor's
-/// at 25, 75 and 250 ms into its entrance and 85 ms into its leave. Run by hand with
-/// `--run-ignored only`.
-#[test]
-#[ignore = "writes preview pictures for a person to look at"]
-fn toast_previews() {
-    let Some(dir) = std::env::var_os("SNIP_TOAST_PREVIEWS").map(std::path::PathBuf::from) else {
-        return;
-    };
-    std::fs::create_dir_all(&dir).unwrap();
-    for (dark, theme) in [(false, "light"), (true, "dark")] {
-        with_extractor(
-            dark,
-            |_| snip_render::ExtractorView::default(),
-            |r, image, view| {
-                let rest = extractor_toast(r, view.bar, 1000).unwrap();
-                let area = toast_picture_area(view.bar.rect, rest.rest);
-                let shot = |t: u64| {
-                    let v = with_toast(view, extractor_toast(r, view.bar, t));
-                    paint(r, MONITOR, |p| paint_overlay(p, image, &v))
-                        .crop(area)
-                        .unwrap()
-                };
-                let name = format!("extractor-no-text-{theme}.png");
-                snip_render::write_picture(&dir.join(name), &shot(1000)).unwrap();
-                for (i, t) in [25, 75, 250, 3250 + 85].into_iter().enumerate() {
-                    let name = format!("motion-{}-{theme}.png", i + 1);
-                    snip_render::write_picture(&dir.join(name), &shot(t)).unwrap();
-                }
-            },
-        );
-        let toolbar = with_toolbar(dark, SCAN_FROM, SCAN_TO, |r, image, view, sel| {
-            let strip = view.strip.unwrap();
-            let toast = toolbar_toast(r, strip, sel, 1000).unwrap();
-            let v = with_toast(view, Some(toast));
-            paint(r, WIDE, |p| paint_overlay(p, image, &v))
-                .crop(toast_picture_area(strip.rect, toast.rest))
-                .unwrap()
-        });
-        let name = format!("overlay-scan-text-{theme}.png");
-        snip_render::write_picture(&dir.join(name), &toolbar).unwrap();
-        let notice = with_no_windows(dark, 150, true, |r, image, view| {
-            let notice = notice_at(r, view.bar, MONITOR, 150, 60_000);
-            let v = OverlayView {
-                markup: MarkupView {
-                    notice: Some(notice),
-                    ..MarkupView::default()
-                },
-                ..with_toast(view, None)
-            };
-            paint(r, MONITOR, |p| paint_overlay(p, image, &v))
-                .crop(toast_picture_area(view.bar.rect, notice.rest))
-                .unwrap()
-        });
-        let name = format!("no-windows-{theme}.png");
-        snip_render::write_picture(&dir.join(name), &notice).unwrap();
-    }
-    // A flyout opening while a toast is up takes its place: Scan text's toast at rest,
-    // Quick redact's options 100 ms into their opening with the toast fading out, then open
-    // with the toast gone. The selection high on the monitor, so the flyout opens under
-    // the toolbar, where the toast is.
-    let (from, to) = (Point { x: 500, y: 20 }, Point { x: 1300, y: 120 });
-    with_toolbar(true, from, to, |r, image, view, sel| {
-        let strip = view.strip.unwrap();
-        let options = strip
-            .controls
-            .iter()
-            .find(|c| c.id == ControlId::RedactOptions)
-            .unwrap()
-            .rect;
-        let f = snip_render::flyout(
-            snip_render::FlyoutKind::Redact {
-                emails: true,
-                phones: true,
-            },
-            options,
-            WIDE,
-            150,
-            &snip_draw::default_style(),
-        );
-        assert!(
-            f.rect
-                .intersect(&toolbar_toast(r, strip, sel, 1000).unwrap().rest)
-                .is_some()
-        );
-        let rest = toolbar_toast(r, strip, sel, 1000).unwrap();
-        let dismissed = |t: u64| {
-            snip_render::bar_toast(
-                rest.anchor,
-                rest.message,
-                snip_render::measure_toast_text(r, rest.message.text, 150).unwrap(),
-                WIDE,
-                150,
-                std::time::Duration::from_millis(t),
-                Some(std::time::Duration::from_millis(1000)),
-                true,
-            )
-        };
-        let area = {
-            let all = rest.area().union(&grow(f.rect, 48)).union(&strip.rect);
-            Rect {
-                left: (all.left - 24).max(0),
-                top: (all.top - 24).max(0),
-                right: (all.right + 24).min(WIDE.right),
-                bottom: (all.bottom + 24).min(WIDE.bottom),
-            }
-        };
-        let frames = [
-            (Some(rest), None, None),
-            (
-                dismissed(1100),
-                Some(&f),
-                snip_render::flyout_opening(std::time::Duration::from_millis(100), true),
-            ),
-            (dismissed(1200), Some(&f), None),
-        ];
-        assert!(frames[2].0.is_none(), "gone 167 ms after the flyout opened");
-        for (i, (toast, flyout, reveal)) in frames.into_iter().enumerate() {
-            let motion = Motion {
-                flyout_reveal: reveal,
-                ..Motion::SETTLED
-            };
-            let v = OverlayView {
-                motion: &motion,
-                markup: MarkupView {
-                    toast,
-                    flyout,
-                    ..MarkupView::default()
-                },
-                ..with_toast(view, None)
-            };
-            let shot = paint(r, WIDE, |p| paint_overlay(p, image, &v))
-                .crop(area)
-                .unwrap();
-            let name = format!("flyout-dismiss-{}-dark.png", i + 1);
-            snip_render::write_picture(&dir.join(name), &shot).unwrap();
-        }
-    });
-}
-
-/// `r` grown by `by` pixels on every side.
-fn grow(r: Rect, by: i32) -> Rect {
-    Rect {
-        left: r.left - by,
-        top: r.top - by,
-        right: r.right + by,
-        bottom: r.bottom + by,
-    }
 }
 
 #[test]

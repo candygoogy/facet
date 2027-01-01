@@ -36,7 +36,6 @@ use snip_geometry::design::motion;
 use snip_geometry::{Point, PointF, Rect, RectF, Size, dip_to_px};
 use snip_win::WinError;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::D2D1_BRUSH_PROPERTIES;
 use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, IDCompositionAnimation,
@@ -2038,13 +2037,11 @@ impl PinChrome {
         let (text_px, pad) = self.hint_metrics.get();
         let room = hint_room(bounds, self.around().window, pad);
         let t = hint_beside(text, text_px, pointer, room, self.scale.get());
-        // SAFETY: plain values into a live visual.
-        unsafe {
-            self.hint
-                .visual
-                .SetOffsetX2((t.rect.left - pad) as f32)
-                .and_then(|()| self.hint.visual.SetOffsetY2((t.rect.top - pad) as f32))
-        }
+        move_to(
+            &self.hint.visual,
+            (t.rect.left - pad) as f32,
+            (t.rect.top - pad) as f32,
+        )
         .map_err(win("render: pin hint"))?;
         let animate = self.look.get().animate;
         self.hint
@@ -2073,14 +2070,11 @@ impl PinChrome {
         let art_at = badge_at(small, scale);
         let (x, y) = ((art_at + shift.x) as f32, (art_at + shift.y) as f32);
         let run = || -> windows::core::Result<()> {
+            move_to(&self.frame_origin, ox, oy)?;
+            move_to(&self.badge_place, x, y)?;
+            move_to(&self.depth_place, x, y)?;
             // SAFETY: plain values into a live visual of one device.
             unsafe {
-                self.frame_origin.SetOffsetX2(ox)?;
-                self.frame_origin.SetOffsetY2(oy)?;
-                self.badge_place.SetOffsetX2(x)?;
-                self.badge_place.SetOffsetY2(y)?;
-                self.depth_place.SetOffsetX2(x)?;
-                self.depth_place.SetOffsetY2(y)?;
                 self.badge_scale.SetCenterX2(half)?;
                 self.badge_scale.SetCenterY2(half)?;
                 self.size_scale.SetCenterX2(half)?;
@@ -2120,12 +2114,7 @@ impl PinChrome {
                         matrix.M22 = part.scale.1;
                         matrix.M31 = part.offset.0;
                         matrix.M32 = part.offset.1;
-                        let clip = D2D_RECT_F {
-                            left: part.clip.left,
-                            top: part.clip.top,
-                            right: part.clip.right,
-                            bottom: part.clip.bottom,
-                        };
+                        let clip = crate::painter::rect(part.clip);
                         // SAFETY: plain values into a live visual and its transform, of one
                         // device. The clip is in the visual's own pixels: its transform moves it
                         // with the content.
@@ -2140,11 +2129,11 @@ impl PinChrome {
             // Each look has room for the rest look's shadow round it ([`PinChrome::paint_button`]).
             let pad = LABEL_SHADOW_PX as f32;
             for v in &self.looks {
-                // SAFETY: plain values into a live visual of one device.
-                unsafe {
-                    v.SetOffsetX2(ox + button.left as f32 - pad)?;
-                    v.SetOffsetY2(oy + button.top as f32 - pad)?;
-                }
+                move_to(
+                    v,
+                    ox + button.left as f32 - pad,
+                    oy + button.top as f32 - pad,
+                )?;
             }
             Ok(())
         };
@@ -2159,14 +2148,8 @@ impl PinChrome {
             monitor,
             (self.scale.get(), self.small.get()),
         );
-        // SAFETY: plain values into a live visual.
-        unsafe {
-            self.label
-                .visual
-                .SetOffsetX2(at.x as f32)
-                .and_then(|()| self.label.visual.SetOffsetY2(at.y as f32))
-        }
-        .map_err(win("render: pin chrome label"))
+        move_to(&self.label.visual, at.x as f32, at.y as f32)
+            .map_err(win("render: pin chrome label"))
     }
 
     /// A surface of `size` pixels for `visual`, painted by `paint`.
@@ -2177,12 +2160,9 @@ impl PinChrome {
         size: Size,
         paint: impl FnOnce(&mut Painter<'_>),
     ) -> Result<IDCompositionSurface, WinError> {
-        let size = Size {
-            w: size.w.max(1),
-            h: size.h.max(1),
-        };
+        let size = crate::renderer::at_least_one(size);
         let surface = self.new_surface(visual, size)?;
-        self.paint_into(renderer, visual, &surface, size, paint)?;
+        self.paint_into(renderer, visual, &surface, size, true, paint)?;
         Ok(surface)
     }
 
@@ -2210,47 +2190,13 @@ impl PinChrome {
         }
     }
 
-    /// [`PinChrome::paint_into`] without its commit: what is painted shows from the next one.
-    fn paint_into_uncommitted(
-        &self,
-        renderer: &Renderer,
-        visual: &IDCompositionVisual,
-        surface: &IDCompositionSurface,
-        size: Size,
-        paint: impl FnOnce(&mut Painter<'_>),
-    ) -> Result<(), WinError> {
-        #[cfg(any(test, feature = "test-support"))]
-        self.arts.set(self.arts.get() + 1);
-        let ctx = renderer.context()?;
-        let mut target = renderer.surface_target(
-            ctx,
-            size,
-            SurfaceLayer {
-                device: self.device.clone(),
-                visual: visual.clone(),
-                surface: surface.clone(),
-                opaque: false,
-                drawing: None,
-                area: None,
-                origin: None,
-                trim: None,
-                #[cfg(any(test, feature = "test-support"))]
-                commit_tracker: None,
-                _targets: self.targets.clone(),
-            },
-        )?;
-        let mut p = target.begin()?;
-        p.clear([0, 0, 0, 0]);
-        paint(&mut p);
-        p.finish()
-    }
-
     fn paint_into(
         &self,
         renderer: &Renderer,
         visual: &IDCompositionVisual,
         surface: &IDCompositionSurface,
         size: Size,
+        commit: bool,
         paint: impl FnOnce(&mut Painter<'_>),
     ) -> Result<(), WinError> {
         #[cfg(any(test, feature = "test-support"))]
@@ -2277,7 +2223,10 @@ impl PinChrome {
         p.clear([0, 0, 0, 0]);
         paint(&mut p);
         p.finish()?;
-        target.present()
+        if commit {
+            target.present()?;
+        }
+        Ok(())
     }
 
     /// `nine`'s picture, `art`'s, painted by `paint` into a new surface its eight parts
@@ -2290,21 +2239,16 @@ impl PinChrome {
         paint: impl FnOnce(&mut Painter<'_>),
     ) -> Result<(), WinError> {
         let side = art.size() as u32;
-        // SAFETY: plain calls on live objects of one device, on this thread.
-        let surface = unsafe {
-            let surface = self
-                .device
-                .CreateSurface(
-                    side,
-                    side,
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                    DXGI_ALPHA_MODE_PREMULTIPLIED,
-                )
-                .map_err(win("render: pin frame CreateSurface"))?;
-            let slices = frame_slices(art, Size::default());
-            for (part, slice) in nine.parts.iter().zip(slices) {
-                part.SetContent(&surface)
-                    .map_err(win("render: pin frame SetContent"))?;
+        let size = Size { w: side, h: side };
+        let surface = self.new_surface(&nine.parts[0], size)?;
+        let slices = frame_slices(art, Size::default());
+        for (i, (part, slice)) in nine.parts.iter().zip(slices).enumerate() {
+            // SAFETY: plain calls on live objects of one device, on this thread.
+            unsafe {
+                if i != 0 {
+                    part.SetContent(&surface)
+                        .map_err(win("render: pin frame SetContent"))?;
+                }
                 if slice.stretched {
                     part.SetBitmapInterpolationMode(
                         DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
@@ -2312,10 +2256,8 @@ impl PinChrome {
                     .map_err(win("render: pin frame"))?;
                 }
             }
-            surface
-        };
-        let size = Size { w: side, h: side };
-        self.paint_into(renderer, &nine.parts[0], &surface, size, paint)?;
+        }
+        self.paint_into(renderer, &nine.parts[0], &surface, size, true, paint)?;
         nine.art.set(Some(art));
         Ok(())
     }
@@ -2495,20 +2437,22 @@ impl PinChrome {
         // Not committed here: the label's text, place and fade show in the caller's commit,
         // with the zoom that changed them ([`PinChrome::label`]).
         if let Some(surface) = surface.filter(|_| reuse) {
-            return self.paint_into_uncommitted(
-                renderer,
-                &self.label.visual,
-                &surface,
-                size,
-                paint,
-            );
+            return self.paint_into(renderer, &self.label.visual, &surface, size, false, paint);
         }
         self.label_size.set(size);
         self.label_surface.replace(None);
         let surface = self.new_surface(&self.label.visual, size)?;
-        self.paint_into_uncommitted(renderer, &self.label.visual, &surface, size, paint)?;
+        self.paint_into(renderer, &self.label.visual, &surface, size, false, paint)?;
         self.label_surface.replace(Some(surface));
         Ok(())
+    }
+}
+
+fn move_to(visual: &IDCompositionVisual, x: f32, y: f32) -> windows::core::Result<()> {
+    // SAFETY: plain values into a live visual.
+    unsafe {
+        visual.SetOffsetX2(x)?;
+        visual.SetOffsetY2(y)
     }
 }
 
