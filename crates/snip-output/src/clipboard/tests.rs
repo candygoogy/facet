@@ -665,6 +665,23 @@ fn a_replaced_png_tells_its_encoder_to_stop() {
     assert_eq!(decode_png(&newer.bytes()).as_ref(), Some(&*b));
 }
 
+#[test]
+fn a_picture_that_never_comes_wakes_the_copy_waiting_for_it() {
+    let (sender, receiver) = picture_channel();
+    let (state, arrived) = &*receiver.0;
+    // Held until this thread waits, so the sender can't go before anyone listens.
+    let waiting = lock(state);
+    std::thread::scope(|s| {
+        s.spawn(move || drop(sender));
+        let (state, wait) = arrived
+            .wait_timeout(waiting, Duration::from_secs(20))
+            .unwrap();
+        assert!(!wait.timed_out(), "the copy waits for its whole time");
+        drop(state);
+    });
+    assert!(receiver.recv_timeout(Duration::ZERO).is_none());
+}
+
 /// A block whose rows were written straight (bottom-up, as a read back writes them) is
 /// the CF_DIBV5 a copy of the picture makes; its PNG waits for the picture to come.
 #[test]

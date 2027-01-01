@@ -3,19 +3,21 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicI64;
 
-/// A stream closed while handing over one last silent packet. A further
-/// read would find the device gone.
+/// A device with `left` silent packets ready. A `closing` one is closed while it hands
+/// over the first, and a further read would find it gone.
 #[implement(IAudioCaptureClient)]
-struct ClosingStream {
+struct SilentDevice {
+    left: AtomicU32,
+    closing: bool,
     stop: Arc<AtomicBool>,
 }
 
-impl windows::Win32::Media::Audio::IAudioCaptureClient_Impl for ClosingStream_Impl {
+impl windows::Win32::Media::Audio::IAudioCaptureClient_Impl for SilentDevice_Impl {
     fn GetNextPacketSize(&self) -> windows::core::Result<u32> {
         if self.stop.load(Ordering::Acquire) {
             return Err(AUDCLNT_E_DEVICE_INVALIDATED.into());
         }
-        Ok(1)
+        Ok(self.left.load(Ordering::Relaxed).min(1))
     }
 
     fn GetBuffer(
@@ -36,24 +38,34 @@ impl windows::Win32::Media::Audio::IAudioCaptureClient_Impl for ClosingStream_Im
     }
 
     fn ReleaseBuffer(&self, _frames: u32) -> windows::core::Result<()> {
-        self.stop.store(true, Ordering::Release);
+        self.left.fetch_sub(1, Ordering::Relaxed);
+        self.stop.store(self.closing, Ordering::Release);
         Ok(())
     }
 }
 
 #[test]
-fn closing_a_stream_finishes_the_current_packet_and_stops_before_the_next() {
-    let stop = Arc::new(AtomicBool::new(false));
-    let capture: IAudioCaptureClient = ClosingStream {
-        stop: Arc::clone(&stop),
+fn a_device_is_read_until_it_is_empty_or_closed() {
+    for (closing, packets) in [(false, 3), (true, 1)] {
+        let stop = Arc::new(AtomicBool::new(false));
+        let capture: IAudioCaptureClient = SilentDevice {
+            left: AtomicU32::new(3),
+            closing,
+            stop: Arc::clone(&stop),
+        }
+        .into();
+        let (tx, rx) = mpsc::channel();
+        let (_pool, recycle) = mpsc::channel();
+        let goes_on = drain(&capture, &tx, &recycle, &stop).unwrap();
+        assert_eq!(goes_on, !closing);
+        drop(tx);
+        let got: Vec<_> = rx.iter().collect();
+        assert_eq!(got.len(), packets, "closing: {closing}");
+        assert!(
+            got.iter()
+                .all(|m| matches!(m, Msg::Packet(p) if p.samples == [0.0, 0.0]))
+        );
     }
-    .into();
-    let (tx, rx) = mpsc::channel();
-    let (_pool, recycle) = mpsc::channel();
-    let more = drain(&capture, &tx, &recycle, &stop).unwrap();
-    assert!(!more);
-    assert!(matches!(rx.try_recv(), Ok(Msg::Packet(p)) if p.samples == [0.0, 0.0]));
-    assert!(rx.try_recv().is_err());
 }
 
 /// What the stub's microphone does when opened.

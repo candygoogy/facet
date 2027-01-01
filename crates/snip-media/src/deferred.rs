@@ -312,7 +312,8 @@ mod tests {
         std::fs::create_dir_all(dir).unwrap();
         let path = dir.join(format!("deferred-{}.bin", std::process::id()));
         let (s, handle) = Deferred::new();
-        write(&s, b"head....");
+        write(&s, b"head");
+        write(&s, b"....");
         assert_eq!(seek(&s, 4, STREAM_SEEK_SET), 4);
         write(&s, b"ABCD");
         assert_eq!(seek(&s, 0, STREAM_SEEK_END), 8);

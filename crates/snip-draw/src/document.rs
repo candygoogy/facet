@@ -644,6 +644,18 @@ mod tests {
     }
 
     #[test]
+    fn removing_one_object_of_a_group_leaves_the_others() {
+        let mut d = doc();
+        let group = d.add_many([dot(1.0, 1.0), dot(2.0, 1.0), dot(3.0, 1.0)]);
+        assert!(d.remove(group[1]));
+        assert_eq!(ids(&d), [group[0], group[2]]);
+        let left: Vec<_> = d.objects().map(|(_, o)| o.clone()).collect();
+        assert_eq!(left, [dot(1.0, 1.0), dot(3.0, 1.0)]);
+        // The next object is a new one too.
+        assert!(!group.contains(&d.add(dot(4.0, 1.0))));
+    }
+
+    #[test]
     fn replace_again_amends_the_last_replace() {
         let mut d = doc();
         let id = d.add(dot(1.0, 4.0));

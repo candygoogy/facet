@@ -45,6 +45,12 @@ fn the_worker_freezes_one_slide_and_refuses_bad_files() {
     .join()
     .unwrap();
     let frozen = rx.recv().unwrap().unwrap();
+    // A good picture, by a path that isn't known to stay on this PC.
+    let detour = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(path.file_name().unwrap());
+    assert!(detour.is_file());
+    assert_eq!(resolve(fixture(Some(detour))).err(), Some("check source"));
     std::fs::write(&path, b"broken").unwrap();
     assert_eq!(resolve(fixture(Some(path.clone()))).err(), Some("decode"));
     std::fs::remove_file(&path).unwrap();

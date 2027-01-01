@@ -381,6 +381,31 @@ fn only_upright_outputs_can_use_a_duplication_frame_as_is() {
     assert!(!upright(DXGI_MODE_ROTATION_ROTATE270));
 }
 
+/// Only a screen that was taken away for a moment gets a second try.
+#[test]
+fn a_screen_taken_away_is_told_from_other_failures() {
+    let sorted = |code| {
+        capture_error(
+            "DuplicateOutput1",
+            &windows::core::Error::from_hresult(code),
+        )
+    };
+    for code in [
+        DXGI_ERROR_ACCESS_LOST,
+        DXGI_ERROR_ACCESS_DENIED,
+        DXGI_ERROR_SESSION_DISCONNECTED,
+        E_ACCESSDENIED,
+    ] {
+        assert_eq!(sorted(code), CaptureError::AccessLost, "{code:?}");
+    }
+    assert_eq!(sorted(DXGI_ERROR_UNSUPPORTED), CaptureError::Unsupported);
+    let removed = WinError::new("DuplicateOutput1", DXGI_ERROR_DEVICE_REMOVED.0);
+    assert_eq!(
+        sorted(DXGI_ERROR_DEVICE_REMOVED),
+        CaptureError::Win(removed)
+    );
+}
+
 #[test]
 fn an_empty_pool_waits_but_device_loss_ends_the_frame_wait() {
     use windows::core::Error;

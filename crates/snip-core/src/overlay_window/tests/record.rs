@@ -588,6 +588,35 @@ fn video_leaves_hidden_photo_ink_untouched_and_clears_orphan_selections() {
 }
 
 #[test]
+fn a_selection_over_a_full_screen_game_is_recorded_without_a_countdown() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground = || GAME;
+        state.full_screen_check = || Some(GAME);
+    }
+    overlay.set_video(true, true);
+    overlay.set_record_countdown(true);
+    overlay.set_full_screen_open_check(Some((GAME, true)));
+    overlay.set_full_screen_app(Some(Some(bounds)));
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
+    settle_frames(&mut overlay);
+    pointer_drag(&overlay, at(200, 200), at(700, 500));
+    settle_frames(&mut overlay);
+    let start = toolbar_button(&overlay, ControlId::RecStart);
+    click_at(&mut overlay, start);
+
+    assert!(!overlay.is_open());
+    assert!(matches!(
+        overlay.take_result(),
+        Some((OverlayResult::Record(_), _))
+    ));
+    assert!(overlay.take_record_quiet_game());
+    assert_eq!(overlay.take_record_countdown_override(), Some(false));
+}
+
+#[test]
 fn unified_overlay_win_shift_r_with_fullscreen_mode_skips_showing_overlay() {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, false);
