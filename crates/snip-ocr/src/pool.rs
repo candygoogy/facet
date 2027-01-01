@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use snip_geometry::Bitmap;
 use snip_text::Recognised;
-use windows::Graphics::Imaging::SoftwareBitmap;
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 
@@ -119,22 +118,11 @@ fn keep_apartment() {
     });
 }
 
-/// What a helper thread recognises for one [`Task`].
-pub(crate) enum TaskWork {
-    /// Already prepared with margin; helper returns words in the prepared bitmap's pixels.
-    Prepared(SoftwareBitmap),
-    /// Shared source bitmap + tile; helper prepares, recognises and strips the margin in parallel.
-    Shared {
-        bitmap: Arc<Bitmap>,
-        tile: Tile,
-        max_side: u32,
-    },
-}
-
 /// A band or tile to recognise and where its words go.
 pub(crate) struct Task {
-    /// The work for the helper.
-    pub(crate) work: TaskWork,
+    pub(crate) bitmap: Arc<Bitmap>,
+    pub(crate) tile: Tile,
+    pub(crate) max_side: u32,
     /// Gets the words.
     pub(crate) reply: Sender<Result<Recognised, OcrError>>,
 }
@@ -146,14 +134,8 @@ static HELPERS: Workers<Task> = Workers::new("snip-ocr-band");
 /// when the helper cannot start.
 pub(crate) fn send(index: usize, task: Task) -> Result<(), Task> {
     HELPERS.send(index, task, |task| {
-        let found = match task.work {
-            TaskWork::Prepared(ref bitmap) => crate::recognise::recognise_prepared(bitmap),
-            TaskWork::Shared {
-                ref bitmap,
-                ref tile,
-                max_side,
-            } => crate::recognise::recognise_tile_for_pool(bitmap, tile, max_side),
-        };
+        let found =
+            crate::recognise::recognise_tile_for_pool(&task.bitmap, &task.tile, task.max_side);
         // The asker may have stopped waiting, so a failed send is fine.
         let _ = task.reply.send(found);
     })

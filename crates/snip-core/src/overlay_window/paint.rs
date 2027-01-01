@@ -38,20 +38,6 @@ pub(super) const UNVEIL_WAIT: Duration = Duration::from_millis(4);
 /// card shows no later than that, maybe with the layer's old frame for a compositor frame.
 pub(super) const UNVEIL_TRIES: u32 = 3;
 
-/// Whether `SNIP_UNVEIL_SKIP`'s value (`None` when unset) opts into skipping `frame_drawn`
-/// on clean marks. Off by default so default behaviour preserves `84afcd0f`.
-fn unveil_skip_wanted(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| v == "1")
-}
-
-/// Opt-in env switch (`SNIP_UNVEIL_SKIP=1`, builds with test hooks only) to skip `frame_drawn` before unveiling when
-/// `Window::marks_clean` proved the previous front buffer is transparent `[0, 0, 0, 0]`, for
-/// screen A/B verification. Off by default.
-pub(super) fn unveil_skip_enabled() -> bool {
-    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SKIP.get_or_init(|| unveil_skip_wanted(snip_win::test_var_os!("SNIP_UNVEIL_SKIP").as_deref()))
-}
-
 /// Waits, for at most [`UNVEIL_WAIT`], until the graphics card has drawn the marks' frame
 /// that brings them ([`Window::veiled`]): a frame painted whole, its drawing alone
 /// ([`Target::mark_drawn`]); one of parts, all the work so far, as `Present1` copies its
@@ -775,11 +761,6 @@ impl State {
             // [`Stage::Before`] holds the entrance back for a shell surface to disappear.
             let unveiling = w.veiled && !exiting && s.stage != Stage::Before && shown_check(w.hwnd);
             any_unveiled |= unveiling;
-            // Opt-in screen A/B (`SNIP_UNVEIL_SKIP=1`): when `clear_marks()` already flushed
-            // a transparent `[0, 0, 0, 0]` front buffer to DWM on the previous exit, Frame 1
-            // can unveil right after `Present(0, 0)` without waiting in `frame_drawn`. Default
-            // is off, preserving the `frame_drawn` readiness wait from `84afcd0f`.
-            let skip_unveil_wait = unveiling && w.marks_clean && (self.unveil_skip)();
             // A frame whose key changed for the compositor's layers alone (the zone line and
             // the light's bands in flight) leaves the marks layer's pixels as they are, in its
             // frame already presented: it needs no frame signal, and its line and bands commit
@@ -1093,9 +1074,8 @@ impl State {
                         p.finish()?;
                         let marking = Instant::now();
                         // The frame that brings the marks waits for its drawing alone, not
-                        // for what its present queues ([`Target::mark_drawn`]), unless the
-                        // previous front buffer is already verified transparent.
-                        if unveiling && !skip_unveil_wait && matches!(changed, Changed::Whole) {
+                        // for what its present queues ([`Target::mark_drawn`]).
+                        if unveiling && matches!(changed, Changed::Whole) {
                             layer.target.mark_drawn();
                         }
                         // The frame that brings the marks: where its paint went, for the log.
@@ -1117,7 +1097,6 @@ impl State {
                         layer.shown_key = None;
                         marks_presented = Some(Instant::now());
                         presented_marks = true;
-                        w.marks_clean = false;
                         let on_game_output = window_on_game_output(origin, s.full_screen_game);
                         let immediate = use_immediate_present(
                             unveiling,
@@ -1394,23 +1373,18 @@ impl State {
             // waits again on its next turns, up to [`UNVEIL_TRIES`] in all. Counted with
             // the presents, and on its own ([`State::unveil_wait`]).
             if unveiling && (presented_marks || w.unveil_tries > 0 || w.marks.presented.is_some()) {
-                let (done, late, gave_up) = if skip_unveil_wait {
-                    (true, false, false)
-                } else {
-                    let waiting = Instant::now();
-                    let done = frame_drawn_now(&mut w.marks.target);
-                    let waited = waiting.elapsed();
-                    unveil_waited = waited;
-                    self.presenting = self.presenting.saturating_add(waited);
-                    self.unveil_wait = self.unveil_wait.saturating_add(waited);
-                    w.unveil_waited = w.unveil_waited.saturating_add(waited);
-                    let late = w.unveil_tries > 0;
-                    if !done {
-                        w.unveil_tries += 1;
-                    }
-                    let gave_up = w.unveil_tries >= UNVEIL_TRIES;
-                    (done, late, gave_up)
-                };
+                let waiting = Instant::now();
+                let done = frame_drawn_now(&mut w.marks.target);
+                let waited = waiting.elapsed();
+                unveil_waited = waited;
+                self.presenting = self.presenting.saturating_add(waited);
+                self.unveil_wait = self.unveil_wait.saturating_add(waited);
+                w.unveil_waited = w.unveil_waited.saturating_add(waited);
+                let late = w.unveil_tries > 0;
+                if !done {
+                    w.unveil_tries += 1;
+                }
+                let gave_up = w.unveil_tries >= UNVEIL_TRIES;
                 if done || gave_up {
                     if late || gave_up {
                         info!(
@@ -2795,15 +2769,5 @@ mod key_tests {
             Duration::ZERO,
         );
         assert_eq!(rem_idle, Duration::ZERO);
-    }
-
-    #[test]
-    fn unveil_skip_switch_is_opt_in() {
-        use std::ffi::OsStr;
-        assert!(!unveil_skip_wanted(None));
-        assert!(!unveil_skip_wanted(Some(OsStr::new(""))));
-        assert!(!unveil_skip_wanted(Some(OsStr::new("0"))));
-        assert!(!unveil_skip_wanted(Some(OsStr::new("true"))));
-        assert!(unveil_skip_wanted(Some(OsStr::new("1"))));
     }
 }

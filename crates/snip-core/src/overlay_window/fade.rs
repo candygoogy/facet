@@ -95,8 +95,7 @@ pub(super) fn clear_wait_gpu(target: &mut snip_render::Target) -> bool {
     target.wait_for_gpu(CLEAR_WAIT)
 }
 
-/// Calls `DwmFlush` after `clear_marks()` presents a transparent frame. Injected on
-/// [`State::dwm_flush`] so tests can deterministically exercise success and failure.
+/// Calls `DwmFlush` after `clear_marks()` presents a transparent frame.
 pub(super) fn dwm_flush_win32() -> bool {
     // SAFETY: plain call. On failure a window may only keep its last frame, which the
     // next show holds back anyway.
@@ -908,20 +907,16 @@ impl State {
     /// frame, when nothing else is under way; not when a new capture ends the fade early.
     fn clear_marks(&mut self) {
         let shown_check = self.shown_check;
-        let track_clean = (self.unveil_skip)();
         let mut cleared_any: Option<usize> = None;
-        let mut cleared = Vec::new();
         for (index, w) in self.windows.iter_mut().enumerate() {
             if w.marks.presented.is_none() || !shown_check(w.hwnd) {
                 continue;
             }
             let Ok(mut p) = w.marks.target.begin() else {
-                w.marks_clean = false;
                 continue;
             };
             p.clear([0, 0, 0, 0]);
             if p.finish().is_err() {
-                w.marks_clean = false;
                 continue;
             }
             #[cfg(test)]
@@ -933,29 +928,18 @@ impl State {
             #[cfg(not(test))]
             let present_result = w.marks.target.present();
             if present_result.is_err() {
-                w.marks_clean = false;
                 continue;
             }
             w.marks.presented = None;
             w.marks.shown_key = None;
             cleared_any = Some(index);
-            if track_clean {
-                cleared.push(index);
-            }
         }
         let Some(last) = cleared_any else {
             return;
         };
-        // One device: the last window's wait covers them all. Only mark `marks_clean` when
-        // the opt-in skip switch is enabled and both the GPU wait and DwmFlush succeed.
-        let clear_wait = self.clear_wait;
-        let gpu_done = clear_wait(&mut self.windows[last].marks.target);
-        let flushed = (self.dwm_flush)();
-        if track_clean && gpu_done && flushed {
-            for index in cleared {
-                self.windows[index].marks_clean = true;
-            }
-        }
+        // One device: the last window's wait covers them all.
+        (self.clear_wait)(&mut self.windows[last].marks.target);
+        (self.dwm_flush)();
     }
 
     /// Makes [`FADE_TIMER`] fire no earlier than [`FADE_MARGIN`] after `end`.

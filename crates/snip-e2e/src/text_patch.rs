@@ -204,8 +204,8 @@ impl TextPatch {
 }
 
 /// The layout for a primary monitor at `primary` (screen coordinates): the patch sits
-/// 120 pixels from the left and two thirds of the way down, clear of the spots `--menu`
-/// (200,200) and `--tooltip` (600,200) use and below the row of `--windows`.
+/// 120 pixels from the left and two thirds of the way down, clear of `--menu` at
+/// (200,200) and below the row of `--windows`.
 pub fn text_patch(primary: Rect) -> Result<TextPatch, DataTooLong> {
     let code = QrCode::encode_text(QR_URL, QrCodeEcc::Medium)?;
     let n = code.size();
@@ -290,10 +290,8 @@ mod tests {
         };
         assert!(!t.qr_dark.is_empty());
         assert!(t.qr_dark.iter().all(|m| inside(&code, m)));
-        // Clear of the menu and the tooltip, and below the `--windows` row (42 % to 62 %).
-        for spot in [Point { x: 200, y: 200 }, Point { x: 600, y: 200 }] {
-            assert!(!t.patch.contains(spot));
-        }
+        // Clear of the menu and below the `--windows` row (42 % to 62 %).
+        assert!(!t.patch.contains(Point { x: 200, y: 200 }));
         assert!(t.patch.top >= 1080 * 62 / 100);
         // Each line's cell (Segoe UI's cell is about 1.35 em high, a character at most about
         // 0.6 em wide) stays inside the patch, left of the QR code.

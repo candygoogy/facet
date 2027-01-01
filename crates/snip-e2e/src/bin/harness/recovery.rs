@@ -1,5 +1,5 @@
 //! An unresolved automatic save, a newer card and the real Quit question.
-//! Run alone. The same case is available in the portable build as `harness recovery`.
+//! Run alone.
 
 use std::fs;
 use std::time::{Duration, Instant};
@@ -26,30 +26,6 @@ use super::{
 
 const STAY: Duration = Duration::from_secs(1);
 const DIALOG: &str = "#32770";
-
-#[test]
-#[ignore = "desktop: two captures over the pattern and the Quit question; run alone when the user is away"]
-fn failed_save_card_and_quit() -> Result<(), String> {
-    snip_win::set_dpi_awareness().map_err(|e| e.to_string())?;
-    let facet =
-        std::env::var("FACET_EXE").map_err(|_| "set FACET_EXE to the e2e copy of facet.exe")?;
-    let dir = std::path::Path::new(&facet)
-        .parent()
-        .ok_or("missing e2e folder")?;
-    let args = super::parse_args_from(
-        [
-            "recovery".into(),
-            "--pattern".into(),
-            dir.join("pattern.exe").display().to_string(),
-            "--dir".into(),
-            dir.display().to_string(),
-            "--snip".into(),
-            facet,
-        ]
-        .into_iter(),
-    )?;
-    run(args).map(|_| ())
-}
 
 pub(super) fn run(mut args: Args) -> Result<bool, String> {
     let end = Instant::now() + Duration::from_secs(50);

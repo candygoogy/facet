@@ -586,7 +586,6 @@ fn default_unveil_waits_for_frame_drawn_even_after_clean_exit() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
     {
         let mut st = overlay.state.borrow_mut();
-        st.unveil_skip = || false;
         st.clear_wait = |_| true;
         st.dwm_flush = || true;
         st.frame_drawn = count_drawn;
@@ -595,10 +594,6 @@ fn default_unveil_waits_for_frame_drawn_even_after_clean_exit() {
     end_fades(&mut overlay);
     overlay.state.borrow_mut().finish_cancelled();
     end_fades(&mut overlay);
-    assert!(
-        !overlay.state.borrow().windows[0].marks_clean,
-        "default policy must not mark marks_clean"
-    );
 
     DRAWN_CALLS.set(0);
     show_grey(&mut overlay, &layout, Mode::Rectangle, true);
@@ -606,105 +601,6 @@ fn default_unveil_waits_for_frame_drawn_even_after_clean_exit() {
         DRAWN_CALLS.get(),
         1,
         "default unveil behaviour must preserve 84afcd0f and run frame_drawn even after a clean exit"
-    );
-    overlay.state.borrow_mut().close();
-    settle_frames(&mut overlay);
-}
-
-#[test]
-fn clean_marks_opt_in_unveil_handles_success_failed_clear_failed_flush_and_interrupted_exit() {
-    thread_local! {
-        static DRAWN_CALLS: Cell<usize> = const { Cell::new(0) };
-    }
-    fn count_drawn(_: &mut Target) -> bool {
-        DRAWN_CALLS.set(DRAWN_CALLS.get() + 1);
-        true
-    }
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
-    {
-        let mut st = overlay.state.borrow_mut();
-        st.unveil_skip = || true;
-        st.frame_drawn = count_drawn;
-    }
-
-    // 1) Opt-in + clear GPU wait ok + DwmFlush ok -> marks_clean = true, next show skips
-    // `frame_drawn` with 0 ms unveil wait and unveils marks to 1.0.
-    {
-        let mut st = overlay.state.borrow_mut();
-        st.clear_wait = |_| true;
-        st.dwm_flush = || true;
-    }
-    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
-    end_fades(&mut overlay);
-    overlay.state.borrow_mut().finish_cancelled();
-    end_fades(&mut overlay);
-    assert!(overlay.state.borrow().windows[0].marks_clean);
-
-    DRAWN_CALLS.set(0);
-    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
-    assert_eq!(DRAWN_CALLS.get(), 0, "opt-in clean marks skips frame_drawn");
-    assert_eq!(overlay.show_steps().unwrap().unveil_wait_ms, 0.0);
-    {
-        let st = overlay.state.borrow();
-        assert!(!st.windows[0].veiled);
-        assert!(!st.windows[0].marks_clean);
-        assert_eq!(st.windows[0].stack.marks_set(), MarksSet::Held(1.0));
-    }
-
-    // 2) Opt-in + failed clear GPU wait -> marks_clean stays false, next show calls frame_drawn.
-    {
-        let mut st = overlay.state.borrow_mut();
-        st.clear_wait = |_| false;
-        st.dwm_flush = || true;
-    }
-    end_fades(&mut overlay);
-    overlay.state.borrow_mut().finish_cancelled();
-    end_fades(&mut overlay);
-    assert!(!overlay.state.borrow().windows[0].marks_clean);
-
-    DRAWN_CALLS.set(0);
-    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
-    assert_eq!(
-        DRAWN_CALLS.get(),
-        1,
-        "failed clear GPU wait must fall back to frame_drawn"
-    );
-
-    // 3) Opt-in + failed DwmFlush -> marks_clean stays false, next show calls frame_drawn.
-    {
-        let mut st = overlay.state.borrow_mut();
-        st.clear_wait = |_| true;
-        st.dwm_flush = || false;
-    }
-    end_fades(&mut overlay);
-    overlay.state.borrow_mut().finish_cancelled();
-    end_fades(&mut overlay);
-    assert!(!overlay.state.borrow().windows[0].marks_clean);
-
-    DRAWN_CALLS.set(0);
-    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
-    assert_eq!(
-        DRAWN_CALLS.get(),
-        1,
-        "failed DwmFlush must fall back to frame_drawn"
-    );
-
-    // 4) Opt-in + interrupted exit (`close()`, no `clear_marks`) -> falls back to frame_drawn.
-    {
-        let mut st = overlay.state.borrow_mut();
-        st.clear_wait = |_| true;
-        st.dwm_flush = || true;
-    }
-    overlay.state.borrow_mut().close();
-    settle_frames(&mut overlay);
-    assert!(!overlay.state.borrow().windows[0].marks_clean);
-
-    DRAWN_CALLS.set(0);
-    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
-    assert_eq!(
-        DRAWN_CALLS.get(),
-        1,
-        "interrupted exit without clear_marks must fall back to frame_drawn"
     );
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);

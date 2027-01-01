@@ -885,22 +885,6 @@ mod tests {
         c.pixels().to_vec()
     }
 
-    fn write_png(path: &std::path::Path, w: u32, h: u32, bgra: &[u8]) {
-        let rgba: Vec<u8> = bgra
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|p| [p[2], p[1], p[0], p[3]])
-            .collect();
-        let file = std::fs::File::create(path).unwrap();
-        let mut e = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-        e.set_color(png::ColorType::Rgba);
-        e.set_depth(png::BitDepth::Eight);
-        e.write_header().unwrap().write_image_data(&rgba).unwrap();
-    }
-
-    /// The backdrop at 1920 x 1080, 100 %, written to `target/demo-backdrop.png` to look
-    /// at: opaque everywhere, its text drawn, its parts inside the monitor and apart.
     #[test]
     fn the_backdrop_paints_a_calm_desktop() {
         let m = Rect {
@@ -912,9 +896,6 @@ mod tests {
         let l = DemoLayout::new(m, 100);
         let px = picture(m, &l, 0.0);
         assert!(px.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
-        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
-        let _ = std::fs::create_dir_all(&out);
-        write_png(&out.join("demo-backdrop.png"), 1920, 1080, &px);
         // The paragraph's lines hold dark ink on the white window.
         let dark = |r: Rect| {
             let mut n = 0;
@@ -955,8 +936,7 @@ mod tests {
 
     /// The demo windows' caption glyphs are Windows 11's, at 100 and 150 %: minimise,
     /// maximise and close all drawn, and the maximise square's outer corners softer than the
-    /// middle of its edges (rounded, not Windows 10's sharp square). Each window's caption is
-    /// written to `target/demo-caption-<scale>.png` to look at.
+    /// middle of its edges (rounded, not Windows 10's sharp square).
     #[test]
     fn the_demo_windows_wear_windows_11_caption_glyphs() {
         for scale in [100_u32, 150] {
@@ -998,21 +978,6 @@ mod tests {
                     corner < edge,
                     "rounded corner at {scale} %: corner {corner}, edges {edge}"
                 );
-                let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
-                let _ = std::fs::create_dir_all(&out);
-                let (x0, y0) = ((f.2 - l.dip(150.0)) as usize, r.top as usize);
-                let (cw, ch) = (l.dip(150.0) as usize, l.dip(40.0) as usize);
-                let crop: Vec<u8> = (y0..y0 + ch)
-                    .flat_map(|y| px[(y * w + x0) * 4..(y * w + x0 + cw) * 4].to_vec())
-                    .collect();
-                if r == l.notes {
-                    write_png(
-                        &out.join(format!("demo-caption-{scale}.png")),
-                        cw as u32,
-                        ch as u32,
-                        &crop,
-                    );
-                }
             }
         }
     }

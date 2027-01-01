@@ -381,10 +381,6 @@ pub(super) fn start(ctx: &Ctx, pid: u32, zone: Zone, _recording: &Guard) -> Resu
         Zone::FullScreen => p,
         Zone::Rect(r) => {
             drag(&line((r.left, r.top), (r.right - 1, r.bottom - 1)))?;
-            let settle_ms = ctx.zone_settle_ms.get();
-            if settle_ms > 0 {
-                hold(ctx, Duration::from_millis(u64::from(settle_ms)))?;
-            }
             r
         }
     };

@@ -928,10 +928,9 @@ struct State {
     picker_ready: Option<u64>,
     /// When the picker opened, until its bar's first frame (logged with what it cost).
     picker_opened: Option<(Instant, bool)>,
-    /// What the picker's bar's first frame cost to paint and present, and whether what it
-    /// needs was made ahead, for the tests.
+    /// Whether the picker's bar was made ahead for its first frame.
     #[cfg(test)]
-    picker_first_frame: Option<(std::time::Duration, bool)>,
+    picker_first_frame: Option<bool>,
     magnifier: Option<(Magnifier, Bitmap)>,
     magnifier_fade: crate::picker::MagnifierFade,
     /// What the colour picker reads while it is the tool: the picture as painted (with its
@@ -1999,12 +1998,6 @@ impl Editor {
             .try_borrow()
             .map(|s| window_title(s.file.as_deref()))
             .unwrap_or_default()
-    }
-
-    /// Where the open's time went ([`State::open_steps`]).
-    #[cfg(test)]
-    pub(crate) fn open_steps(&self) -> [f64; 4] {
-        self.state.borrow().open_steps
     }
 
     /// How long opening took, to the first frame presented.
@@ -7988,7 +7981,7 @@ impl State {
             let frame = painting.elapsed();
             #[cfg(test)]
             {
-                self.picker_first_frame = Some((frame, ready));
+                self.picker_first_frame = Some(ready);
             }
             // Provisional: a debug build's or a loaded machine's numbers only hint.
             debug!(
@@ -9241,44 +9234,6 @@ mod tests {
         e.on_frame(mine);
         assert_eq!(look(&e), (None, 2), "reached");
         e.state.borrow_mut().show = false;
-    }
-
-    /// Where opening an editor's time goes, step by step, for a 4K and a 3840 x 30,000
-    /// picture, the window never shown: run by hand, provisional. The first open of a
-    /// process also makes the renderer.
-    #[test]
-    #[ignore = "measure: run by hand on the graphics card"]
-    fn measure_editor_open_steps() {
-        snip_win::set_dpi_awareness().unwrap();
-        for (label, size) in [
-            ("4k", Size { w: 3840, h: 2160 }),
-            ("tall", Size { w: 3840, h: 30_000 }),
-        ] {
-            let picture = Arc::new(Bitmap::new(size));
-            for round in 0..6 {
-                let t = Instant::now();
-                let e = Editor::open_with(
-                    Arc::clone(&picture),
-                    None,
-                    EditorOptions {
-                        show: false,
-                        auto_copy: false,
-                        ..EditorOptions::default()
-                    },
-                )
-                .unwrap();
-                let total = t.elapsed().as_secs_f64() * 1000.0;
-                let [window, target, image, painted] = e.open_steps();
-                eprintln!(
-                    "MEASURE editor-open {label} round={round} window_ms={window:.2} \
-                     target_ms={:.2} image_ms={:.2} paint_ms={:.2} open_ms={total:.2}",
-                    target - window,
-                    image - target,
-                    painted - image,
-                );
-                drop(e);
-            }
-        }
     }
 
     /// How long Save holds the window's thread, waiting for the file (as before) and in the
@@ -13188,8 +13143,7 @@ mod tests {
             click_at(&e, button);
             let s = e.state.borrow();
             assert!(s.picker.is_some());
-            let first = s.picker_first_frame.map(|(_, ready)| ready);
-            assert_eq!(first, Some(hover));
+            assert_eq!(s.picker_first_frame, Some(hover));
             assert!(s.picker_ready.is_none());
         }
     }
@@ -13713,54 +13667,6 @@ mod tests {
             (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() < 0.01,
             "{a:?} {b:?}"
         );
-    }
-
-    /// Provisional timing (a debug build, on a loaded machine) of the colour picker's bar's first frame in the editor at 150 %, with and
-    /// without what it needs made ahead on hovering its button: the click's handling
-    /// (scene, backdrops, first frame) and the first frame's paint and present alone. Run
-    /// with `--run-ignored only --no-capture`; nothing is asserted.
-    #[test]
-    #[ignore = "timing only: prints numbers"]
-    fn time_the_picker_s_first_frame() {
-        let mut cold = (Vec::new(), Vec::new());
-        let mut warm = (Vec::new(), Vec::new());
-        let mut ahead = Vec::new();
-        for round in 0..12 {
-            let hover = round % 2 == 1;
-            let e = animated_editor_with_text(true);
-            e.state.borrow_mut().paint_now().unwrap();
-            let button = centre(e.control_rect(ControlId::ColorPick).unwrap());
-            send(&e, WM_MOUSEMOVE, 0, Point { x: 2, y: 300 });
-            if hover {
-                let hovered = std::time::Instant::now();
-                send(&e, WM_MOUSEMOVE, 0, button);
-                ahead.push(hovered.elapsed().as_secs_f64() * 1000.0);
-            }
-            let started = std::time::Instant::now();
-            click_at(&e, button);
-            let click = started.elapsed().as_secs_f64() * 1000.0;
-            let (frame, ready) = e.state.borrow().picker_first_frame.unwrap();
-            assert_eq!(ready, hover);
-            let to = if hover { &mut warm } else { &mut cold };
-            to.0.push(click);
-            to.1.push(frame.as_secs_f64() * 1000.0);
-        }
-        let median = |v: &mut Vec<f64>| {
-            v.sort_by(f64::total_cmp);
-            v[v.len() / 2]
-        };
-        println!(
-            "picker's bar made ahead on hovering its button: {:.2} ms",
-            median(&mut ahead)
-        );
-        for (name, (c, f)) in [("not made ahead", &mut cold), ("made ahead", &mut warm)] {
-            println!(
-                "picker's first frame, {name}: click {:.2} ms (median of {}), paint and present {:.2} ms",
-                median(c),
-                c.len(),
-                median(f),
-            );
-        }
     }
 
     fn animated_editor(on: bool) -> Editor {

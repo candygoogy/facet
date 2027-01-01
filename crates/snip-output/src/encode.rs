@@ -1432,55 +1432,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Provisional timing of a 4K picture, opaque (RGB) and with one transparent pixel
-    /// (RGBA). In release, as the conversion is not optimised in debug: `cargo nextest run
-    /// -p snip-output --features manual-benches --cargo-profile release --run-ignored only
-    /// --no-capture png_4k`
-    #[cfg(feature = "manual-benches")]
-    #[test]
-    #[ignore = "timing, run by hand"]
-    fn png_4k_timing() {
-        use std::time::Instant;
-        let (w, h) = (3840u32, 2160u32);
-        let mut b = Bitmap::new(Size { w, h });
-        // Gradients, a fine xor texture and a band of hashed noise: neither flat nor random.
-        for y in 0..h {
-            for x in 0..w {
-                let at = ((y * w + x) * 4) as usize;
-                let noise = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)) >> 24;
-                let px = if (y / 270) % 3 == 1 {
-                    [noise as u8, (x ^ y) as u8, (y * 255 / h) as u8, 255]
-                } else {
-                    [
-                        (x * 255 / w) as u8,
-                        (y * 255 / h) as u8,
-                        ((x ^ y) & 0x3F) as u8,
-                        255,
-                    ]
-                };
-                b.bgra[at..at + 4].copy_from_slice(&px);
-            }
-        }
-        let mut cut = b.clone();
-        cut.bgra[..4].fill(0);
-        let best = |f: &dyn Fn() -> Vec<u8>| {
-            let mut times = Vec::new();
-            let mut len = 0;
-            for _ in 0..3 {
-                let t = Instant::now();
-                len = f().len();
-                times.push(t.elapsed().as_secs_f64() * 1000.0);
-            }
-            (times.into_iter().fold(f64::MAX, f64::min), len)
-        };
-        for (name, pic) in [("opaque, RGB", &b), ("one transparent pixel, RGBA", &cut)] {
-            let (ms, len) = best(&|| encode_png(pic));
-            println!("encode_png      {name}: {ms:.1} ms, {len} bytes");
-            let (ms, len) = best(&|| encode_png_fast(pic, || false).unwrap());
-            println!("encode_png_fast {name}: {ms:.1} ms, {len} bytes");
-        }
-    }
-
     #[test]
     fn a_stopped_encode_gives_no_png_and_ends_at_once() {
         // Several bands of rows; told to stop when it asks the second time.

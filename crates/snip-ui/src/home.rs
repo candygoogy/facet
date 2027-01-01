@@ -530,8 +530,6 @@ pub struct Home {
     dialog_open: bool,
     /// Active file drag hovering over Home.
     drag_over: Option<DragKind>,
-    /// True only when a hidden-desktop picture maker locks `drag_over` without an OS drag.
-    drag_preview: bool,
     /// Marching phase (0..10) of the accent drop frame while dragging a supported picture.
     drop_phase: u8,
     /// Timer advancing `drop_phase` while `drag_over == Some(DragKind::Good)`.
@@ -665,7 +663,6 @@ impl Home {
             },
             dialog_open: false,
             drag_over: None,
-            drag_preview: false,
             drop_phase: 0,
             drop_march: None,
             opening: None,
@@ -721,30 +718,6 @@ impl Home {
     pub fn open_wait_with(mut self, gate: async_channel::Receiver<()>) -> Home {
         self.open_gate = Some(gate);
         self
-    }
-
-    /// Drives the drag-over state directly for hidden-desktop visual captures.
-    pub fn set_drag_preview(&mut self, kind: Option<DragKind>, cx: &mut Context<Self>) {
-        self.drag_preview = kind.is_some();
-        self.set_drag_over(kind, cx);
-    }
-
-    /// Shows an [`OpenProblem`] bar directly (or clears it) for hidden-desktop visual captures.
-    pub fn set_open_problem_preview(
-        &mut self,
-        problem: Option<OpenProblem>,
-        cx: &mut Context<Self>,
-    ) {
-        self.change(|home| home.open_problem = problem, cx);
-    }
-
-    /// Shows the slow "Opening <name>…" stage state directly for hidden-desktop visual captures.
-    pub fn set_opening_preview(&mut self, name: Option<SharedString>, cx: &mut Context<Self>) {
-        self.opening = name.map(|n| Opening {
-            name: crate::open_picture::short_file_name(&n).into(),
-            shown: true,
-        });
-        cx.notify();
     }
 
     /// Current open-picture problem bar, if any (for tests).
@@ -1190,7 +1163,6 @@ impl Home {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.drag_preview = false;
         self.set_drag_over(None, cx);
         if !self.shown || !self.can_open() {
             return;
@@ -2756,7 +2728,7 @@ fn new_options_entries(home: &WeakEntity<Home>, offer: &Offer) -> Vec<MenuEntry>
 
 impl Render for Home {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.drag_preview && !cx.has_active_drag() && self.drag_over.is_some() {
+        if !cx.has_active_drag() && self.drag_over.is_some() {
             self.drag_over = None;
             self.drop_march = None;
             self.scene.update(cx, |sc, cx| sc.set_dragging(false, cx));

@@ -2,7 +2,7 @@
 //!
 //! A new staging texture costs little to make, but the first copy into it and the first read
 //! of it pay for its memory: about 1.4 ms more for a 4K picture on the RX 9070 XT (2.1 ms
-//! against 0.7 ms with a kept one, `measure_staging_fresh_against_reused`). So a large one is
+//! against 0.7 ms with a kept one). So a large one is
 //! kept once its read back is done, and a later read of the same size or smaller on the same
 //! device and in the same format takes it: the part is copied into its top-left corner, and
 //! readers go by the row pitch the map gives. A completed edge read already contains the

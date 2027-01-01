@@ -3496,7 +3496,13 @@ mod tests {
     #[test]
     #[ignore = "measure: run by hand"]
     fn measure_copy_and_save_encodes() {
-        for (label, b) in [("4k", busy(3840, 2160)), ("tall", busy(3840, 30_000))] {
+        let mut cut = busy(3840, 2160);
+        cut.bgra[..4].fill(0);
+        for (label, b) in [
+            ("4k", busy(3840, 2160)),
+            ("4k_rgba", cut),
+            ("tall", busy(3840, 30_000)),
+        ] {
             for round in 0..3 {
                 let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
                 let t = std::time::Instant::now();

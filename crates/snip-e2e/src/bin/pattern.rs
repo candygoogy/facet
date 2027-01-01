@@ -1,4 +1,4 @@
-//! `pattern.exe [--menu] [--tooltip] [--windows] [--text] [--full-screen-foreground] [--video ...]`: a
+//! `pattern.exe [--menu] [--windows] [--text] [--full-screen-foreground] [--video ...]`: a
 //! borderless topmost window over every monitor that paints `pattern_pixel`, counted from the
 //! virtual desktop's top-left corner.
 //!
@@ -11,9 +11,8 @@
 //! `--full-screen-foreground` gives the foreground to the main window instead, as before:
 //! the overlay then opens as over a full-screen program.
 //!
-//! `--menu` opens a popup menu at (200,200), owned by the window in the foreground;
-//! `--tooltip` shows a tooltip at (600,200); both in screen coordinates (the primary
-//! monitor's top-left is 0,0). `--windows` adds four more top-level windows (class
+//! `--menu` opens a popup menu at screen coordinates (200,200), owned by the window in
+//! the foreground. `--windows` adds four more top-level windows (class
 //! `snip-e2e-pattern-part`) in a row across the middle of the primary monitor, above the main
 //! one, for Window mode: each paints the pattern for its own place, so the screen looks the
 //! same with or without them. `--zones` instead adds one window with a native child,
@@ -57,24 +56,19 @@ use windows::Win32::Graphics::Gdi::{
     SetTextColor, TRANSPARENT, TextOutW, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{
-    ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TOOLTIPS_CLASSW, TTF_ABSOLUTE,
-    TTF_TRACK, TTM_ADDTOOLW, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTS_ALWAYSTIP, TTS_NOPREFIX,
-    TTTOOLINFOW,
-};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, GetWindowRect, HWND_TOPMOST,
     IDC_ARROW, LoadCursorW, MF_POPUP, MF_STRING, MSG, MSGF_MENU, PM_NOREMOVE, PeekMessageW,
     PostMessageW, PostQuitMessage, RegisterClassW, SC_KEYMENU, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetForegroundWindow,
-    SetMenu, SetTimer, SetWindowDisplayAffinity, SetWindowPos, SetWindowTextW, ShowWindow,
-    TPM_LEFTALIGN, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE, WINDOW_DISPLAY_AFFINITY, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_ENTERIDLE,
-    WM_ENTERMENULOOP, WM_INITMENUPOPUP, WM_PAINT, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CHILD,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetMenu,
+    SetTimer, SetWindowDisplayAffinity, SetWindowPos, SetWindowTextW, ShowWindow, TPM_LEFTALIGN,
+    TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WINDOW_DISPLAY_AFFINITY, WM_APP, WM_DESTROY, WM_ENTERIDLE, WM_ENTERMENULOOP, WM_INITMENUPOPUP,
+    WM_PAINT, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
-use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 /// Posted once the window is up, to open the menu from inside the message loop.
 const WM_OPEN_MENU: u32 = WM_APP + 1;
@@ -113,7 +107,6 @@ const FOCUS_SIDE: i32 = 8;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let menu = args.iter().any(|a| a == "--menu");
-    let tooltip = args.iter().any(|a| a == "--tooltip");
     let parts = args.iter().any(|a| a == "--windows");
     let zones = args.iter().any(|a| a == "--zones");
     let window_target = args.iter().any(|a| a == "--window-target");
@@ -209,9 +202,6 @@ fn main() {
     // SAFETY: our own window.
     unsafe {
         let _ = SetForegroundWindow(front);
-    }
-    if tooltip {
-        show_tooltip(hwnd);
     }
     if menu {
         // SAFETY: our own window.
@@ -483,53 +473,6 @@ fn show_focus(monitor: snip_geometry::Rect) -> HWND {
             size_of_val(&square) as u32,
         );
         focus
-    }
-}
-
-fn show_tooltip(owner: HWND) {
-    let icc = INITCOMMONCONTROLSEX {
-        dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_WIN95_CLASSES,
-    };
-    let mut text: Vec<u16> = "Pattern tooltip".encode_utf16().chain([0]).collect();
-    // SAFETY: `icc` is complete; the tooltip window is owned by our window; `text` outlives
-    // the calls that read it (the control copies it on TTM_ADDTOOLW).
-    unsafe {
-        let _ = InitCommonControlsEx(&icc);
-        let tip = CreateWindowExW(
-            WS_EX_TOPMOST,
-            TOOLTIPS_CLASSW,
-            None,
-            WINDOW_STYLE(WS_POPUP.0 | TTS_ALWAYSTIP | TTS_NOPREFIX),
-            0,
-            0,
-            0,
-            0,
-            Some(owner),
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        let info = TTTOOLINFOW {
-            cbSize: size_of::<TTTOOLINFOW>() as u32,
-            uFlags: TTF_TRACK | TTF_ABSOLUTE,
-            hwnd: owner,
-            uId: 1,
-            rect: RECT::default(),
-            lpszText: PWSTR(text.as_mut_ptr()),
-            ..Default::default()
-        };
-        let info_ptr = LPARAM(&raw const info as isize);
-        SendMessageW(tip, TTM_ADDTOOLW, Some(WPARAM(0)), Some(info_ptr));
-        let at = (200u32 << 16) | 600u32;
-        SendMessageW(
-            tip,
-            TTM_TRACKPOSITION,
-            Some(WPARAM(0)),
-            Some(LPARAM(at as isize)),
-        );
-        SendMessageW(tip, TTM_TRACKACTIVATE, Some(WPARAM(1)), Some(info_ptr));
     }
 }
 

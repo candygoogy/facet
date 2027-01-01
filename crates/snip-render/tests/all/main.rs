@@ -14,12 +14,6 @@ mod lens;
 mod markup_controls;
 #[cfg(feature = "manual-benches")]
 mod measure_after_capture;
-#[cfg(feature = "manual-benches")]
-mod measure_obscure;
-#[cfg(feature = "manual-benches")]
-mod measure_ordinary;
-#[cfg(feature = "manual-benches")]
-mod measure_tall;
 mod obscure;
 mod overlay;
 mod parts;
@@ -29,7 +23,5 @@ mod renderer;
 mod rotation;
 mod tall;
 mod text_controls;
-#[cfg(feature = "manual-benches")]
-mod text_layer;
 mod toast;
 mod tray_menu;

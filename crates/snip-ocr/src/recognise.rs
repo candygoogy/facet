@@ -17,7 +17,7 @@ use windows::core::Interface;
 
 use crate::bands::{band_count, merge_bands, plan_bands};
 use crate::margin::{MARGIN, edge_colour, margin_colour, margin_for, remove_margin};
-use crate::pool::{self, Task, TaskWork};
+use crate::pool::{self, Task};
 use crate::tiles::{Tile, merge_tiles, plan_tiles, subdivide_for_parallelism};
 
 /// The shortest side the recogniser reads well; shorter pictures are enlarged to it.
@@ -60,17 +60,8 @@ pub fn languages() -> Vec<String> {
 /// A large picture is cut into overlapping tiles (`plan_tiles`) or horizontal bands
 /// (`band_count`), recognised at the same time, the first on this thread and the others
 /// on helper threads (`pool.rs`), and put back together in reading order.
-pub fn recognise(b: &Bitmap) -> Result<Recognised, OcrError> {
-    read(Source::Borrowed(b), None)
-}
-
-/// [`recognise`] for a shared [`Arc<Bitmap>`], allowing helper threads to prepare their
-/// own tiles and bands in parallel without blocking the recognition thread.
-pub(crate) fn recognise_shared(
-    b: &Arc<Bitmap>,
-    owner: Option<&Weak<()>>,
-) -> Result<Recognised, OcrError> {
-    read(Source::Shared(b), owner)
+pub fn recognise(b: &Arc<Bitmap>) -> Result<Recognised, OcrError> {
+    recognise_shared(b, None)
 }
 
 pub(crate) fn valid_pixels(b: &Bitmap) -> bool {
@@ -80,8 +71,10 @@ pub(crate) fn valid_pixels(b: &Bitmap) -> bool {
         == Some(b.bgra.len())
 }
 
-fn read(source: Source<'_>, owner: Option<&Weak<()>>) -> Result<Recognised, OcrError> {
-    let b = source.bitmap();
+pub(crate) fn recognise_shared(
+    b: &Arc<Bitmap>,
+    owner: Option<&Weak<()>>,
+) -> Result<Recognised, OcrError> {
     if let Some(words) = crate::worker::read(b, owner) {
         // Even a confident substitution of Latin lookalikes must not replace
         // text the user's Windows recogniser reads in another script.
@@ -92,7 +85,7 @@ fn read(source: Source<'_>, owner: Option<&Weak<()>>) -> Result<Recognised, OcrE
                 script.to_string_lossy().as_str(),
                 "Latn" | "Hans" | "Hant" | "Jpan" | "Hani"
             )
-            && let Ok(native) = recognise_with(source, any_language, 1, None)
+            && let Ok(native) = recognise_with(b, any_language, 1, None)
         {
             if native
                 .lines
@@ -112,19 +105,7 @@ fn read(source: Source<'_>, owner: Option<&Weak<()>>) -> Result<Recognised, OcrE
         // recogniser when the first one stopped because the owner left.
         return Ok(Recognised::default());
     }
-    recognise_with(
-        source,
-        any_language,
-        band_count(b.size, parallelism()),
-        None,
-    )
-}
-
-/// [`recognise`], cutting `b` into `count` bands however large it is (one when it is too
-/// short for them). For manual benchmarks that compare band counts.
-#[cfg(feature = "manual-benches")]
-pub fn recognise_in_bands(b: &Bitmap, count: usize) -> Result<Recognised, OcrError> {
-    recognise_with(Source::Borrowed(b), any_language, count, None)
+    recognise_with(b, any_language, band_count(b.size, parallelism()), None)
 }
 
 /// The recogniser's maximum side length, cached once queried from WinRT.
@@ -135,22 +116,6 @@ fn max_image_dimension() -> Result<u32, OcrError> {
     }
     let side = OcrEngine::MaxImageDimension().map_err(failed("OcrEngine::MaxImageDimension"))?;
     Ok(*MAX_SIDE.get_or_init(|| side))
-}
-
-/// How [`recognise_with`] holds the picture being read.
-#[derive(Clone, Copy)]
-enum Source<'a> {
-    Borrowed(&'a Bitmap),
-    Shared(&'a Arc<Bitmap>),
-}
-
-impl<'a> Source<'a> {
-    fn bitmap(&self) -> &'a Bitmap {
-        match self {
-            Source::Borrowed(b) => b,
-            Source::Shared(b) => b,
-        }
-    }
 }
 
 /// How many threads can run at once on this PC.
@@ -170,12 +135,11 @@ fn any_language() -> Result<bool, OcrError> {
 /// this thread's engine, and cutting a picture that fits the recogniser whole into `bands`
 /// bands. `max_side_override` is used by tests to force multi-tile paths on small pictures.
 fn recognise_with(
-    source: Source<'_>,
+    b: &Arc<Bitmap>,
     has_language: impl FnOnce() -> Result<bool, OcrError>,
     bands: usize,
     max_side_override: Option<u32>,
 ) -> Result<Recognised, OcrError> {
-    let b = source.bitmap();
     crate::thread::count_call();
     if !valid_pixels(b) {
         return Err(OcrError::Failed(WinError::new(
@@ -200,16 +164,12 @@ fn recognise_with(
     {
         let bands = plan_bands(b.size, bands, OVERLAP);
         if bands.len() > 1 {
-            return Ok(merge_bands(recognise_tiles(
-                &engine, source, &bands, max_side,
-            )?));
+            return Ok(merge_bands(recognise_tiles(&engine, b, &bands, max_side)?));
         }
     }
     if tiles.len() > 1 {
         let tiles = subdivide_for_parallelism(b.size, tiles, bands, OVERLAP, 300);
-        return Ok(merge_tiles(recognise_tiles(
-            &engine, source, &tiles, max_side,
-        )?));
+        return Ok(merge_tiles(recognise_tiles(&engine, b, &tiles, max_side)?));
     }
     let mut parts = Vec::with_capacity(tiles.len());
     for tile in tiles {
@@ -226,55 +186,32 @@ enum Pending {
     SharedHelper(mpsc::Receiver<Result<Recognised, OcrError>>),
     /// No helper could take the shared tile, so this thread prepares and reads it.
     SharedHere,
-    /// A helper is reading a prepared `SoftwareBitmap`; words come back in prepared pixels.
-    PreparedHelper(Prepared, mpsc::Receiver<Result<Recognised, OcrError>>),
-    /// No helper could take the prepared tile, so this thread reads it.
-    PreparedHere(Prepared),
 }
 
-/// The words of each tile or band of `source`, each in its tile's own pixels: the first on
-/// this thread, the others on helpers ([`crate::pool`]) at the same time. When `source` is
-/// [`Source::Shared`], helpers also run [`prepare`] in parallel. Any tile whose helper cannot
-/// start, or stops without an answer, is read here.
+/// The words of each tile or band of `b`, each in its tile's own pixels. This thread
+/// prepares and reads the first tile while helpers ([`crate::pool`]) do the same for the
+/// others. Any tile whose helper cannot start, or stops without an answer, is read here.
 fn recognise_tiles(
     engine: &OcrEngine,
-    source: Source<'_>,
+    b: &Arc<Bitmap>,
     tiles: &[Tile],
     max_side: u32,
 ) -> Result<Vec<(Tile, Recognised)>, OcrError> {
-    let b = source.bitmap();
     let Some((first, others)) = tiles.split_first() else {
         return Ok(Vec::new());
     };
     let mut waiting = Vec::with_capacity(others.len());
     for (index, tile) in others.iter().enumerate() {
         let (reply, rx) = mpsc::channel();
-        let pending = match source {
-            Source::Shared(shared) => {
-                let task = Task {
-                    work: TaskWork::Shared {
-                        bitmap: Arc::clone(shared),
-                        tile: *tile,
-                        max_side,
-                    },
-                    reply,
-                };
-                match pool::send(index, task) {
-                    Ok(()) => Pending::SharedHelper(rx),
-                    Err(_) => Pending::SharedHere,
-                }
-            }
-            Source::Borrowed(borrowed) => {
-                let prepared = prepare(borrowed, tile, max_side)?;
-                let task = Task {
-                    work: TaskWork::Prepared(prepared.bitmap.clone()),
-                    reply,
-                };
-                match pool::send(index, task) {
-                    Ok(()) => Pending::PreparedHelper(prepared, rx),
-                    Err(_) => Pending::PreparedHere(prepared),
-                }
-            }
+        let task = Task {
+            bitmap: Arc::clone(b),
+            tile: *tile,
+            max_side,
+            reply,
+        };
+        let pending = match pool::send(index, task) {
+            Ok(()) => Pending::SharedHelper(rx),
+            Err(_) => Pending::SharedHere,
         };
         waiting.push((*tile, pending));
     }
@@ -287,27 +224,10 @@ fn recognise_tiles(
                 Err(mpsc::RecvError) => recognise_tile(engine, b, &tile, max_side)?,
             },
             Pending::SharedHere => recognise_tile(engine, b, &tile, max_side)?,
-            Pending::PreparedHelper(prepared, rx) => {
-                let raw = match rx.recv() {
-                    Ok(found) => found?,
-                    Err(mpsc::RecvError) => recognise_prepared_with(engine, &prepared.bitmap)?,
-                };
-                prepared.finish(raw)
-            }
-            Pending::PreparedHere(prepared) => {
-                let raw = recognise_prepared_with(engine, &prepared.bitmap)?;
-                prepared.finish(raw)
-            }
         };
         parts.push((tile, found));
     }
     Ok(parts)
-}
-
-/// The words of a bitmap made by [`prepare`], read with this thread's engine, in the
-/// bitmap's pixels. For [`crate::pool`]'s helpers.
-pub(crate) fn recognise_prepared(bitmap: &SoftwareBitmap) -> Result<Recognised, OcrError> {
-    recognise_prepared_with(&engine(any_language)?, bitmap)
 }
 
 /// Prepares and recognises `tile` of `bitmap` on a helper thread, returning words in the
@@ -729,7 +649,7 @@ mod tests {
             bgra: vec![255; 200 * 100 * 4],
         };
         assert_eq!(
-            recognise_with(Source::Borrowed(&white), || Ok(false), 1, None),
+            recognise_with(&Arc::new(white), || Ok(false), 1, None),
             Err(OcrError::NoLanguage)
         );
     }
@@ -786,11 +706,11 @@ mod tests {
             p.text(text, rect, &style, [0, 0, 0, 255]);
         }
         p.finish().unwrap();
-        let picture = t.read_back().unwrap();
+        let picture = Arc::new(t.read_back().unwrap());
 
         let wanted: Vec<_> = lines.iter().map(|(_, text)| squash(text)).collect();
-        let check = |label: &str, source: Source<'_>, bands, max_side| {
-            let found = recognise_with(source, any_language, bands, max_side)
+        let check = |label: &str, bands, max_side| {
+            let found = recognise_with(&picture, any_language, bands, max_side)
                 .unwrap_or_else(|error| panic!("{label}: {error:?}"));
             let read: Vec<_> = found
                 .lines
@@ -802,11 +722,8 @@ mod tests {
                 .collect();
             assert_eq!(read, wanted, "{label}");
         };
-        check("borrowed bands", Source::Borrowed(&picture), 4, None);
-        // Shared bitmaps prepare on parallel workers, including in forced multi-tile mode.
-        let shared = Arc::new(picture);
-        check("shared bands", Source::Shared(&shared), 4, None);
-        check("shared tiles", Source::Shared(&shared), 1, Some(900));
+        check("shared bands", 4, None);
+        check("shared tiles", 1, Some(900));
     }
 
     #[test]

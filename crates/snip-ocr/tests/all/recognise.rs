@@ -4,7 +4,7 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Bitmap, RectF, Size};
@@ -96,7 +96,7 @@ fn squash(s: &str) -> String {
 
 #[test]
 fn reads_three_lines() {
-    let picture = three_lines();
+    let picture = Arc::new(three_lines());
     let start = Instant::now();
     let found = recognise(&picture).unwrap();
     println!("recognise 1200x300: {:?} (provisional)", start.elapsed());
@@ -112,7 +112,7 @@ fn reads_three_lines() {
 
 #[test]
 fn reads_a_word_touching_the_bottom_edge() {
-    let picture = hello_on_the_bottom_edge();
+    let picture = Arc::new(hello_on_the_bottom_edge());
     let start = Instant::now();
     let found = recognise(&picture).unwrap();
     println!(
@@ -191,7 +191,7 @@ fn a_words_box_is_where_its_ink_is() {
         }
     }
     for (text, family, px, slope) in cases {
-        let b = sloping(&r, text, family, px, slope);
+        let b = Arc::new(sloping(&r, text, family, px, slope));
         let found = snip_ocr::recognise(&b).unwrap();
         assert!(!found.is_empty(), "{text} {family} {px}: nothing read");
         let words: Vec<_> = found.lines.iter().flat_map(|l| &l.words).collect();
@@ -221,7 +221,7 @@ fn a_words_box_is_where_its_ink_is() {
 
 #[test]
 fn blank_picture_has_no_text() {
-    let found = recognise(&white(Size { w: 1200, h: 300 })).unwrap();
+    let found = recognise(&Arc::new(white(Size { w: 1200, h: 300 }))).unwrap();
     assert!(found.is_empty());
 }
 
@@ -340,6 +340,7 @@ fn median_p95(mut v: Vec<f64>) -> (f64, f64) {
 fn recognition_time_4k_dense_text() {
     const RUNS: usize = 20;
     let (picture, drawn) = dense_4k();
+    let picture = Arc::new(picture);
     let build = if cfg!(debug_assertions) {
         "debug build: NOT a valid timing"
     } else {
@@ -376,7 +377,7 @@ fn recognition_time_4k_dense_text() {
     for run in 0..=RUNS as u64 {
         let job = Job {
             token: run,
-            picture: std::sync::Arc::new(picture.clone()),
+            picture: Arc::clone(&picture),
             crop: None,
             opened_picture: false,
             qr: true,
@@ -497,115 +498,6 @@ fn memory_returns_after_idle() {
         "idle-memory: working set   {:.1} MB, {:.1} MB, {:.1} MB, {:.1} MB",
         start.0, before.0, after.0, idle.0
     );
-}
-
-/// Measurements for the band rule (`band_count` in `bands.rs`), with `--features
-/// manual-benches`.
-#[cfg(feature = "manual-benches")]
-mod bands {
-    use super::*;
-    use snip_ocr::recognise_in_bands;
-
-    /// The top-left `w`×`h` of `b`.
-    fn crop(b: &Bitmap, w: u32, h: u32) -> Bitmap {
-        let row = b.size.w as usize * 4;
-        let mut bgra = Vec::with_capacity(w as usize * h as usize * 4);
-        for y in 0..h as usize {
-            bgra.extend_from_slice(&b.bgra[y * row..y * row + w as usize * 4]);
-        }
-        Bitmap {
-            size: Size { w, h },
-            bgra,
-        }
-    }
-
-    /// The median time of `runs` recognitions of `b` in `count` bands, after one warm-up.
-    fn median_ms(b: &Bitmap, count: usize, runs: usize) -> f64 {
-        recognise_in_bands(b, count).unwrap();
-        let times = (0..runs)
-            .map(|_| {
-                let start = Instant::now();
-                std::hint::black_box(recognise_in_bands(b, count).unwrap());
-                ms(start.elapsed())
-            })
-            .collect();
-        median_p95(times).0
-    }
-
-    /// The first word of each line, in the order given.
-    fn heads(r: &snip_text::Recognised) -> Vec<String> {
-        r.lines.iter().map(|l| l.words[0].text.clone()).collect()
-    }
-
-    /// Times 1, 2, 3 and 4 bands on dense text at several sizes, and compares the reading
-    /// order of 1 and 4 bands on the whole 4K picture.
-    #[test]
-    #[ignore = "a timing: run by hand, release build"]
-    fn band_threshold() {
-        let (picture, _) = dense_4k();
-        for (w, h) in [
-            (800, 600),
-            (1000, 620),
-            (1280, 720),
-            (1600, 900),
-            (1920, 1080),
-            (2560, 1440),
-            (3840, 2160),
-        ] {
-            let part = crop(&picture, w, h);
-            let times: Vec<String> = (1..=4)
-                .map(|n| format!("{n}: {:.1} ms", median_ms(&part, n, 9)))
-                .collect();
-            println!(
-                "band-timing: {w}x{h} ({:.2} MP) {}",
-                f64::from(w * h) / 1e6,
-                times.join(", ")
-            );
-        }
-        let one = recognise_in_bands(&picture, 1).unwrap();
-        let four = recognise_in_bands(&picture, 4).unwrap();
-        println!(
-            "band-order: 1 band {} lines {} words, 4 bands {} lines {} words, same line order: {}",
-            one.lines.len(),
-            one.word_count(),
-            four.lines.len(),
-            four.word_count(),
-            heads(&one) == heads(&four)
-        );
-    }
-
-    /// The memory after 4K scans on one engine, then after scans on four, all on this
-    /// thread and the band helpers. Run alone, so no other test's engines count:
-    /// `--exact recognise::bands::band_memory`.
-    #[test]
-    #[ignore = "a measurement: run by hand, alone"]
-    fn band_memory() {
-        let (picture, _) = dense_4k();
-        let start = memory_mb();
-        for _ in 0..3 {
-            recognise_in_bands(&picture, 1).unwrap();
-        }
-        let one = memory_mb();
-        for _ in 0..3 {
-            recognise_in_bands(&picture, 4).unwrap();
-        }
-        let four = memory_mb();
-        println!(
-            "band-memory: working set {:.1} MB with the picture, {:.1} MB after 1-engine \
-             scans, {:.1} MB after 4-engine scans: {:.1} MB more for 3 more engines",
-            start.0,
-            one.0,
-            four.0,
-            four.0 - one.0
-        );
-        println!(
-            "band-memory: private bytes {:.1} MB, {:.1} MB, {:.1} MB: {:.1} MB more",
-            start.1,
-            one.1,
-            four.1,
-            four.1 - one.1
-        );
-    }
 }
 
 /// One code is one hit now that both passes always run, plain or in a dark frame.

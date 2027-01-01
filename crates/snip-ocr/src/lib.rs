@@ -22,8 +22,6 @@ mod tiles;
 mod worker;
 
 pub use qr::read_qr;
-#[cfg(feature = "manual-benches")]
-pub use recognise::recognise_in_bands;
 pub use recognise::{OcrError, error_message, languages, recognise};
 #[cfg(feature = "test-support")]
 pub use thread::calls;

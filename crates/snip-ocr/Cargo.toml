@@ -9,7 +9,7 @@ license.workspace = true
 [features]
 # `calls`, which counts the recognitions and QR reads, for tests that check none ran.
 test-support = []
-# Manual 4K timing and memory benchmarks (`tests/all/recognise.rs`) and `recognise_in_bands`.
+# Manual 4K timing and memory benchmarks (`tests/all/recognise.rs`).
 manual-benches = []
 
 [dependencies]
