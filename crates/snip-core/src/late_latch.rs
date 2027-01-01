@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use tracing::warn;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Graphics::Gdi::{
-    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
+    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, MONITOR_DEFAULTTONEAREST,
+    MonitorFromWindow,
 };
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CancelWaitableTimer, CreateWaitableTimerExW,
@@ -198,19 +198,10 @@ pub(crate) fn warm_monitor_hz(
 /// The refresh rate of the monitor that holds most of `hwnd`, in hertz (its display mode,
 /// `EnumDisplaySettingsW`); `None` when Windows cannot say.
 pub(crate) fn monitor_hz(hwnd: HWND) -> Option<f64> {
-    // SAFETY: plain calls; `info` and `mode` are live locals with their sizes set.
+    // SAFETY: The device name stays live through the call and `mode` has its size set.
     unsafe {
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFOEXW {
-            monitorInfo: MONITORINFO {
-                cbSize: size_of::<MONITORINFOEXW>() as u32,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() {
-            return None;
-        }
+        let info = snip_win::monitor_info(monitor)?;
         let mut mode = DEVMODEW {
             dmSize: size_of::<DEVMODEW>() as u16,
             ..Default::default()

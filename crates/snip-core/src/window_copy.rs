@@ -15,13 +15,9 @@
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Layout, Rect};
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
-};
+use snip_win::{extended_frame, is_cloaked, is_shell_desktop, window_rect};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowDisplayAffinity, GetWindowRect, IsIconic,
-    IsWindow, IsWindowVisible,
+    GetForegroundWindow, GetWindowDisplayAffinity, IsIconic, IsWindow, IsWindowVisible,
 };
 
 /// How long after the key a clipboard update still counts as Windows' copy.
@@ -30,12 +26,6 @@ pub(crate) const WINDOW_COPY_WAIT: Duration = Duration::from_secs(1);
 /// What the top-centre toast says when Alt+PrtScn was taken by Facet but the window vanished,
 /// became unusable or could not be captured.
 pub(crate) const WINDOW_CAPTURE_FAILED: &str = "Couldn\u{2019}t capture the active window";
-
-/// True for the shell's desktop window classes (`Progman`, `WorkerW`), which span the whole
-/// virtual screen and are not a usable active window for Facet's window capture.
-pub(crate) fn is_desktop_class(class: &str) -> bool {
-    matches!(class, "Progman" | "WorkerW")
-}
 
 /// Picks the window's visible frame from `DWMWA_EXTENDED_FRAME_BOUNDS` (`extended`) when
 /// available and non-empty, falling back to `GetWindowRect` (`raw`). Returns `None` if `raw`
@@ -90,57 +80,9 @@ pub(crate) fn active_window_frame(hwnd_hint: isize) -> Option<Rect> {
     if affinity != 0 || is_shell_desktop(hwnd) || is_cloaked(hwnd) {
         return None;
     }
-    let mut raw = RECT::default();
-    // SAFETY: `raw` is a live local; a vanished window makes the call fail.
-    unsafe { GetWindowRect(hwnd, &mut raw) }.ok()?;
-    let raw_rect = Rect {
-        left: raw.left,
-        top: raw.top,
-        right: raw.right,
-        bottom: raw.bottom,
-    };
-    let mut ext = RECT::default();
-    // SAFETY: DWMWA_EXTENDED_FRAME_BOUNDS writes one RECT of the stated size.
-    let extended = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&raw mut ext).cast(),
-            size_of::<RECT>() as u32,
-        )
-    }
-    .ok()
-    .map(|()| Rect {
-        left: ext.left,
-        top: ext.top,
-        right: ext.right,
-        bottom: ext.bottom,
-    });
+    let raw_rect = window_rect(hwnd)?;
+    let extended = extended_frame(hwnd);
     window_frame_from(raw_rect, extended)
-}
-
-fn is_shell_desktop(hwnd: HWND) -> bool {
-    let mut buf = [0u16; 16];
-    // SAFETY: the stack buffer is valid for its slice length.
-    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
-    let slice = &buf[..usize::try_from(n).unwrap_or(0).min(buf.len())];
-    String::from_utf16(slice)
-        .ok()
-        .is_some_and(|name| is_desktop_class(&name))
-}
-
-fn is_cloaked(hwnd: HWND) -> bool {
-    let mut cloaked = 0u32;
-    // SAFETY: DWMWA_CLOAKED writes one u32 of the stated size.
-    let read = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast(),
-            size_of::<u32>() as u32,
-        )
-    };
-    read.is_ok() && cloaked != 0
 }
 
 /// The armed window, if any.
@@ -343,19 +285,6 @@ mod tests {
         assert_eq!(
             clip_window_to_screens(rect(100, 100, 100, 500), &layout),
             None
-        );
-    }
-
-    #[test]
-    fn desktop_classes_and_window_toast_wording() {
-        assert!(is_desktop_class("Progman"));
-        assert!(is_desktop_class("WorkerW"));
-        assert!(!is_desktop_class("Shell_TrayWnd"));
-        assert!(!is_desktop_class("Notepad"));
-
-        assert_eq!(
-            snip_render::ToastSays::WindowCopied.text(),
-            "Window copied to clipboard"
         );
     }
 }

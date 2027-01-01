@@ -783,7 +783,8 @@ fn nearest_monitor(r: Rect) -> Option<HMONITOR> {
     (!monitor.is_invalid()).then_some(monitor)
 }
 
-fn monitor_info(h: HMONITOR) -> Option<MONITORINFOEXW> {
+/// The monitor bounds, work area and device name, or `None` if the query fails.
+pub fn monitor_info(h: HMONITOR) -> Option<MONITORINFOEXW> {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     // SAFETY: `info` is a MONITORINFOEXW with cbSize set, which GetMonitorInfoW accepts
@@ -810,13 +811,7 @@ fn monitors_uncached() -> Result<Layout, WinError> {
     let hdr = hdr_by_device();
     let mut list = Vec::with_capacity(handles.len());
     for (index, h) in handles.into_iter().enumerate() {
-        let mut info = MONITORINFOEXW::default();
-        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        // SAFETY: `info` is a MONITORINFOEXW with cbSize set, which GetMonitorInfoW accepts
-        // through a MONITORINFO pointer.
-        if !unsafe { GetMonitorInfoW(h, (&raw mut info).cast::<MONITORINFO>()) }.as_bool() {
-            return Err(WinError::last("GetMonitorInfoW"));
-        }
+        let info = monitor_info(h).ok_or_else(|| WinError::last("GetMonitorInfoW"))?;
         let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
         // SAFETY: `h` came from EnumDisplayMonitors; both pointers are valid.
         unsafe { GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
@@ -868,12 +863,7 @@ pub fn display_target_for_monitor(monitor: isize) -> Option<DisplayTargetKey> {
         return None;
     }
     let hmon = HMONITOR(monitor as *mut std::ffi::c_void);
-    let mut info = MONITORINFOEXW::default();
-    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    // SAFETY: `hmon` is a monitor handle and `info` is a live `MONITORINFOEXW` with `cbSize` set.
-    if !unsafe { GetMonitorInfoW(hmon, (&raw mut info).cast::<MONITORINFO>()) }.as_bool() {
-        return None;
-    }
+    let info = monitor_info(hmon)?;
     let device = until_nul(&info.szDevice);
     if device.is_empty() {
         return None;

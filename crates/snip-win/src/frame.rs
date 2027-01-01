@@ -7,8 +7,8 @@ use snip_geometry::Rect;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
-    MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    ClientToScreen, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
+    MonitorFromWindow,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -116,19 +116,12 @@ pub fn fit_work_area(hwnd: isize, rect: ClientRect) -> ClientRect {
     let Some((_, edges)) = measure(hwnd) else {
         return rect;
     };
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `info` is a live local with its size set, as GetMonitorInfoW expects.
-    let read = unsafe {
-        let monitor = MonitorFromWindow(handle(hwnd), MONITOR_DEFAULTTONEAREST);
-        GetMonitorInfoW(monitor, &mut info).as_bool()
-    };
-    if !read {
+    // SAFETY: MonitorFromWindow accepts a window handle and returns the nearest monitor.
+    let monitor = unsafe { MonitorFromWindow(handle(hwnd), MONITOR_DEFAULTTONEAREST) };
+    let Some(info) = crate::monitor_info(monitor) else {
         return rect;
-    }
-    let work = info.rcWork;
+    };
+    let work = info.monitorInfo.rcWork;
     let fit = |start: i32, size: i32, before: i32, after: i32, low: i32, high: i32| {
         let outer_start = start - before;
         let outer_end = start + size + after;

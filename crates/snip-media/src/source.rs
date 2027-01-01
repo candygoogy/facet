@@ -36,8 +36,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
-    MonitorFromPoint, MonitorFromWindow,
+    HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -450,15 +449,7 @@ fn monitor_at(r: Rect) -> Option<HMONITOR> {
 }
 
 fn monitor_rect(h: HMONITOR) -> Option<Rect> {
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `info` has its size set; a stale handle only makes the call fail.
-    if !unsafe { GetMonitorInfoW(h, &mut info) }.as_bool() {
-        return None;
-    }
-    let m = info.rcMonitor;
+    let m = snip_win::monitor_info(h)?.monitorInfo.rcMonitor;
     Some(Rect {
         left: m.left,
         top: m.top,

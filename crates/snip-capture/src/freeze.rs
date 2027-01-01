@@ -47,9 +47,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, GetMonitorInfoW, HDC, HMONITOR,
-    MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, ReleaseDC, SRCCOPY,
-    SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HDC, HMONITOR, MONITOR_DEFAULTTONULL,
+    MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -1484,13 +1483,7 @@ pub(crate) fn screen_of(bounds: Rect) -> Result<Screen, CaptureError> {
     if handle.is_invalid() {
         return Err(CaptureError::NoDisplay);
     }
-    let mut info = MONITORINFOEXW::default();
-    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    // SAFETY: `info` is a MONITORINFOEXW with cbSize set, which GetMonitorInfoW accepts
-    // through a MONITORINFO pointer.
-    if !unsafe { GetMonitorInfoW(handle, (&raw mut info).cast::<MONITORINFO>()) }.as_bool() {
-        return Err(CaptureError::NoDisplay);
-    }
+    let info = snip_win::monitor_info(handle).ok_or(CaptureError::NoDisplay)?;
     let r = info.monitorInfo.rcMonitor;
     if (r.left, r.top, r.right, r.bottom) != (bounds.left, bounds.top, bounds.right, bounds.bottom)
     {
@@ -2198,13 +2191,9 @@ fn hdr_to_sdr(
 /// number): the same value the freeze converts HDR pictures with. 80 when it cannot be read.
 pub fn sdr_white_level(monitor: isize) -> f32 {
     let handle = HMONITOR(monitor as *mut _);
-    let mut info = MONITORINFOEXW::default();
-    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    // SAFETY: `info` is a MONITORINFOEXW with cbSize set, which GetMonitorInfoW accepts
-    // through a MONITORINFO pointer; a stale handle only makes the call fail.
-    if !unsafe { GetMonitorInfoW(handle, (&raw mut info).cast::<MONITORINFO>()) }.as_bool() {
+    let Some(info) = snip_win::monitor_info(handle) else {
         return DEFAULT_SDR_WHITE_NITS;
-    }
+    };
     sdr_white_nits(&Screen {
         handle,
         device: info.szDevice,
