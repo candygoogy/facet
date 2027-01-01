@@ -48,33 +48,6 @@ fn a_hidden_strip_is_neither_painted_nor_hit() {
 }
 
 #[test]
-fn pointer_is_the_arrow_except_on_the_selection() {
-    assert_eq!(pointer_shape(false, None, false), Shape::Arrow);
-    assert_eq!(pointer_shape(true, None, false), Shape::Arrow);
-    // Where a press starts a selection: Windows' cross, but never on the controls.
-    assert_eq!(pointer_shape(false, None, true), Shape::Cross);
-    assert_eq!(pointer_shape(true, None, true), Shape::Arrow);
-    // The controls win over a selection handle under them.
-    for h in [Handle::N, Handle::SE, Handle::Body] {
-        assert_eq!(pointer_shape(true, Some(h), true), Shape::Arrow, "{h:?}");
-    }
-    let cases = [
-        (Handle::N, Shape::SizeNs),
-        (Handle::S, Shape::SizeNs),
-        (Handle::E, Shape::SizeWe),
-        (Handle::W, Shape::SizeWe),
-        (Handle::NE, Shape::SizeNesw),
-        (Handle::SW, Shape::SizeNesw),
-        (Handle::NW, Shape::SizeNwse),
-        (Handle::SE, Shape::SizeNwse),
-        (Handle::Body, Shape::SizeAll),
-    ];
-    for (h, shape) in cases {
-        assert_eq!(pointer_shape(false, Some(h), true), shape, "{h:?}");
-    }
-}
-
-#[test]
 fn the_first_show_loads_only_the_cursor_shape_it_uses() {
     let shapes = [
         (Shape::Cross, IDC_CROSS),

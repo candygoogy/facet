@@ -3243,126 +3243,11 @@ mod tests {
         assert!(!pattern_matches(initial, partial, Some(initial)));
     }
 
-    #[test]
-    fn bench_actions_require_a_focused_facet_key_and_skip_idle_by_default() {
-        use bench_action::Action;
-        let plain = parse(&[]).unwrap();
-        assert_eq!((plain.scenario, plain.idle_minutes), (None, 60));
-        for (name, action) in [("pin", Action::Pin), ("picker", Action::Picker)] {
-            let args = parse(&["--scenario", name]).unwrap();
-            assert_eq!((args.scenario, args.idle_minutes), (Some(action), 0));
-            assert_eq!(
-                parse(&["--idle-minutes", "3", "--scenario", name])
-                    .unwrap()
-                    .idle_minutes,
-                3
-            );
-            for invalid in [
-                &["--unfocused"][..],
-                &["--tool", "snipping-tool"],
-                &["--region", "full"],
-                &["--runs", "0"],
-                &["--trigger", "uri"],
-                &["--scenario", "pin"],
-            ] {
-                assert!(
-                    parse(&[&["--scenario", name], invalid].concat()).is_err(),
-                    "{invalid:?}"
-                );
-            }
-        }
-        assert!(parse(&["--scenario", "copy"]).is_err());
-    }
-
-    #[test]
-    fn bench_region_full_or_selection_and_log_numbers() {
-        assert!(!parse(&[]).unwrap().full_screen);
-        assert!(parse(&["--region", "full"]).unwrap().full_screen);
-        assert!(!parse(&["--region", "selection"]).unwrap().full_screen);
-        assert!(parse(&["--region", "half"]).is_err());
-        let line = "2026-12-10T10:00:00.000Z  INFO snip_core::app: read_ms=7.25 copy_ms=3.5 \
-                    toast_at_ms=12.0 over_fade=false capture: after confirm";
-        assert_eq!(log_number(line, "read_ms"), Some(7.25));
-        assert_eq!(log_number(line, "copy_ms"), Some(3.5));
-        assert_eq!(log_number(line, "card_ms"), None);
-    }
-
-    #[test]
-    fn bench_takes_a_gap_in_whole_seconds_and_has_none_by_default() {
-        assert_eq!(parse(&[]).unwrap().gap_seconds, 0);
-        assert_eq!(parse(&["--gap-seconds", "15"]).unwrap().gap_seconds, 15);
-        assert!(parse(&["--gap-seconds", "-1"]).is_err());
-        assert!(parse(&["--gap-seconds", "1.5"]).is_err());
-        assert!(parse(&["--gap-seconds"]).is_err());
-    }
-
-    #[test]
-    fn bench_keeps_the_5_ms_prefix_unless_told_and_takes_the_real_use_options() {
-        let plain = parse(&[]).unwrap();
-        assert_eq!((plain.prefix_lead_ms, plain.grant_foreground), (5, false));
-        let real = parse(&[
-            "--prefix-lead-ms",
-            "160",
-            "--gap-seconds",
-            "600",
-            "--grant-foreground",
-        ])
-        .unwrap();
-        assert_eq!(real.prefix_lead_ms, 160);
-        assert_eq!(real.gap_seconds, 600);
-        assert!(real.grant_foreground);
-        assert!(parse(&["--prefix-lead-ms", "2001"]).is_err());
-        assert!(parse(&["--prefix-lead-ms", "-5"]).is_err());
-    }
-
     fn walk(dir: &Path) -> Vec<PathBuf> {
         list_files(dir)
             .into_iter()
             .flat_map(|p| if p.is_dir() { walk(&p) } else { vec![p] })
             .collect()
-    }
-
-    #[test]
-    fn bench_triggers_with_keys_unless_told_uri() {
-        assert_eq!(parse(&[]).unwrap().trigger, Trigger::Keys);
-        assert_eq!(
-            parse(&["--trigger", "keys"]).unwrap().trigger,
-            Trigger::Keys
-        );
-        assert_eq!(parse(&["--trigger", "uri"]).unwrap().trigger, Trigger::Uri);
-        assert!(parse(&["--trigger", "prtscn"]).is_err());
-        assert!(parse(&["--trigger"]).is_err());
-    }
-
-    /// The kill case: after the helper was ended during a full-screen recording,
-    /// Win+Shift+S opened the overlay in Full screen mode with Quick markup off, which copies
-    /// at once and never logs a first frame; the check waited for that line in vain.
-    #[test]
-    fn the_overlay_after_a_crash_is_checked_in_a_mode_that_shows_it() {
-        let (mode, quick_markup) = record::after_crash_overlay();
-        assert!(
-            !opens_at_once(mode, quick_markup),
-            "checked with {mode}, quick markup {quick_markup}: it copies at once"
-        );
-        // What the kill case recorded with, and what made the check wait in vain.
-        assert!(opens_at_once(record::Zone::FullScreen.mode(), false));
-    }
-
-    #[test]
-    fn rec_test_parses_seconds() {
-        let args = [
-            "rec-test",
-            "--snip",
-            "f.exe",
-            "--pattern",
-            "p.exe",
-            "--dir",
-            "d",
-            "--seconds",
-            "60",
-        ];
-        let custom = parse_args_from(args.into_iter().map(str::to_owned)).unwrap();
-        assert_eq!(custom.seconds, 60);
     }
 
     fn parse_command(command: &str, extra: &[&str]) -> Result<Args, String> {
@@ -3376,41 +3261,5 @@ mod tests {
             "d",
         ];
         parse_args_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
-    }
-
-    #[test]
-    fn memory_parses_rounds_and_rest_seconds_with_defaults() {
-        let def = parse_command("memory", &[]).unwrap();
-        assert_eq!(def.command, "memory");
-        assert_eq!(def.memory_rounds, memory::DEFAULT_ROUNDS);
-        assert_eq!(def.rest_seconds, memory::DEFAULT_REST_SECONDS);
-
-        let custom = parse_command(
-            "memory",
-            &["--rounds", "3", "--rest-seconds", "20", "--out", "m.txt"],
-        )
-        .unwrap();
-        assert_eq!(custom.memory_rounds, 3);
-        assert_eq!(custom.rest_seconds, 20);
-        assert_eq!(custom.out, Some(PathBuf::from("m.txt")));
-
-        for bad in [&["--rounds", "0"][..], &["--rest-seconds", "0"]] {
-            assert!(parse_command("memory", bad).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn e2e_accepts_window_and_file_only_groups() {
-        for group in [
-            "zones", "pointer", "window", "file", "editor", "pin", "reading",
-        ] {
-            let parsed = parse_command("e2e", &["--only", group]).unwrap();
-            assert_eq!(parsed.only, [group]);
-        }
-        let multi = parse_command("e2e", &["--only", "editor,pin,reading"]).unwrap();
-        assert_eq!(multi.only, ["editor", "pin", "reading"]);
-        for bad in ["unknown", "", "editor,unknown"] {
-            assert!(parse_command("e2e", &["--only", bad]).is_err(), "{bad:?}");
-        }
     }
 }

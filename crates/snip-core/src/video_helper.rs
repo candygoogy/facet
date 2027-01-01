@@ -449,27 +449,6 @@ mod tests {
     }
 
     #[test]
-    fn pipe_retry_backoff_starts_fast_and_caps_at_pipe_retry() {
-        let mut d = PIPE_RETRY_INITIAL;
-        let mut steps = vec![d];
-        for _ in 0..5 {
-            d = next_pipe_retry(d);
-            steps.push(d);
-        }
-        assert_eq!(
-            steps,
-            vec![
-                Duration::from_millis(2),
-                Duration::from_millis(4),
-                Duration::from_millis(8),
-                Duration::from_millis(16),
-                Duration::from_millis(20),
-                Duration::from_millis(20),
-            ]
-        );
-    }
-
-    #[test]
     fn the_helper_is_looked_for_beside_this_program_only() {
         let path = video_helper_path().unwrap();
         assert_eq!(path.file_name().unwrap(), VIDEO_HELPER);

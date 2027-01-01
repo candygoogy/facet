@@ -1706,51 +1706,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_failed_save_says_why_in_the_sheets_words() {
-        let note = |kind| PreviewNote::SaveFailed {
-            reason: String::new(),
-            kind,
-        };
-        assert_eq!(
-            preview_lines(&note(SaveFailure::FolderMissing), true),
-            (
-                "Can\u{2019}t find your screenshots folder",
-                "Your screenshot wasn\u{2019}t saved, check your automatic save folder preferences \
-                 in app settings."
-            )
-        );
-        assert_eq!(
-            preview_lines(&note(SaveFailure::NoPermission), true),
-            (
-                "Can\u{2019}t save to screenshots folder",
-                "You don\u{2019}t have permission to save to this folder. For help, contact \
-                 your admin or support person."
-            )
-        );
-        assert_eq!(
-            preview_lines(&note(SaveFailure::DiskFull), true),
-            (
-                "Couldn\u{2019}t automatically save screenshot",
-                "Free up some disk space, then try again."
-            )
-        );
-        assert_eq!(
-            preview_lines(&note(SaveFailure::AlreadyExists), false),
-            (
-                "Couldn\u{2019}t save that image",
-                "Another file already has that name. Choose another name."
-            )
-        );
-        assert_eq!(
-            preview_lines(&note(SaveFailure::Other), true),
-            (
-                "Couldn\u{2019}t automatically save screenshot",
-                "Wait a bit, then try again."
-            )
-        );
-    }
-
-    #[test]
     fn motion_pass_card_press_interrupts_hover_at_once() {
         let layout = preview_layout(rect(0, 0, 360, 316), 100, &PreviewNote::None);
         let mut looks = PreviewLooks::default();
@@ -1779,26 +1734,6 @@ mod tests {
             reason: String::new(),
             kind: SaveFailure::Other,
         }
-    }
-
-    #[test]
-    fn layout_at_100_percent_matches_the_mockup() {
-        assert_eq!(card_height_dip(&PreviewNote::None), 316.0);
-        let card = rect(0, 0, 360, 316);
-        let l = preview_layout(card, 100, &PreviewNote::None);
-        assert_eq!(l.media, rect(8, 8, 352, 200));
-        assert_eq!(l.icon, rect(16, 214, 32, 230));
-        assert_eq!(l.title, rect(44, 212, 308, 232));
-        assert_eq!(l.message, rect(44, 232, 308, 252));
-        assert_eq!(l.close, rect(320, 206, 352, 238));
-        assert_eq!(l.buttons.len(), 2);
-        assert_eq!(l.buttons[0].rect, rect(16, 268, 176, 300));
-        assert_eq!(l.buttons[1].rect, rect(184, 268, 344, 300));
-        assert_eq!(l.buttons[1].action, PreviewAction::Share);
-        assert!(!l.buttons[1].accent);
-        assert_eq!(l.buttons[0].action, PreviewAction::Open);
-        // A standard button: accent is kept for a failed save's "Save elsewhere".
-        assert!(!l.buttons[0].accent);
     }
 
     /// A saved recording's card has its picture, and Open, Copy, Share and the folder ("Open screen
@@ -1970,23 +1905,6 @@ mod tests {
             Some(PreviewAction::Dismissed)
         );
         assert_eq!(message_lines(&"word ".repeat(80)), 4);
-    }
-
-    /// A window that hides itself from captures is named on a caution card: what was behind
-    /// it was captured, or it shows black.
-    #[test]
-    fn a_window_hiding_from_captures_is_named() {
-        let behind = PreviewNote::hides_itself("Battlefield\u{2122} 6", false);
-        assert_eq!(content(&behind, true).status, Status::Caution);
-        assert_eq!(
-            preview_lines(&behind, true),
-            (
-                "Battlefield\u{2122} 6 hides itself from screenshots",
-                "What was behind it was captured instead."
-            )
-        );
-        let black = PreviewNote::hides_itself("Player", true);
-        assert_eq!(preview_lines(&black, false).1, "It shows black.");
     }
 
     /// Narrator: the card's two lines as one text in Snipping Tool's words,

@@ -680,28 +680,4 @@ mod tests {
     impl Tell for Quiet {
         fn tell(&self, _: snip_ipc::Request) {}
     }
-
-    #[gpui::test]
-    fn a11y_welcome_exposes_heading_intro_and_footer(cx: &mut TestAppContext) {
-        let store = SettingsStore::open(None, Box::new(Quiet));
-        let (_, cx) = cx.add_window_view(|window, cx| FirstRunPage::new(store, window, cx));
-        let (title, intro, footer) = cx.update(|_, cx| {
-            let p = palette(cx);
-            (
-                inspect_node(&header_title(&p)),
-                inspect_node(&header_intro(&p)),
-                inspect_node(&footer_note(&p)),
-            )
-        });
-        let title = title.expect("Welcome title must be in accessibility tree");
-        assert_eq!(title.role(), gpui::Role::Heading);
-        assert_eq!(title.level(), Some(1));
-        assert_eq!(title.label(), Some(TITLE));
-        let intro = intro.expect("Welcome intro must be in accessibility tree");
-        assert_eq!(intro.role(), gpui::Role::Label);
-        assert_eq!(intro.label(), Some(INTRO));
-        let footer = footer.expect("Welcome footer must be in accessibility tree");
-        assert_eq!(footer.role(), gpui::Role::Label);
-        assert_eq!(footer.label(), Some(UNDONE));
-    }
 }

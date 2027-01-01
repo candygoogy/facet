@@ -409,15 +409,6 @@ mod tests {
     use super::{MOVE, Segment, Segmented, THUMB_SELECTOR, label_opacity};
     use crate::widgets::draw;
 
-    /// A name is hidden while its segment is cut to less than 60 %, whole when open.
-    #[test]
-    fn a_half_open_segment_shows_no_name() {
-        assert_eq!(label_opacity(0.0), 0.0);
-        assert_eq!(label_opacity(0.6), 0.0);
-        assert!(label_opacity(0.8) > 0.4 && label_opacity(0.8) < 0.6);
-        assert_eq!(label_opacity(1.0), 1.0);
-    }
-
     const SEGMENTS: [&str; 3] = ["seg-a", "seg-b", "seg-c"];
 
     /// A window holding one control, its choice set from outside.

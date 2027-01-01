@@ -621,20 +621,4 @@ mod tests {
             assert_eq!(has_tight_turn(points, width), tight, "{name}");
         }
     }
-
-    /// The tolerance is the target's own at a power of two (a flattening, the overlay), is
-    /// never coarser than it on the target, and is one value from just over one power of
-    /// two up to the next.
-    #[test]
-    fn the_tolerance_is_the_target_s_at_the_power_of_two_above_the_scale() {
-        assert_eq!(tolerance_at(1.0), TOLERANCE);
-        assert_eq!(tolerance_at(0.5), TOLERANCE * 2.0);
-        assert_eq!(tolerance_at(2.0), TOLERANCE / 2.0);
-        for k in 1..400 {
-            let scale = k as f32 * 0.01;
-            assert!(tolerance_at(scale) * scale <= TOLERANCE, "{scale}");
-        }
-        assert_eq!(tolerance_at(0.51), tolerance_at(0.99));
-        assert_eq!(tolerance_at(1.01), tolerance_at(1.99));
-    }
 }

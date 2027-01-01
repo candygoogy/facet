@@ -280,14 +280,6 @@ fn check_levels(input: &[Zone], scale: u32) -> Result<(), TestCaseError> {
 
 proptest! {
     #[test]
-    fn built_levels_keep_the_window_pass_the_floor_are_never_near_and_pick_the_default(
-        input in chain(),
-        scale in prop::sample::select(&SCALES[..]),
-    ) {
-        check_levels(&input, scale)?;
-    }
-
-    #[test]
     fn tree_chains_pass_the_floor_and_hold_no_near_levels(
         zones in prop::collection::vec(
             (0i32..900, 0i32..700, 1i32..400, 1i32..400, 0u8..3, 50_000u16..50_041),

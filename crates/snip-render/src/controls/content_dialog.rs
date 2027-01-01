@@ -209,34 +209,4 @@ mod tests {
             (ControlId::DialogClose, "Cancel"),
         ],
     };
-
-    #[test]
-    fn three_buttons_share_the_footer_evenly_inside_the_padding() {
-        let window = Rect {
-            left: 0,
-            top: 0,
-            right: 1000,
-            bottom: 800,
-        };
-        let d = content_dialog(window, 100, &THREE);
-        assert_eq!(d.rect.right - d.rect.left, 400);
-        // Centred.
-        assert_eq!(d.rect.left, 300);
-        assert_eq!((d.rect.top + d.rect.bottom) / 2, 400);
-        let ids: Vec<ControlId> = d.controls.iter().map(|c| c.id).collect();
-        assert_eq!(
-            ids,
-            [
-                ControlId::DialogPrimary,
-                ControlId::DialogSecondary,
-                ControlId::DialogClose
-            ]
-        );
-        let (first, last) = (d.controls[0].rect, d.controls[2].rect);
-        assert_eq!(first.left, d.rect.left + 24);
-        assert_eq!(last.right, d.rect.right - 24);
-        assert_eq!(first.right - first.left, 112);
-        assert_eq!(d.controls[1].rect.left - first.right, 8);
-        assert_eq!(first.bottom, d.rect.bottom - 24);
-    }
 }

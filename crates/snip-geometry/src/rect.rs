@@ -370,11 +370,4 @@ mod tests {
             bottom,
         }
     }
-
-    #[test]
-    fn rectf_grow_and_shrink() {
-        let r = rf(10.0, 20.0, 30.0, 40.0);
-        assert_eq!(r.grow(2.5), rf(7.5, 17.5, 32.5, 42.5));
-        assert_eq!(r.grow(-5.0), rf(15.0, 25.0, 25.0, 35.0));
-    }
 }

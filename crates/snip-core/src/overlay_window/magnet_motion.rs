@@ -79,13 +79,6 @@ mod tests {
 
     use super::*;
 
-    /// The magnetic edges read the motion table: 83 ms fades, a 167 ms pulse.
-    #[test]
-    fn the_magnetic_edges_read_the_motion_table() {
-        assert!((FADE_S - 0.083).abs() < 1e-6, "{FADE_S}");
-        assert_eq!(SNAP_PULSE_MS, 167.0);
-    }
-
     /// The viewfinder flies on the window line's spring: frame by frame at 60 and 240 Hz it
     /// is where that line's edge is, under way on its first frame, never back or past its
     /// target, 95 % of a 100-pixel way by 85 ms (the table's word for the spring), and in

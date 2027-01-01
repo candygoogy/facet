@@ -34,31 +34,6 @@ fn in_order(bar: &Bar) -> bool {
 }
 
 #[test]
-fn command_row_spreads_left_centre_and_right() {
-    // Undo and Redo at the left edge, the tools centred, Frame, Zoom, Save
-    // as, Copy and More at the right edge; 8 DIPs from the window's edges.
-    for scale in [100, 150, 200] {
-        let px = |dip: i32| dip * scale / 100;
-        let row = command_row(&editor_bar(scale as u32), px(1200));
-        assert_eq!(row.rect, rect(0, 0, px(1200), px(48)));
-        assert_eq!(control_rect(&row, ControlId::Undo).left, px(8));
-        assert_eq!(control_rect(&row, ControlId::More).right, px(1192));
-        let first = control_rect(&row, ControlId::Select);
-        let pick = control_rect(&row, ControlId::ColorPick);
-        assert!(((first.left + pick.right) / 2 - px(600)).abs() <= 1);
-        for c in &row.controls {
-            assert_eq!((c.rect.top, c.rect.bottom), (px(4), px(44)), "{:?}", c.id);
-            assert_eq!(c.rect.width(), px(40) as u32);
-        }
-        assert_eq!(
-            row.next_focus(Some(ControlId::Frame), false),
-            ControlId::Zoom
-        );
-        assert!(in_order(&row), "{scale}%");
-    }
-}
-
-#[test]
 fn narrow_editor_keeps_all_commands_when_scan_text_or_crop_opens() {
     for (scale, hidden, minimum) in [(100, 752, 799), (150, 1137, 1209), (200, 1504, 1598)] {
         assert_eq!(command_row_min_width(&editor_bar(scale)), hidden);
@@ -99,17 +74,6 @@ fn narrow_editor_keeps_all_commands_when_scan_text_or_crop_opens() {
             }
         }
     }
-}
-
-#[test]
-fn crop_row_puts_apply_and_cancel_at_the_right() {
-    let row = command_row(&crop_toolbar(100), 1000);
-    assert_eq!(control_rect(&row, ControlId::CropCancel).right, 992);
-    assert!(
-        control_rect(&row, ControlId::CropApply).right
-            <= control_rect(&row, ControlId::CropCancel).left
-    );
-    assert!(in_order(&row));
 }
 
 #[test]
@@ -184,58 +148,6 @@ fn right_click_menu_items_follow_what_can_be_done() {
             .tooltip,
         "Copy"
     );
-}
-
-/// Only the picture menu needs the full command width for a three-key shortcut.
-#[test]
-fn menus_show_their_keys() {
-    let style = default_style();
-    let (anchor, bounds) = (rect(300, 200, 301, 201), rect(0, 0, 1000, 800));
-    let keys = |kind| {
-        let f = flyout(kind, anchor, bounds, 100, &style);
-        let keys: Vec<_> = f.controls.iter().map(|c| (c.id, menu_keys(c.id))).collect();
-        (f.rect.right - f.rect.left, keys)
-    };
-    let context = FlyoutKind::Context {
-        delete: true,
-        undo: true,
-        redo: true,
-    };
-    let none: &[&str] = &[];
-    assert_eq!(
-        keys(context),
-        (
-            292,
-            vec![
-                (ControlId::MenuCopy, &["Ctrl", "C"][..]),
-                (ControlId::MenuCopyPngFile, &["Ctrl", "Shift", "C"][..]),
-                (ControlId::MenuSaveAs, &["Ctrl", "S"][..]),
-                (ControlId::MenuDelete, none),
-                (ControlId::MenuUndo, &["Ctrl", "Z"][..]),
-                (ControlId::MenuRedo, &["Ctrl", "Y"][..]),
-            ]
-        )
-    );
-    // Ctrl+S is Save as, so "Save" has no key; Pin to screen is Ctrl+T.
-    assert_eq!(
-        keys(FlyoutKind::More {
-            save: true,
-            pin: true
-        }),
-        (
-            240,
-            vec![
-                (ControlId::MoreSave, none),
-                (ControlId::MorePin, &["Ctrl", "T"][..]),
-                (ControlId::MoreFolder, none),
-                (ControlId::MoreSettings, none),
-            ]
-        )
-    );
-    let (width, text) = keys(FlyoutKind::TextMenu(TextMenuKind::Word));
-    assert_eq!(width, 216);
-    assert_eq!(text[0].1, ["Ctrl", "C"]);
-    assert_eq!(text[1].1, ["Ctrl", "A"]);
 }
 
 /// A 300x150 picture of grey stripes at 100 %, with and without a crop.

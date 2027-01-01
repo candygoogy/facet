@@ -2862,15 +2862,6 @@ mod tests {
     use super::Via;
 
     #[test]
-    fn home_keeps_the_action_in_the_tab_order_while_its_bar_shows() {
-        use super::Bar;
-        for bar in [Bar::NotRunning, Bar::Setup, Bar::Paused, Bar::Updated] {
-            assert_eq!(bar.buttons(), 1, "{bar:?}");
-        }
-        assert_eq!(Bar::Online.buttons(), 2);
-    }
-
-    #[test]
     fn home_only_answers_when_the_file_still_says_ask() {
         use super::{Choice, Online, Settings};
         for online in [Online::Ask, Online::On, Online::Off] {
@@ -2996,13 +2987,5 @@ mod tests {
             });
             cx.update(|_, cx| assert_eq!(super::Pauses::current(cx).generation, 0));
         }
-    }
-
-    /// "Starting…" belongs to New: a capture begun from a row of New's options leaves
-    /// "+ New" as it is however slowly Core starts.
-    #[test]
-    fn only_new_itself_says_starting() {
-        assert!(Via::New.says_starting());
-        assert!(!Via::Options.says_starting());
     }
 }

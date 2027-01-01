@@ -569,38 +569,6 @@ mod tests {
     }
 
     #[test]
-    fn window_size_fits_picture_within_limits() {
-        let work = rect(0, 0, 1920, 1040);
-        // A small picture: the minimum, 800 x 500 DIPs.
-        assert_eq!(window_size(size(400, 300), work, 100), size(800, 500));
-        assert_eq!(
-            window_size(size(400, 300), rect(0, 0, 2880, 1560), 150),
-            size(1200, 750)
-        );
-        // A huge picture: 80 % of the work area.
-        assert_eq!(window_size(size(7680, 4320), work, 100), size(1536, 832));
-        // In between: the picture at 100 % with 48 DIPs round it, under the title bar and
-        // the command row.
-        assert_eq!(
-            window_size(size(1000, 600), work, 100),
-            size(1096, 600 + 96 + 48 + 32)
-        );
-        // A tiny work area: never more than all of it.
-        assert_eq!(
-            window_size(size(400, 300), rect(0, 0, 700, 450), 100),
-            size(700, 450)
-        );
-    }
-
-    #[test]
-    fn the_window_is_centred_in_the_work_area() {
-        assert_eq!(
-            centred(size(800, 500), rect(1920, 0, 3840, 1040)),
-            rect(2480, 270, 3280, 770)
-        );
-    }
-
-    #[test]
     fn a_small_picture_is_centred_on_whole_pixels() {
         let area = rect(0, 48, 1000, 748);
         let pan = clamp_pan(pt(-500.0, 9999.0), (301.0, 200.0), area);

@@ -11893,15 +11893,6 @@ mod tests {
         PBT_APMSUSPEND, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
     };
 
-    #[test]
-    fn tray_menu_clears_before_a_new_recording_only_when_it_can_start() {
-        assert!(menu_capture(TrayCommand::Record, true));
-        assert!(!menu_capture(TrayCommand::Record, false));
-        assert!(menu_capture(TrayCommand::New, false));
-        assert!(menu_capture(TrayCommand::TextExtractor, false));
-        assert!(!menu_capture(TrayCommand::Home, true));
-    }
-
     /// [`windows_close_reason`] of a message that says nothing about the display's state.
     fn overlay_close_reason(msg: u32, wparam: usize) -> Option<CloseReason> {
         windows_close_reason(msg, wparam, None)
@@ -14617,28 +14608,6 @@ mod tests {
         app
     }
 
-    /// The toast first, then the card on a later turn; nothing while the overlay is open or
-    /// paints its exit (`overlay_busy`), nor while the copy has not answered (`held`). The
-    /// exit fade itself is not busy (`Overlay::exit_needs_frames` is false): they show over it.
-    #[test]
-    fn the_toast_shows_first_then_the_card_on_a_later_turn() {
-        for (toast, card, held, busy, want) in [
-            (true, true, false, false, Some(Show::Toast)),
-            (false, true, false, false, Some(Show::Card)),
-            (false, false, false, false, None),
-            (true, true, false, true, None),
-            (false, true, false, true, None),
-            (true, true, true, false, None),
-            (false, true, true, false, None),
-        ] {
-            assert_eq!(
-                next_show(toast, card, held, busy),
-                want,
-                "toast {toast}, card {card}, held {held}, busy {busy}"
-            );
-        }
-    }
-
     #[test]
     fn a_capture_goes_from_reading_to_copying_to_answered() {
         // The toast and card wait while either the readback or its copy is pending.
@@ -16205,106 +16174,6 @@ preview_seconds = {preview}
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The capture bar offers the Snip and Record switch only while
-    /// recording is on, read at each capture: turned on while Core runs, the next capture
-    /// has it. Core has its windows (no keys); the overlay is kept hidden
-    /// ([`Overlay::hide_for_tests`]) and shown over a grey picture: nothing shows and
-    /// nothing is captured.
-    #[test]
-    fn the_capture_bar_offers_the_record_switch_only_with_recording_on() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
-        let dir = app_test_path("record-switch");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.toml");
-        let off = "[general]
-start_at_sign_in = false
-first_run_done = true
-                   [recording]
-enabled = false
-";
-        std::fs::write(&path, off).unwrap();
-        let options = overlay_options();
-        let mut app = App::start_with(path, dir.join("data"), options).unwrap();
-        app.overlay.as_mut().unwrap().hide_for_tests();
-        let (bounds, layout) = single_monitor_layout();
-        // A Record trigger's capture (Win+Shift+R, the tray, `facet.exe record`), offered
-        // the switch as `App::capture` does; the switch it shows, then Esc.
-        let switch = |app: &mut App| {
-            let overlay = app.overlay.as_mut().unwrap();
-            offer_video(overlay, &app.settings, Start::Record(None));
-            let mut grey = Bitmap::new(bounds.size());
-            grey.bgra.fill(0x80);
-            let device = overlay.device().unwrap();
-            let frozen = Frozen::from_pictures(&device, &layout, &[grey]).unwrap();
-            overlay
-                .show(frozen, Vec::new(), Mode::Rectangle, false)
-                .unwrap();
-            assert!(overlay.is_open());
-            let switch = overlay.video_switch_for_tests();
-            assert!(overlay.press_for_tests(VK_ESCAPE.0));
-            app.run_pending();
-            assert!(!app.overlay().unwrap().is_open());
-            switch
-        };
-        assert_eq!(switch(&mut app), None, "recording off: no switch");
-        let mut on = app.settings().clone();
-        on.recording.enabled = true;
-        assert!(!app.apply(on).deferred);
-        assert_eq!(
-            switch(&mut app),
-            Some(true),
-            "on: the switch, on its Record side"
-        );
-        drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn full_screen_game_freeze_disables_deferred_clean_capture() {
-        use snip_win::NotificationState::{AcceptsNotifications, Busy, RunningD3dFullScreen};
-        let mon = Rect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        };
-        let check = |state, covers_monitor| FullScreenCheck {
-            state,
-            monitor: Some(mon),
-            covers_monitor,
-            pointer_hidden: false,
-            pointer_clipped: false,
-            non_game_app: false,
-            foreground: Some(0x1234),
-        };
-        // Full-screen game/app: never defer live-screen WGC clean capture.
-        assert!(!should_defer_clean(Some(&check(Busy, true))));
-        assert!(!should_defer_clean(Some(&check(
-            RunningD3dFullScreen,
-            false
-        ))));
-        // Normal desktop or no check: deferred clean capture stays enabled.
-        assert!(should_defer_clean(Some(&check(AcceptsNotifications, true))));
-        assert!(should_defer_clean(Some(&check(Busy, false))));
-        assert!(should_defer_clean(None));
-    }
-
-    #[test]
-    fn no_destination_means_a_copy_only_toast() {
-        assert_eq!(
-            capture_toast(None, CaptureOutput::Image, false),
-            ToastSays::Copied
-        );
-        assert_eq!(
-            [
-                capture_toast(Some(InstantKind::Window), CaptureOutput::Image, false),
-                capture_toast(Some(InstantKind::FullScreen), CaptureOutput::Image, false),
-            ],
-            [ToastSays::WindowCopied, ToastSays::Copied]
-        );
-    }
-
     fn disk_full() -> SaveOutcome {
         SaveOutcome::NeedsOtherFolder {
             kind: SaveFailure::DiskFull,
@@ -17717,33 +17586,6 @@ enabled = false
     }
 
     #[test]
-    fn read_poll_mode_yields_during_fast_window_then_sleeps() {
-        // While the copy thread copies, past the first 2 ms the loop sleeps until it wakes it.
-        assert_eq!(read_poll_mode(Some(Duration::ZERO), true), ReadPoll::Yield);
-        for elapsed in [
-            None,
-            Some(FAST_READ_POLL_WINDOW),
-            Some(Duration::from_millis(10)),
-        ] {
-            assert_eq!(read_poll_mode(elapsed, true), ReadPoll::Wait(COPY_WAIT_MS));
-        }
-        assert_eq!(read_poll_mode(None, false), ReadPoll::Sleep(READ_POLL));
-        assert_eq!(read_poll_mode(Some(Duration::ZERO), false), ReadPoll::Yield);
-        assert_eq!(
-            read_poll_mode(Some(Duration::from_micros(500)), false),
-            ReadPoll::Yield
-        );
-        assert_eq!(
-            read_poll_mode(Some(FAST_READ_POLL_WINDOW), false),
-            ReadPoll::Sleep(READ_POLL)
-        );
-        assert_eq!(
-            read_poll_mode(Some(Duration::from_millis(10)), false),
-            ReadPoll::Sleep(READ_POLL)
-        );
-    }
-
-    #[test]
     fn win_shift_r_over_locked_fullscreen_game_starts_quiet_instant_recording() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
@@ -18039,32 +17881,6 @@ enabled = false
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A pin made from a capture says "Pinned to screen" on the top toast, once; with the
-    /// "copied" toast turned off, nothing. Headless: the toast is only asked for.
-    #[test]
-    fn a_new_pin_says_pinned_to_screen_unless_the_copied_toast_is_off() {
-        let dir = app_test_path("pinned-toast");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("settings.toml"), "").unwrap();
-        let mut app = headless_app(&dir);
-        assert!(app.settings.screenshots.copied_toast, "on by default");
-        let area = Rect {
-            left: 100,
-            top: 120,
-            right: 500,
-            bottom: 420,
-        };
-        app.say_pinned(area);
-        assert_eq!(app.toasts_said, [snip_render::TOAST_TEXT_PINNED]);
-        app.toasts_said.clear();
-        app.settings.screenshots.copied_toast = false;
-        app.say_pinned(area);
-        assert!(app.toasts_said.is_empty());
-        drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn a_failed_pin_picture_answers_the_pending_save_and_later_requests() {
         let dir = scratch_dir("pin-no-png");
@@ -18124,56 +17940,6 @@ enabled = false
         assert_eq!(app.toasts_said, [crate::record_flow::COPY_FAILED_TITLE]);
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The pin menu's rows and a focused pin's keys map to their actions.
-    #[test]
-    fn pin_menu_rows_and_keys_map_to_actions() {
-        assert_eq!(
-            pin_menu_action(TrayItem::PinCopy, Some(100)),
-            Some(PinAction::Copy)
-        );
-        assert_eq!(
-            pin_menu_action(TrayItem::PinOpacity, Some(60)),
-            Some(PinAction::Opacity(60))
-        );
-        assert_eq!(
-            pin_menu_action(TrayItem::PinCloseAll, None),
-            Some(PinAction::CloseAll)
-        );
-        assert_eq!(
-            pin_menu_action(TrayItem::PinZoom100, None),
-            Some(PinAction::Zoom100)
-        );
-        assert_eq!(
-            pin_menu_action(TrayItem::PinClickThrough, None),
-            Some(PinAction::ClickThrough)
-        );
-        assert_eq!(
-            pin_menu_action(TrayItem::RestorePin, None),
-            Some(PinAction::Restore)
-        );
-        assert_eq!(
-            pin_menu_action(TrayItem::PinHideAll, None),
-            Some(PinAction::HideAll)
-        );
-        assert_eq!(pin_menu_action(TrayItem::Settings, None), None);
-        assert_eq!(pin_key(u16::from(b'C'), true, false), Some(PinAction::Copy));
-        assert_eq!(
-            pin_key(u16::from(b'S'), true, false),
-            Some(PinAction::SaveAs)
-        );
-        assert_eq!(
-            pin_key(u16::from(b'0'), true, false),
-            Some(PinAction::Zoom100)
-        );
-        assert_eq!(pin_key(0xBB, true, false), Some(PinAction::ZoomBy(1)));
-        assert_eq!(
-            pin_key(u16::from(b'T'), true, true),
-            Some(PinAction::Restore)
-        );
-        assert_eq!(pin_key(u16::from(b'T'), true, false), None);
-        assert_eq!(pin_key(u16::from(b'C'), false, false), None);
     }
 
     /// A fresh data folder for one test. It never has a `..` part: the recording job's

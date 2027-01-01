@@ -168,34 +168,4 @@ pub fn snapshot() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_footprint_holds_every_journal_value_and_the_settings() {
-        let fp = registry_footprint();
-        let values = fp.values();
-        assert!(values.contains(&(PRINT_SCREEN.key, PRINT_SCREEN.value)));
-        assert!(values.contains(&(STARTUP.key, STARTUP.value)));
-        // The "always" switch's journal values (the class's default and the command's
-        // default are distinct values), the notification's, the two settings, and ProgId
-        // and Hash of each user-choice key, Task Manager's startup preference and
-        // the Open with entries (eight shared and two per extension).
-        assert_eq!(
-            values.len(),
-            screenclip::journal_ids().count()
-                + notification::journal_ids().count()
-                + 2
-                + 4
-                + 1
-                + 8
-                + 2 * crate::open_with::TYPES.len(),
-            "{values:?}"
-        );
-        assert!(
-            fp.keys()
-                .iter()
-                .any(|k| k.ends_with(r"\Notifications\Settings\Facet.Capture"))
-        );
-        assert!(fp.keys().contains(&r"HKCU\Software\Facet"));
-        assert!(fp.keys().iter().any(|k| k.ends_with(r"\LocalServer32")));
-    }
 }

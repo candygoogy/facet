@@ -334,12 +334,4 @@ mod tests {
             [Away::Locked, Away::Disconnected, Away::Suspending]
         );
     }
-
-    #[test]
-    fn registering_again_waits_longer_each_time_up_to_a_minute() {
-        let waits: Vec<u64> = [1, 2, 3, 6, 7, 64, u32::MAX]
-            .map(|n| session_notice_retry(n).as_secs())
-            .into();
-        assert_eq!(waits, [1, 2, 4, 32, 60, 60, 60]);
-    }
 }

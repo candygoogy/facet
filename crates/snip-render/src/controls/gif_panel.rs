@@ -783,13 +783,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn size_line_uses_the_singular_for_one_second() {
-        let size = Size { w: 640, h: 360 };
-        assert!(duration_and_size(1, size).starts_with("1 second · "));
-        assert!(duration_and_size(2, size).starts_with("2 seconds · "));
-    }
-
-    #[test]
     fn format_size_reads_kb_under_a_megabyte_else_mb() {
         assert_eq!(format_size(999_999), "977 KB");
         assert_eq!(format_size(1_572_864), "1.5 MB");

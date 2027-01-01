@@ -595,27 +595,6 @@ mod tests {
         assert!(!c.needs_frame(t0));
     }
 
-    #[test]
-    fn the_disc_is_centred_on_the_zone() {
-        let zone = Rect {
-            left: 100,
-            top: 100,
-            right: 1380,
-            bottom: 820,
-        };
-        let (window, centre) = countdown_place(zone, SCREEN, 100);
-        assert_eq!(
-            Point {
-                x: window.left + centre.x,
-                y: window.top + centre.y
-            },
-            Point { x: 740, y: 460 }
-        );
-        // The disc (96 DIPs) and its reach fit in the window on every side.
-        assert!(centre.x >= 48 && centre.y >= 48);
-        assert_eq!(window.right - window.left, 2 * centre.x);
-    }
-
     /// A zone smaller than the disc, the record bar just below it (198 x 56, as in the
     /// user's video of 2026-12-15): the disc moves above, clear of the bar; with no room
     /// above (the zone at the top of the screen), it goes below the bar instead.

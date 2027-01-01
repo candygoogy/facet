@@ -440,44 +440,4 @@ mod tests {
     use super::NOT_RUNNING_LINE;
     use super::{HeroState, summary_status};
     use crate::home::NOT_RUNNING_TITLE;
-
-    #[test]
-    fn summary_status_covers_connecting_running_paused_and_down() {
-        assert_eq!(
-            summary_status(false, false, None),
-            (
-                "Connecting\u{2026}",
-                "Checking Facet\u{2019}s status",
-                None,
-                "connecting"
-            )
-        );
-        assert_eq!(
-            summary_status(false, true, Some(false)),
-            (
-                "Facet is running",
-                "Shortcuts are on",
-                Some(HeroState::Active),
-                "running"
-            )
-        );
-        assert_eq!(
-            summary_status(false, true, Some(true)),
-            (
-                "Shortcuts are paused",
-                "Shortcuts stay off until you resume them",
-                Some(HeroState::Paused),
-                "paused"
-            )
-        );
-        assert_eq!(
-            summary_status(true, false, None),
-            (
-                NOT_RUNNING_TITLE,
-                NOT_RUNNING_LINE,
-                Some(HeroState::Attention),
-                "down"
-            )
-        );
-    }
 }

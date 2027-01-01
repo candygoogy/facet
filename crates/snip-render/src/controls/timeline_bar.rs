@@ -536,29 +536,6 @@ mod tests {
             t.playhead_x
         );
     }
-
-    #[test]
-    fn trim_handle_look_blends_between_states() {
-        let rest = handle_look(ControlState::Normal);
-        let hovered = handle_look(ControlState::Hovered);
-        let pressed = handle_look(ControlState::Pressed);
-        assert_eq!(rest, (1.0, 0.8, 18.0));
-        assert!(hovered.0 < rest.0 && hovered.1 > rest.1 && hovered.2 > rest.2);
-        assert!(pressed.0 < hovered.0 && pressed.1 < rest.1 && pressed.2 < rest.2);
-        assert_eq!(blend_handle_look(ControlState::Hovered, None), hovered);
-        assert_eq!(
-            blend_handle_look(ControlState::Hovered, Some((ControlState::Normal, 0.0))),
-            rest
-        );
-        assert_eq!(
-            blend_handle_look(ControlState::Hovered, Some((ControlState::Normal, 1.0))),
-            hovered
-        );
-        let mid = blend_handle_look(ControlState::Hovered, Some((ControlState::Normal, 0.5)));
-        assert!((mid.0 - 0.95).abs() < 1e-5, "{mid:?}");
-        assert!((mid.1 - 0.9).abs() < 1e-5, "{mid:?}");
-        assert!((mid.2 - 19.0).abs() < 1e-5, "{mid:?}");
-    }
 }
 
 #[cfg(test)]

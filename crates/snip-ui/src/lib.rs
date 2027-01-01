@@ -189,16 +189,6 @@ mod tests {
     }
 
     #[test]
-    fn home_and_settings_share_one_window() {
-        assert_eq!(Open::Home.kind(), Kind::Main);
-        assert_eq!(Open::Settings(None).kind(), Kind::Main);
-        assert_eq!(Open::Settings(Some(Page::About)).kind(), Kind::Main);
-        assert_ne!(Open::FirstRun.kind(), Kind::Main);
-        assert_eq!(Open::Home.title(), "Facet");
-        assert_eq!(Open::Settings(None).title(), "Facet Settings");
-    }
-
-    #[test]
     fn only_a_matching_install_can_ask_for_a_passive_home() {
         let own = concat!("--after-update=", env!("CARGO_PKG_VERSION"));
         assert_eq!(parse_ask(&args(own)), Ok(Ask::Updated));

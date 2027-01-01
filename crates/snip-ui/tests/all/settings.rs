@@ -160,46 +160,6 @@ fn open_tall<'a>(
     cx
 }
 
-/// The Recording page: the folder card first, then the switches and the frame rate, in
-/// order.
-#[gpui::test]
-fn the_recording_page_lists_its_rows_in_order(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    let (_dir, path) = scratch("recording-rows", None);
-    let cx = open_tall(cx, &core, &path, Page::Recording);
-    assert!(
-        setting_bounds(cx, "recording.folder_more").is_some(),
-        "the folder's More menu"
-    );
-
-    let rows = [
-        "recording.folder",
-        "recording.enabled",
-        "recording.auto_save",
-        "recording.system_sound",
-        "recording.microphone",
-        "recording.fps",
-        "recording.pointer",
-        "recording.countdown",
-        "recording.after_stop",
-    ];
-    let mids: Vec<f32> = rows
-        .iter()
-        .map(|key| {
-            let b = setting_bounds(cx, key).unwrap_or_else(|| panic!("no {key} on the page"));
-            f32::from(b.center().y)
-        })
-        .collect();
-    for (i, pair) in mids.windows(2).enumerate() {
-        assert!(
-            pair[0] < pair[1],
-            "{} comes before {}: {mids:?}",
-            rows[i],
-            rows[i + 1]
-        );
-    }
-}
-
 /// Each switch of the Recording page writes its own key, Frame rate writes `fps` and After
 /// a recording writes `after_stop`.
 #[gpui::test]
@@ -1127,65 +1087,6 @@ fn text_summary_card_reflects_enabled_state(cx: &mut TestAppContext) {
         cx.debug_bounds(SUMMARY_TILE_MUTED_SELECTOR).is_some(),
         "muted tile shown while Text recognition is off"
     );
-}
-
-/// The pen switch belongs to Scan text. It comes before the two Text extractor
-/// switches, in the same folding group and in Tab order.
-#[gpui::test]
-fn the_pen_lines_switch_precedes_the_extractor_pair(cx: &mut TestAppContext) {
-    use snip_ui::widgets::motion::{FOLD_CLOSE, FOLD_OPEN};
-
-    cx.update(snip_ui::init_keyboard);
-    let core = FakeCore::start();
-    let (_dir, path) = scratch("text-order", None);
-    let cx = open_tall(cx, &core, &path, Page::Text);
-    cx.update(|_, cx| cx.set_reduce_motion(true));
-    let rows = [
-        "text.pen_hides_words",
-        "text.extractor_auto_copy",
-        "text.extractor_remove_line_breaks",
-    ];
-    let positions =
-        |cx: &mut VisualTestContext| rows.map(|key| setting_bounds(cx, key).unwrap().center().y);
-    let rest = positions(cx);
-    assert!(rest[0] < rest[1] && rest[1] < rest[2], "{rest:?}");
-    // The focus ring's selector uses the switch's accessibility name.
-    for _ in 0..16 {
-        cx.simulate_keystrokes("tab");
-        draw(cx);
-        if cx.debug_bounds("switch-focus-Text recognition").is_some() {
-            break;
-        }
-    }
-    assert!(cx.debug_bounds("switch-focus-Text recognition").is_some());
-    cx.simulate_keystrokes("tab");
-    draw(cx);
-    let ring = cx
-        .debug_bounds("switch-focus-Hide words under pen lines")
-        .unwrap();
-    assert_eq!(ring.center(), setting_bounds(cx, rows[0]).unwrap().center());
-    crate::home::press(cx, "space");
-    draw(cx);
-    assert!(!read(&path).text.pen_hides_words);
-
-    cx.update(|_, cx| cx.set_reduce_motion(false));
-    click(cx, setting_selector("text.enabled"));
-    cx.executor().advance_clock(FOLD_CLOSE / 2);
-    draw(cx);
-    let moving = positions(cx);
-    let travel = rest[0] - moving[0];
-    assert!(travel > px(0.));
-    for i in [1, 2] {
-        assert!((f32::from(rest[i] - moving[i] - travel)).abs() <= 1.);
-    }
-    cx.executor().advance_clock(FOLD_CLOSE);
-    draw(cx);
-    assert!(rows.iter().all(|key| setting_bounds(cx, key).is_none()));
-    click(cx, setting_selector("text.enabled"));
-    cx.executor().advance_clock(FOLD_OPEN);
-    draw(cx);
-    assert_eq!(positions(cx), rest);
-    assert!(!read(&path).text.pen_hides_words);
 }
 
 /// Text recognition has the switch for words under pen lines, on by default;

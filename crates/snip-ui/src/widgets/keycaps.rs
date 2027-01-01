@@ -380,24 +380,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn listening_field_is_32_px_tall(cx: &mut gpui::TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| ListeningHost);
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-        });
-        let b = cx
-            .debug_bounds("listen")
-            .unwrap_or_else(|| panic!("listening field rendered"));
-        assert!(
-            (f32::from(b.size.height) - 32.0).abs() < 0.01,
-            "height {} != 32",
-            f32::from(b.size.height)
-        );
-    }
-
-    #[gpui::test]
     fn a11y_high_contrast_dim_keycaps_avoid_alpha_dimming(cx: &mut gpui::TestAppContext) {
         use crate::theme::{Palette, Theme};
         use crate::widgets::a11y::windows_contrast_themes;

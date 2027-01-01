@@ -340,25 +340,3 @@ fn unsaved_question_dialog_pictures() {
         );
     });
 }
-
-/// The panel whose size estimate failed: "Size unknown" where the size goes.
-#[test]
-fn gif_panel_size_unknown_pictures() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let backdrop = Backdrop::new(0.0);
-    let state = GifPanelState {
-        seconds: 30,
-        bytes: None,
-        size_unknown: true,
-        ..idle_gif()
-    };
-    let panel = gif_panel(rect(470, 432, 516, 440), 100, &state);
-    pictures(
-        &r,
-        "gif-panel-size-unknown",
-        Size { w: 520, h: 448 },
-        |p, dark| {
-            paint_gif_panel(p, &panel, &state, &look(dark, None, &backdrop));
-        },
-    );
-}

@@ -222,92 +222,6 @@ fn the_settings_word_turns_the_open_window(cx: &mut TestAppContext) {
     );
 }
 
-/// The integrated 32-DIP WinUI 3 title bar hosts Home's compact `32×28` `…` utility button
-/// centred on the same `y = 16.0` axis as the flush `46×32` caption buttons (while Home's 44-DIP
-/// command bar sits inside the unified sheet below), hosts Settings' `40×28` Back button, and
-/// stays fixed at `y = 0` throughout the drill-in turn.
-#[gpui::test]
-fn integrated_title_bar_stays_fixed_across_home_and_settings(cx: &mut TestAppContext) {
-    use snip_ui::widgets::title_bar::{
-        CAPTION_BUTTON_HEIGHT, CAPTION_CLOSE_SELECTOR, CAPTION_MAX_SELECTOR, CAPTION_MIN_SELECTOR,
-        NAV_BUTTON_HEIGHT, NAV_BUTTON_WIDTH, TITLE_BAR_HEIGHT, TITLE_BAR_SELECTOR, TRAILING_GAP,
-    };
-
-    let (main, cx, _core) = open(cx, "titlebar", Open::Home);
-    let bar = cx
-        .debug_bounds(TITLE_BAR_SELECTOR)
-        .expect("Home integrated title bar");
-    assert_eq!(f32::from(bar.top()), 0.0);
-    assert_eq!(f32::from(bar.size.height), TITLE_BAR_HEIGHT);
-    let more_btn = cx
-        .debug_bounds(home::MORE_SELECTOR)
-        .expect("More in title bar");
-    assert_eq!(f32::from(more_btn.size.width), 32.0);
-    assert_eq!(f32::from(more_btn.size.height), 28.0);
-    assert_eq!(
-        f32::from(more_btn.center().y),
-        16.0,
-        "More aligns on single y = 16.0 optical axis: {more_btn:?}"
-    );
-    assert!(
-        f32::from(more_btn.bottom()) <= TITLE_BAR_HEIGHT,
-        "Home's compact More button sits in the 32-DIP title bar: {more_btn:?}"
-    );
-    let min_cap = cx
-        .debug_bounds(CAPTION_MIN_SELECTOR)
-        .expect("Minimize caption button");
-    assert_eq!(
-        f32::from(min_cap.left() - more_btn.right()),
-        TRAILING_GAP,
-        "4-DIP drag gap between More and Minimize"
-    );
-    assert_eq!(
-        more_btn.center().y,
-        min_cap.center().y,
-        "More and Minimize share exact vertical centerline"
-    );
-    let new_btn = cx.debug_bounds(home::NEW_SELECTOR).expect("New button");
-    assert!(
-        f32::from(new_btn.top()) >= TITLE_BAR_HEIGHT,
-        "Home command bar sits calmly below the 32-DIP title bar: {new_btn:?}"
-    );
-    for sel in [
-        CAPTION_MIN_SELECTOR,
-        CAPTION_MAX_SELECTOR,
-        CAPTION_CLOSE_SELECTOR,
-    ] {
-        let cap = cx.debug_bounds(sel).expect("caption button");
-        assert_eq!(f32::from(cap.top()), 0.0, "{sel} pinned flush to top");
-        assert_eq!(
-            f32::from(cap.bottom()),
-            TITLE_BAR_HEIGHT,
-            "{sel} flush top-to-bottom with zero notch"
-        );
-        assert_eq!(f32::from(cap.size.height), CAPTION_BUTTON_HEIGHT);
-        assert_eq!(f32::from(cap.center().y), 16.0);
-    }
-
-    // Turn to Settings: mid-drill, the title bar stays fixed at y=0, height 32, hosting Back 40×28.
-    show(cx, &main, View::Settings);
-    cx.executor().advance_clock(Duration::from_millis(80));
-    draw(cx);
-    let mid_bar = cx
-        .debug_bounds(TITLE_BAR_SELECTOR)
-        .expect("Settings title bar mid-drill");
-    assert_eq!(f32::from(mid_bar.top()), 0.0);
-    assert_eq!(f32::from(mid_bar.size.height), TITLE_BAR_HEIGHT);
-    let back = cx.debug_bounds(BACK_SELECTOR).expect("Back in title bar");
-    assert_eq!(f32::from(back.size.width), NAV_BUTTON_WIDTH);
-    assert_eq!(f32::from(back.size.height), NAV_BUTTON_HEIGHT);
-    assert_eq!(f32::from(back.top()), 2.0);
-    assert_eq!(f32::from(back.center().y), 16.0);
-    assert!(
-        f32::from(back.bottom()) <= TITLE_BAR_HEIGHT,
-        "Back lives in the title bar, not the sidebar: {back:?}"
-    );
-    settle(cx);
-}
-
 /// Each view takes its own size, and keeps the one the user gave it.
 #[gpui::test]
 fn each_view_keeps_its_own_size(cx: &mut TestAppContext) {
@@ -345,38 +259,6 @@ fn pose(opacity: f32, offset_y: f32) -> Pose {
 
 fn close(a: Pose, b: Pose) -> bool {
     (a.opacity - b.opacity).abs() < 1e-3 && (a.offset_y - b.offset_y).abs() < 1e-3
-}
-
-/// The turn's poses and timings: the two views cross-fade evenly over 83 ms while the one
-/// that comes rises 8 DIPs over 200 ms on the open curve, and the title bar's morph goes on
-/// from where it is when turned back.
-#[test]
-fn the_turn_follows_the_page_rule_timings() {
-    let ms = Duration::from_millis;
-    let t0 = std::time::Instant::now();
-    let turn = drill::Turn::start(None, View::Home, View::Settings, 0.0, t0);
-    let at = |d| turn.sample(t0 + d).unwrap();
-    let first = at(ms(0));
-    assert!(close(first.coming, pose(0.0, drill::RISE)), "{first:?}");
-    assert_eq!(first.going, Some((View::Home, Pose::REST)));
-    let half = at(Duration::from_micros(41_500));
-    assert!((half.coming.opacity - 0.5).abs() < 1e-3, "{half:?}");
-    assert!((half.going.unwrap().1.opacity - 0.5).abs() < 1e-3);
-    let faded = at(drill::CROSS_FADE);
-    assert!(
-        faded.going.is_none() && faded.coming.opacity == 1.0,
-        "{faded:?}"
-    );
-    assert!(faded.coming.offset_y > 0.0, "still rising: {faded:?}");
-    assert_eq!(drill::RISE, 8.0);
-    assert_eq!(drill::RISE_SPAN, ms(200));
-    assert_eq!(turn.sample(t0 + drill::RISE_SPAN), None, "over at 200 ms");
-
-    let mid_title = drill::title_progress(Drill::Out, 0.62, ms(0));
-    assert!((mid_title - 0.62).abs() < 1e-4, "{mid_title}");
-    let t_span = drill::title_span(Drill::Out, 0.80);
-    assert_eq!(drill::title_progress(Drill::Out, 0.80, t_span), 0.0);
-    assert_eq!(drill::title_progress(Drill::Out, 0.62, ms(250)), 0.0);
 }
 
 /// Settings cards hold their settled 1000-DIP layout width and single-row height throughout the

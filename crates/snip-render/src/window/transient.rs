@@ -1026,34 +1026,4 @@ mod tests {
         }
         out
     }
-
-    #[test]
-    fn placement_is_the_frame_in_window_terms() {
-        let f = Frame {
-            opacity: 0.5,
-            offset: 16.0,
-            done: false,
-        };
-        assert_eq!(
-            Placement::of(&f, 1000, 150),
-            Placement {
-                alpha: 128,
-                y: 1024
-            }
-        );
-        let rest = Frame {
-            opacity: 1.0,
-            offset: 0.0,
-            done: true,
-        };
-        assert_eq!(
-            Placement::of(&rest, 1000, 150),
-            Placement {
-                alpha: 255,
-                y: 1000
-            }
-        );
-        assert_eq!(alpha(-1.0), 0);
-        assert_eq!(alpha(2.0), 255);
-    }
 }

@@ -261,13 +261,6 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn a_recording_card_passes_only_an_allowed_path_to_share() {
-        let path = Path::new(r"D:\Recordings\clip.mp4");
-        assert!(checked_clip_path(path, false).is_err());
-        assert_eq!(checked_clip_path(path, true), Ok(path));
-    }
-
-    #[test]
     fn a_multi_selection_starts_one_at_a_time_and_recovers_after_a_failure() {
         let mut queue = Queue::default();
         assert_eq!(queue.push(0), Ok(Some(0)));

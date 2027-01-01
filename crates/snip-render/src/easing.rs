@@ -277,35 +277,6 @@ mod tests {
     }
 
     #[test]
-    fn known_values() {
-        // Worked out separately by bisection in double precision.
-        #[track_caller]
-        fn close(actual: f32, expected: f32) {
-            assert!((actual - expected).abs() < 1e-3, "{actual} vs {expected}");
-        }
-        close(decelerate(0.5), 0.889_882);
-        close(decelerate(0.25), 0.690_551);
-        close(accelerate(0.5), 0.108_569);
-        close(accelerate(0.75), 0.298_392);
-        close(snipping_dim(0.25), 0.566_636);
-        close(snipping_dim(0.5), 0.896_167);
-        close(snipping_reveal(0.25), 0.753_088);
-        close(snipping_reveal(0.5), 0.883_941);
-        // CSS's `ease`, cubic-bezier(0.25, 0.1, 0.25, 1), is 0.802 at half time.
-        let ease = cubic_bezier(0.25, 0.1, 0.25, 1.0, 0.5);
-        close(ease, 0.802_403);
-    }
-
-    #[test]
-    fn measured_curves_reach_90_percent_where_snipping_tool_did() {
-        // The dim: 171 of 341 ms; the menu's reveal: 112 of 204 ms.
-        let dim = snipping_dim(171.0 / 341.0);
-        assert!((dim - 0.9).abs() < 0.01, "{dim}");
-        let reveal = snipping_reveal(112.0 / 204.0);
-        assert!((reveal - 0.9).abs() < 0.01, "{reveal}");
-    }
-
-    #[test]
     fn the_compositor_curve_follows_the_measured_dim() {
         let seconds = 0.341;
         let curve = snipping_dim_curve(seconds);

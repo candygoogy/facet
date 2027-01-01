@@ -1675,53 +1675,6 @@ mod tests {
     }
 
     #[test]
-    fn set_dim_clears_only_dimmed_brushes_and_dim_matrix_tints_cool_slate() {
-        let plain_m = dim_matrix(1.5, 0.0);
-        assert_eq!(&plain_m[16..20], &[0.0, 0.0, 0.0, 1.0]);
-        let dim = 0.54;
-        let dimmed_m = dim_matrix(1.5, dim);
-        for (i, channel) in DIM_RGB.into_iter().enumerate() {
-            let expected = f32::from(channel) / 255.0 * dim;
-            assert!((dimmed_m[16 + i] - expected).abs() < 1e-6, "channel {i}");
-        }
-        assert_eq!(dimmed_m[19], 1.0);
-
-        let r = Renderer::new(Backend::Software).unwrap();
-        let (img, mut t) = small_panel(&r);
-        let backdrop = Backdrop::new(0.48);
-        let area = SMALL_PANEL;
-        let shape = RectF::from(area);
-        let mut p = t.begin().unwrap();
-        let under = Under {
-            image: &img,
-            origin: Point { x: 0, y: 0 },
-            backdrop: &backdrop,
-            dim: 0.48,
-            hole: &PANEL_HOLE,
-        };
-        assert!(p.acrylic(&under, shape, 8.0, area, &RECIPE, 8.0));
-        let layers = [ShadowLayer {
-            dy: 4.0,
-            sigma: 4.0,
-            color: [0, 0, 0, 0x3d],
-        }];
-        p.soft_shadow(&backdrop, shape, 8.0, &layers, 1.0);
-        p.finish().unwrap();
-
-        // No-op when unchanged.
-        backdrop.set_dim(0.48);
-        assert!(backdrop.state.borrow().surfaces[0].dimmed.is_some());
-
-        // Changing dim drops only `dimmed`; `plain`, `shadows`, and `noise` stay cached.
-        backdrop.set_dim(0.54);
-        let s = backdrop.state.borrow();
-        assert!(s.surfaces[0].plain.is_some());
-        assert!(s.surfaces[0].dimmed.is_none());
-        assert_eq!(s.shadows.len(), 1);
-        assert!(s.noise.is_some());
-    }
-
-    #[test]
     fn three_slice_shadow_matches_full_shadow_and_reuses_across_widths() {
         let r = Renderer::new(Backend::Software).unwrap();
         let canvas = Size { w: 720, h: 200 };

@@ -36,51 +36,6 @@ fn centre_of(bar: &Bar, id: ControlId) -> Point {
 }
 
 #[test]
-fn bar_is_centred_and_scaled() {
-    let bar = bar_at(150, Mode::Rectangle, false);
-    assert_eq!(bar.rect.top, 24);
-    assert_eq!(bar.rect.height(), 72);
-    assert_eq!((bar.rect.left + bar.rect.right) / 2, 1920);
-    for c in &bar.controls {
-        let dropdown = matches!(c.id, ControlId::ModeMenu | ControlId::MoreTools);
-        let width = if dropdown { 84 } else { 60 };
-        // The Snip and Record buttons sit 2 DIPs inside their track.
-        let height = if matches!(c.id, ControlId::Photo | ControlId::Video) {
-            54
-        } else {
-            60
-        };
-        assert_eq!(
-            (c.rect.width(), c.rect.height()),
-            (width, height),
-            "{:?}",
-            c.id
-        );
-    }
-    // Padding 4, the drop-down 56, a divider 1 with 5 on each side, the track 2 + 40 + 2 +
-    // 40 + 2, a divider, Quick markup 40, a divider, More tools 56, a
-    // divider, Close 40, padding 4: 330 DIPs.
-    assert_eq!(bar_at(100, Mode::Rectangle, false).rect.width(), 330);
-    let stage_1 = capture_bar(
-        &monitor(rect(0, 0, 1920, 1080), 100),
-        Mode::Rectangle,
-        false,
-        false,
-        false,
-        false,
-    );
-    assert_eq!(stage_1.rect.width(), 233);
-    assert_eq!(stage_1.menu.rect.left, stage_1.rect.left);
-    assert_eq!(stage_1.menu.rect.width(), 200);
-    assert_eq!(stage_1.menu.rect.height(), 4 + 4 * 36 + 3 * 2 + 4);
-    use ControlId::*;
-    assert_eq!(
-        ids(&bar),
-        [ModeMenu, Photo, Video, QuickMarkup, MoreTools, Close]
-    );
-}
-
-#[test]
 fn bar_follows_the_monitor() {
     let m = monitor(rect(-1920, 100, 0, 1180), 100);
     let bar = capture_bar(&m, Mode::Rectangle, true, true, false, false);

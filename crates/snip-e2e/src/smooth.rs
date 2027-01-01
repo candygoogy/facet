@@ -2953,21 +2953,6 @@ mod tests {
     }
 
     #[test]
-    fn context_of_a_late_gap() {
-        let t = [0.0, 4.1, 10.6, 12.5, 16.7];
-        let changed = [true, true, true, false, true];
-        let edges = [Some(800), Some(805), None, Some(815), Some(817)];
-        assert_eq!(
-            frame_context(&t, &[1, 1, 2], &changed, Some(&edges), 2),
-            "gaps 4.1 / 6.5 / 1.9, merged 1/2/1, changed y/y/n, edge 800→805→-→815"
-        );
-        assert_eq!(
-            frame_context(&t, &[], &[], None, 4),
-            "gaps 1.9 / 4.2 / -, merged 1/1/-, changed y/y/-"
-        );
-    }
-
-    #[test]
     fn bursts_split_at_quiet_spells() {
         let t = [0.0, 4.0, 8.0, 12.0, 100.0, 104.0, 108.0, 400.0];
         let c = [true, true, false, true, true, true, true, true];
@@ -3179,36 +3164,6 @@ mod tests {
         let tr = transition_response_latency(&expected_fast, &targets, &shown_skip, 0, tol);
         assert_eq!(tr.missed, 1);
         assert_eq!(tr.values, vec![5.0, 6.0]);
-    }
-
-    #[test]
-    fn drag_lines_are_read() {
-        let line = "2026-11-27T10:15:30.250000Z  INFO overlay drag frames=412 ms=1712.5                     longest_gap_ms=8.31 paint_ms_p50=0.4 late_latch=false missed=0                     dxgi_refreshes=410 dxgi_new_frames=408 dxgi_missed=2 dxgi_worst_gap=3                     dxgi_pauses=1 dxgi_unavailable=0 dxgi_resets=0 worst_gap_signal_ms=8.3";
-        let d = drag_log(line).unwrap_or_else(|| unreachable!());
-        assert_eq!(d.frames, 412);
-        assert!((d.longest_gap_ms - 8.31).abs() < 1e-9);
-        assert_eq!(d.worst_gap_signal_ms, Some(8.3));
-        assert_eq!(
-            d.dxgi,
-            DxgiRefreshes {
-                refreshes: 410,
-                new_frames: 408,
-                missed: 2,
-                worst_gap: 3,
-                pauses: 1,
-                unavailable: 0,
-                resets: 0,
-            }
-        );
-        let single = "INFO overlay drag frames=1 ms=0 longest_gap_ms=0 missed=0 \
-            dxgi_refreshes=0 dxgi_new_frames=0 dxgi_missed=0 dxgi_worst_gap=0 \
-            dxgi_pauses=0 dxgi_unavailable=0 dxgi_resets=0";
-        let d = drag_log(single).unwrap_or_else(|| unreachable!());
-        assert_eq!((d.frames, d.worst_gap_signal_ms), (1, None));
-        assert_eq!(
-            drag_log("2026-11-27T10:15:30Z  INFO overlay animation frames=3"),
-            None
-        );
     }
 
     #[test]

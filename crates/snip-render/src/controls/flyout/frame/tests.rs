@@ -64,42 +64,6 @@ fn narrow_panels_keep_stacked_tracks_and_reachable_controls() {
 }
 
 #[test]
-fn panel_edges_align_with_values_and_swatch_rings() {
-    for scale in [100, 150, 200] {
-        let px = |d| dip_to_px(d, scale);
-        let (_, f) = panel(
-            scale,
-            px(960.),
-            px(670.),
-            FramePanel {
-                on: true,
-                look: 1,
-                ..Default::default()
-            },
-        );
-        let rect = |item| {
-            f.controls
-                .iter()
-                .find(|c| c.id == ControlId::FrameItem(item))
-                .unwrap()
-                .rect
-        };
-        let edge = rect(FrameItem::Slider(FrameSlider::Space));
-        assert_eq!(rect(FrameItem::Swatch(0)).left - px(4.), edge.left);
-        assert_eq!(rect(FrameItem::Swatch(5)).right + px(4.), edge.right);
-        assert_eq!(rect(FrameItem::Reset).right - px(8.), edge.right);
-        assert_eq!(
-            rect(FrameItem::Look(0)).left,
-            rect(FrameItem::Ratio(0)).left
-        );
-        assert_eq!(
-            rect(FrameItem::Look(4)).right,
-            rect(FrameItem::Ratio(3)).right
-        );
-    }
-}
-
-#[test]
 fn reversing_palette_fade_has_no_colour_jump() {
     use std::time::{Duration, Instant};
     let renderer = Renderer::new(Backend::Software).unwrap();

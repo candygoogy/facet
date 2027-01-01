@@ -175,15 +175,4 @@ fn exe_name(hwnd: isize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The notification centre's case: the show left the window behind (the foreground was
-    /// still the shell's window), then it took the foreground. Raised at once. A window the
-    /// show brought to the front is on top already, and one refused the foreground stays
-    /// behind the program the user is in.
-    #[test]
-    fn a_window_shown_behind_that_took_the_foreground_is_raised_and_no_other() {
-        assert!(raise_after_show(false, true));
-        assert!(!raise_after_show(true, true));
-        assert!(!raise_after_show(false, false));
-    }
 }

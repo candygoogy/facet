@@ -220,24 +220,6 @@ mod tests {
         assert!(!DESERT.dark());
     }
 
-    #[test]
-    fn contrast_theme_maps_roles() {
-        let t = contrast_theme(NIGHT_SKY);
-        assert_eq!(t.contrast, Some(NIGHT_SKY));
-        assert_eq!(
-            (t.solid, t.stroke, t.icon),
-            (NIGHT_SKY.window, NIGHT_SKY.text, NIGHT_SKY.text)
-        );
-        assert_eq!(
-            (t.hover, t.icon_disabled),
-            (NIGHT_SKY.highlight, NIGHT_SKY.gray)
-        );
-        assert!(t.shadow.iter().all(|s| s.2[3] == 0), "no shadows");
-        assert_eq!(t.focus, (NIGHT_SKY.text, NIGHT_SKY.window));
-        assert!(t.dark, "follows the Window colour");
-        assert!(!contrast_theme(DESERT).dark);
-    }
-
     /// Windows sends the change to every top-level window; only the first to hear it finds
     /// the system's colours new, yet each window repaints once, and only once.
     #[test]

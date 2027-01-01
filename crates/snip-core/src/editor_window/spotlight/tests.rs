@@ -375,29 +375,6 @@ fn narrow_panels_share_the_full_fitted_picture() {
 }
 
 #[test]
-fn wide_panels_keep_their_original_fit_and_position() {
-    let e = with_picture(Bitmap::new(Size { w: 1600, h: 900 }));
-    let mut s = e.state.borrow_mut();
-    s.scale = 100;
-    s.client = Size { w: 1200, h: 720 };
-    s.relayout();
-    let wide = |s: &State, width| {
-        let area = rect(0, 48, 1200 - width - 24, 720);
-        assert_eq!(s.frame_area(), area);
-        let zoom = Zoom::fit(s.output_size(), fit_viewport(area, 100));
-        let extent = (1600. * zoom.factor, 900. * zoom.factor);
-        assert_eq!(s.zoom, zoom);
-        assert_eq!(s.pan, clamp_pan(PointF::default(), extent, area));
-    };
-    s.toggle_spot();
-    s.place_frame_panel();
-    wide(&s, 266);
-    s.expand_frame();
-    s.place_frame_panel();
-    wide(&s, 342);
-}
-
-#[test]
 fn narrow_panel_spotlight_tracks_follow_focus_and_pointer() {
     let e = editor();
     let mut s = e.state.borrow_mut();

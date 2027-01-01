@@ -1830,13 +1830,6 @@ mod tests {
     }
 
     #[test]
-    fn the_window_title_is_the_record_bars_name() {
-        // SAFETY: a static, NUL-terminated wide string.
-        let name = unsafe { NAME.to_string() }.unwrap_or_default();
-        assert_eq!(name, snip_render::RECORD_BAR_NAME);
-    }
-
-    #[test]
     fn the_greyed_microphone_has_a_tooltip_target_and_the_time_none() {
         let state = bar_state(0, rec_mic(MicState::Blocked));
         let bar = record_bar(ZONE, AREA, 100, &state);

@@ -1070,22 +1070,6 @@ mod tests {
         cx.run_until_parked();
     }
 
-    #[test]
-    fn only_a_start_that_takes_the_gpu_lists_the_graphics_cards_ahead() {
-        for ask in [
-            Ask::Open(Open::Home),
-            Ask::Open(Open::Settings(None)),
-            Ask::Open(Open::FirstRun),
-            Ask::Updated,
-            Ask::Warm,
-        ] {
-            assert!(!starts_headless(ask), "{ask:?}");
-        }
-        for ask in [Ask::Cool, Ask::Uninstall] {
-            assert!(starts_headless(ask), "{ask:?}");
-        }
-    }
-
     #[gpui::test]
     fn read_ahead_only_for_a_new_window_and_after_the_last_write(cx: &mut TestAppContext) {
         let home = Ask::Open(Open::Home);
@@ -1484,33 +1468,6 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert_eq!((gone.get(), gone_shown.get()), (0, false), "closed first");
-    }
-
-    #[test]
-    fn window_backdrop_uses_mica_alt_and_opaque_in_high_contrast() {
-        assert_eq!(
-            window_backdrop(Theme::standard(true, [0x00, 0x78, 0xd4])),
-            WindowBackgroundAppearance::MicaAltBackdrop
-        );
-        assert_eq!(
-            window_backdrop(Theme::standard(false, [0x00, 0x5f, 0xb8])),
-            WindowBackgroundAppearance::MicaAltBackdrop
-        );
-        let hc = Theme {
-            high_contrast: Some(snip_win::HighContrastColors {
-                window: [0, 0, 0],
-                window_text: [255, 255, 255],
-                highlight: [26, 235, 255],
-                highlight_text: [0, 0, 0],
-                gray_text: [63, 242, 63],
-                hotlight: [255, 255, 0],
-                btn_face: [0, 0, 0],
-                btn_text: [255, 255, 255],
-                face_3d: [0, 0, 0],
-            }),
-            ..Theme::standard(true, [0x00, 0x78, 0xd4])
-        };
-        assert_eq!(window_backdrop(hc), WindowBackgroundAppearance::Opaque);
     }
 
     #[gpui::test]

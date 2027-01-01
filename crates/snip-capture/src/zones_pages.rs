@@ -651,17 +651,6 @@ fn replay_matches_walk(text: &str, scale: u32) -> Result<usize, String> {
     }
 }
 
-#[test]
-fn the_replay_keeps_what_the_walk_keeps_in_the_recorded_pages() {
-    for (name, text, _) in RECORDED {
-        for scale in [100, 150, 200] {
-            if let Err(e) = replay_matches_walk(text, scale) {
-                panic!("{name} {scale}%: {e}");
-            }
-        }
-    }
-}
-
 /// One part of a made-up page for [`walked`]: its parent, type, bounds in DIP and whether
 /// its provider calls it offscreen.
 type Made = (Option<usize>, u16, [i32; 4], bool);

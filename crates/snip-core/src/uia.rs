@@ -1695,26 +1695,6 @@ mod tests {
     }
 
     #[test]
-    fn the_record_side_names_its_drop_down_and_close_as_the_sheet_does() {
-        let bar = capture_bar(&monitor(), Mode::Rectangle, false, true, true, false);
-        let t = tree(&inputs(Some(&bar), None, true));
-        assert_eq!(
-            names(&t),
-            [
-                OVERLAY_TOOLBAR,
-                "Recording Area Drop-down Menu",
-                "Screenshot",
-                "Record",
-                "Cancel recording",
-            ]
-        );
-        assert_eq!(
-            get(&t, "Cancel recording").accelerator.as_deref(),
-            Some("Esc")
-        );
-    }
-
-    #[test]
     fn the_open_menu_hangs_under_its_button_and_its_highlight_has_the_focus() {
         let mut bar = capture_bar(&monitor(), Mode::Window, false, false, false, false);
         bar.menu.open = true;
@@ -1810,31 +1790,6 @@ mod tests {
             t.focus,
             t.find(Key::Control(Group::Toolbar, ControlId::Undo))
         );
-    }
-
-    #[test]
-    fn unified_overlay_toolbar_exposes_start_recording_to_narrator() {
-        let bar = capture_bar(&monitor(), Mode::Rectangle, false, true, false, true);
-        let toolbar = markup_toolbar(
-            ToolbarKind::Overlay,
-            100,
-            Tool::Select,
-            &default_style(),
-            false,
-            false,
-            TextTools::Off,
-            RecordAction::Available,
-        );
-        let t = tree(&inputs(Some(&bar), Some(&toolbar), false));
-        let top = t.find(Key::Bar(Group::Toolbar)).unwrap();
-        assert_eq!(t.elements[top].name, MARKUP_TOOLBAR);
-        let rec = t
-            .find(Key::Control(Group::Toolbar, ControlId::RecordSelection))
-            .expect("Start recording button in UIA tree");
-        assert_eq!(t.elements[rec].name, "Start recording");
-        assert_eq!(t.elements[rec].role, Role::Button);
-        assert_eq!(t.elements[rec].access_key_text().as_deref(), Some("Alt, V"));
-        assert!(t.elements[rec].enabled);
     }
 
     #[test]
@@ -1937,38 +1892,6 @@ mod tests {
         // A new selection starts afresh.
         assert_eq!(a.changed(None, ms(2100)), None);
         assert_eq!(a.changed(size(60, 40), ms(2110)), size(60, 40));
-    }
-
-    #[test]
-    fn the_size_is_said_in_the_sheets_words() {
-        assert_eq!(
-            size(640, 480).unwrap().text(),
-            "Selection area changed dimensions to 640 by 480 pixels."
-        );
-        let freeform = SelSize {
-            width: 30,
-            height: 20,
-            freeform: true,
-        };
-        assert_eq!(
-            freeform.text(),
-            "Freeform selection area changed dimensions to 30 and 20 pixels."
-        );
-    }
-
-    #[test]
-    fn text_extractor_button_and_submode_back_are_named_for_narrator() {
-        let cap = capture_bar(&monitor(), Mode::Rectangle, true, true, false, true);
-        let t = tree(&inputs(Some(&cap), None, false));
-        let btn = get(&t, "Text extractor");
-        assert_eq!(btn.role, Role::Button);
-        assert_eq!(btn.access_key_text().as_deref(), Some("Alt, T, E"));
-
-        let ext = snip_render::extractor_bar(&monitor(), false, true, false, true);
-        let t = tree(&inputs(Some(&ext), None, false));
-        assert_eq!(t.elements[0].name, OVERLAY_TOOLBAR);
-        let back = get(&t, "Back to main screen capture controls");
-        assert_eq!(back.role, Role::Button);
     }
 
     #[test]

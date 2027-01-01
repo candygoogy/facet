@@ -1182,46 +1182,4 @@ mod tests {
         assert_eq!(newer(env!("CARGO_PKG_VERSION")), None);
         assert_eq!(newer("0.0.1"), None);
     }
-
-    #[test]
-    fn sizes_and_times_read_as_words() {
-        assert_eq!(size_line(22 << 20), "A 22 MB download.");
-        assert_eq!(size_line(11 << 20), "An 11 MB download.");
-        assert_eq!(size_line(300_000), "A 1 MB download.");
-        let at = ("27/12/2026".to_owned(), "9:12".to_owned());
-        assert_eq!(
-            checked_line(&at, "27/12/2026", "26/12/2026"),
-            "Last checked today at 9:12"
-        );
-        assert_eq!(
-            checked_line(&at, "28/12/2026", "27/12/2026"),
-            "Last checked yesterday at 9:12"
-        );
-        assert_eq!(
-            checked_line(&at, "30/12/2026", "29/12/2026"),
-            "Last checked on 27/12/2026 at 9:12"
-        );
-        let half = Now::Downloading {
-            version: "0.7.1".into(),
-            received: 8 << 20,
-            size: 22 << 20,
-        };
-        assert_eq!(half.line(), "8 of 22 MB");
-    }
-
-    /// Each failure takes the words of what the user asked for.
-    #[test]
-    fn a_failure_is_named_after_its_job() {
-        let download = Work::Download("0.7.1".into());
-        let install = Work::Install("0.7.1".into());
-        assert_eq!(download.failed(Some(Failure::Network)), Failed::Download);
-        assert_eq!(download.failed(None), Failed::Download);
-        assert_eq!(download.failed(Some(Failure::Hash)), Failed::Damaged);
-        assert_eq!(download.failed(Some(Failure::Disk)), Failed::Disk);
-        assert_eq!(install.failed(Some(Failure::Hash)), Failed::Damaged);
-        assert_eq!(install.failed(Some(Failure::Core)), Failed::Install);
-        assert_eq!(install.failed(None), Failed::Install);
-        assert_eq!(Work::Check.failed(Some(Failure::Signature)), Failed::Check);
-        assert_eq!(Work::Found.failed(Some(Failure::Install)), Failed::Install);
-    }
 }

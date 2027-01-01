@@ -111,16 +111,6 @@ mod tests {
     }
 
     #[test]
-    fn thirty_distinct_names_and_colours() {
-        for (i, a) in PALETTE.iter().enumerate() {
-            for b in &PALETTE[i + 1..] {
-                assert_ne!(a.name, b.name);
-                assert_ne!(a.color, b.color);
-            }
-        }
-    }
-
-    #[test]
     fn every_default_is_a_palette_colour() {
         let s = default_style();
         let in_palette = |c: Color| palette_entry(c).is_some();

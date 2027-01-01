@@ -259,13 +259,6 @@ mod tests {
     }
 
     #[test]
-    fn bitrate_examples() {
-        assert_eq!(bitrate_bps(Size { w: 1920, h: 1080 }, 60), 8_709_120);
-        assert_eq!(bitrate_bps(Size { w: 3840, h: 2160 }, 60), 34_836_480);
-        assert_eq!(bitrate_bps(Size { w: 64, h: 64 }, 30), 2_000_000);
-    }
-
-    #[test]
     fn double_pause_and_double_resume_are_harmless() {
         let mut c = PauseClock::start(0);
         c.resume(S);

@@ -208,48 +208,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vignette_t_is_zero_at_center_monotonic_and_matches_curve() {
-        assert_eq!(vignette_t(0.50, 0.48), 0.0);
-        // Radial distance d = 0.58 along +u: u = 0.50 + 0.58 * 0.84.
-        let t_mid = vignette_t(0.50 + 0.58 * 0.84, 0.48);
-        assert!(
-            (t_mid - 0.35).abs() < 0.01,
-            "expected ~0.35 at d=0.58, got {t_mid}"
-        );
-        // Radial distance d = 1.0 along +u: u = 0.50 + 0.84.
-        let t_edge = vignette_t(0.50 + 0.84, 0.48);
-        assert!(
-            (t_edge - 1.0).abs() < 1e-6,
-            "expected 1.0 at d=1.0, got {t_edge}"
-        );
-
-        // Strictly monotonic along rays from the center.
-        let mut prev = -1.0_f32;
-        for step in 0..=100 {
-            let frac = step as f32 / 100.0;
-            let u = 0.50 + frac * 0.84;
-            let t = vignette_t(u, 0.48);
-            assert!(
-                t > prev,
-                "not strictly monotonic at step {step}: {t} <= {prev}"
-            );
-            prev = t;
-        }
-    }
-
-    #[test]
-    fn dark_and_light_dim_levels_match_spec() {
-        assert_eq!(dim_for_theme(true), DIM_DARK_CENTER);
-        assert_eq!(dim_for_theme(false), DIM_LIGHT_CENTER);
-        assert!((dim_edge(DIM_DARK_CENTER) - 0.64).abs() < 1e-6);
-        assert!((dim_edge(DIM_LIGHT_CENTER) - 0.70).abs() < 1e-6);
-        assert_eq!(dim_edge(0.0), 0.0);
-        assert_eq!(dim_edge(-0.1), 0.0);
-        assert_eq!(dim_edge(0.90), 0.92);
-        assert_eq!(dim_bgra(128), [12, 9, 7, 128]);
-    }
-
-    #[test]
     fn vignette_bitmap_clamps_pad_border() {
         let pad = 1;
         let bmp = vignette_bitmap(

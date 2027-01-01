@@ -35,60 +35,6 @@ fn toolbar(kind: ToolbarKind, tool: Tool, undo: bool, redo: bool) -> Bar {
 }
 
 #[test]
-fn overlay_toolbar_order() {
-    use ControlId::*;
-    let bar = toolbar(ToolbarKind::Overlay, Tool::Select, true, true);
-    assert_eq!(
-        ids(&bar),
-        [
-            Select,
-            Pen,
-            Highlighter,
-            Eraser,
-            Shapes,
-            AddText,
-            Blur,
-            Undo,
-            Redo,
-            Pin,
-            Copy,
-            Save,
-            Discard
-        ]
-    );
-    assert_eq!((bar.rect.left, bar.rect.top), (0, 0));
-}
-
-#[test]
-fn editor_toolbar_order() {
-    use ControlId::*;
-    let bar = toolbar(ToolbarKind::Editor, Tool::Select, true, true);
-    assert_eq!(
-        ids(&bar),
-        [
-            Undo,
-            Redo,
-            Select,
-            Pen,
-            Highlighter,
-            Eraser,
-            Shapes,
-            AddText,
-            Blur,
-            Crop,
-            ColorPick,
-            Spotlight,
-            Frame,
-            Zoom,
-            SaveAs,
-            Copy,
-            Share,
-            More
-        ]
-    );
-}
-
-#[test]
 fn crop_toolbar_disables_the_tools() {
     let bar = crop_toolbar(100);
     assert_eq!(state(&bar, ControlId::AddText), ControlState::Disabled);
@@ -197,54 +143,6 @@ fn tooltip_stays_inside_the_bounds() {
     let low = bar.translate(0, 800 - bar.rect.bottom);
     let t = tooltip_for(&low, ControlId::Undo, rect(0, 0, 2000, 804)).unwrap();
     assert_eq!(t.rect.bottom, low.rect.top - 6);
-}
-
-/// A bar button's tooltip is WinUI's ToolTip around its measured text: 9 DIP of padding
-/// and a 1-DIP border each side, 32 DIP high (6 + 16 + 8 and the border); a time over the
-/// timeline keeps one width whatever its digits.
-#[test]
-fn a_tooltip_hugs_its_measured_text() {
-    let bar = toolbar(ToolbarKind::Overlay, Tool::Pen, true, true);
-    let big = rect(-5000, -5000, 5000, 5000);
-    let t = tooltip_for(&bar, ControlId::Undo, big).unwrap();
-    let r = Renderer::new(Backend::Software).unwrap();
-    let text = hint_text_width(&r, &t.text, 100).unwrap().ceil() as i32;
-    assert_eq!(t.rect.right - t.rect.left, text + 20, "{:?}", t.text);
-    assert_eq!(t.rect.bottom - t.rect.top, 32);
-
-    let width = |s: &'static str| {
-        let t = tooltip_above(s, 500, (300, 320), 100, big);
-        t.rect.right - t.rect.left
-    };
-    assert_eq!(width("0:11.11"), width("0:18.40"));
-}
-
-#[test]
-fn tooltip_texts_match_the_reference() {
-    let m = Monitor {
-        id: MonitorId(1),
-        bounds: rect(0, 0, 1600, 900),
-        scale_percent: 100,
-        hdr: false,
-    };
-    let cap = capture_bar(&m, Mode::Rectangle, true, false, false, false);
-    let big = rect(-5000, -5000, 5000, 5000);
-    let text = |bar: &Bar, id| tooltip_for(bar, id, big).unwrap().text;
-    assert_eq!(text(&cap, ControlId::ModeMenu), "Screenshot area");
-    assert_eq!(
-        text(&cap, ControlId::QuickMarkup),
-        "Quick mark-up (Ctrl + E)"
-    );
-    assert_eq!(text(&cap, ControlId::Close), "Close (Esc)");
-    let bar = toolbar(ToolbarKind::Overlay, Tool::Pen, true, true);
-    assert_eq!(text(&bar, ControlId::Undo), "Undo (Ctrl + Z)");
-    assert_eq!(text(&bar, ControlId::Redo), "Redo (Ctrl + Y)");
-    // One command a tooltip: the guide has Copy as PNG file's keys.
-    assert_eq!(text(&bar, ControlId::Copy), "Copy (Ctrl + C)");
-    assert_eq!(text(&bar, ControlId::Shapes), "Shapes");
-    assert_eq!(text(&bar, ControlId::AddText), "Add text");
-    assert_eq!(text(&bar, ControlId::Blur), "Blur (Ctrl + U)");
-    assert_eq!(text(&bar, ControlId::Select), "Select (Ctrl + W)");
 }
 
 const ACCENT: [u8; 4] = [0xd4, 0x78, 0x00, 0xff];

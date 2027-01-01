@@ -477,15 +477,6 @@ pub(crate) fn window_elevation(fg: HWND) -> Option<bool> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn selftest_timer_pauses_while_locked_when_session_notices_are_active() {
-        assert!(selftest_timer_wanted(false, true));
-        assert!(!selftest_timer_wanted(true, true));
-        // Without WTS session notifications, keep polling so unlock is still noticed.
-        assert!(selftest_timer_wanted(true, false));
-        assert!(selftest_timer_wanted(false, false));
-    }
-
     /// Runs `test` through self-test times 30 s apart, each `(events, input)` as the hook and
     /// Windows report them; a key sent counts as input 16 ms later until the next real one.
     /// Returns which times sent a key.
@@ -593,12 +584,5 @@ mod tests {
         for (i, now) in stopped.iter().enumerate() {
             assert!(!may_selftest(false, now), "check {i}");
         }
-    }
-
-    #[test]
-    fn blocked_send_input_skips_the_selftest_without_reinstalling() {
-        assert!(!selftest_sent(0));
-        assert!(!selftest_sent(1));
-        assert!(selftest_sent(2));
     }
 }

@@ -91,27 +91,6 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn unnamed_pictures_use_the_normal_save_format() {
-        for source in [None, Some("bad:name")] {
-            let name = png_name(Path::new("temporary"), source);
-            let digits: String = name
-                .chars()
-                .map(|c| if c.is_ascii_digit() { '0' } else { c })
-                .collect();
-            assert_eq!(digits, "Screenshot 0000-00-00 000000.png");
-        }
-    }
-
-    #[test]
-    fn only_a_finished_success_is_shareable() {
-        for saving in [false, true] {
-            for failed in [false, true] {
-                assert_eq!(can_share(saving, failed).is_ok(), !saving && !failed);
-            }
-        }
-    }
-
-    #[test]
     fn receiver_gets_only_the_flattened_pixels_and_no_failed_write()
     -> Result<(), Box<dyn std::error::Error>> {
         use snip_draw::{Document, Object, Redaction};

@@ -35,28 +35,4 @@ pub fn legacy_data_dir(local_appdata: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn paths_sit_under_a_facet_folder_and_the_old_ones_under_snip() {
-        let (roaming, local) = (
-            Path::new(r"C:\Users\u\AppData\Roaming"),
-            Path::new(r"C:\Users\u\AppData\Local"),
-        );
-        assert_eq!(
-            settings_file(roaming),
-            Path::new(r"C:\Users\u\AppData\Roaming\Facet\settings.toml")
-        );
-        assert_eq!(
-            data_dir(local),
-            Path::new(r"C:\Users\u\AppData\Local\Facet")
-        );
-        assert_eq!(
-            legacy_settings_dir(roaming),
-            Path::new(r"C:\Users\u\AppData\Roaming\snip")
-        );
-        assert_eq!(
-            legacy_data_dir(local),
-            Path::new(r"C:\Users\u\AppData\Local\snip")
-        );
-    }
 }

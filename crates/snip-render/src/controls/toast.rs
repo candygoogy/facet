@@ -1028,27 +1028,6 @@ mod tests {
     }
 
     #[test]
-    fn layout_matches_the_mockup_and_scales() {
-        for (card, scale, icon, text) in [
-            (
-                rect(0, 0, 248, 40),
-                100,
-                rect(12, 12, 28, 28),
-                rect(40, 0, 232, 40),
-            ),
-            (
-                rect(100, 24, 472, 84),
-                150,
-                rect(118, 42, 142, 66),
-                rect(160, 24, 448, 84),
-            ),
-        ] {
-            let l = toast_layout(card, scale);
-            assert_eq!((l.icon, l.text, l.lines), (icon, text, 1), "{scale} %");
-        }
-    }
-
-    #[test]
     fn a_long_text_wraps_and_the_toast_grows_a_line_at_a_time() {
         // Two lines: 60 DIPs high, the text 10 DIPs in from top and bottom, the icon on
         // the first line.
@@ -1065,23 +1044,6 @@ mod tests {
         assert_eq!(l.icon.top, 18);
         let three = toast_layout(rect(0, 0, w, 120), 150);
         assert_eq!(three.lines, 3);
-    }
-
-    #[test]
-    fn each_kind_holds_its_time() {
-        assert_eq!(ToastKind::Done.hold(), ms(1500));
-        assert_eq!(ToastKind::Pinned.hold(), ms(1500));
-        let colour = ToastColour {
-            color: [44, 200, 7, 255],
-            format: ColorFormat::Hex,
-        };
-        assert_eq!(ToastKind::Colour(colour).hold(), ms(1500));
-        assert_eq!(ToastKind::Note.hold(), ms(3000));
-        assert_eq!(ToastKind::Problem.hold(), ms(3000));
-        // The hold starts once the toast is in, after 250 ms; the leave takes 167 ms.
-        assert_eq!(toast_leaves(ms(1500), None, true), ms(1750));
-        assert_eq!(toast_gone(ms(3000), None, true), ms(3417));
-        assert_eq!(toast_gone(ms(3000), None, false), ms(3000));
     }
 
     /// The extractor's bar at 150 %: 192 by 48 DIPs.

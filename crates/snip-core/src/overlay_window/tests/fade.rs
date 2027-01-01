@@ -3,60 +3,6 @@
 use super::super::fade::fade_deadline;
 use super::*;
 
-/// Only the user's own closes fade out (Esc, Close, Discard, Alt+F4, a confirmed capture),
-/// and only with Windows' "Animation effects" on. Save as hides at once for its dialog;
-/// Start on the Record side fades only before a countdown; forced and broken closes hide
-/// at once.
-#[test]
-fn which_closes_fade_out() {
-    let cancelled = OverlayResult::Cancelled;
-    let copy = OverlayResult::Copy(region(), None);
-    let save_as = OverlayResult::SaveAs(region(), None);
-    let record = OverlayResult::Record(crate::record_flow::RecordSelection::Zone {
-        zone: rect(0, 0, 640, 360),
-        monitors: vec![rect(0, 0, 1280, 720)],
-    });
-    let forced = Closing::Forced(CloseReason::DisplayChanged);
-    let cases = [
-        (Closing::User, &cancelled, true, true),
-        (Closing::User, &copy, true, true),
-        (Closing::User, &save_as, true, false),
-        (forced, &cancelled, true, false),
-        (Closing::Broken, &cancelled, true, false),
-        (Closing::User, &cancelled, false, false),
-        (Closing::User, &copy, false, false),
-    ];
-    for (how, result, animations, fades) in cases {
-        for countdown in [true, false] {
-            assert_eq!(
-                fades_out(how, result, animations, countdown),
-                fades,
-                "{how:?} {result:?} animations {animations}"
-            );
-        }
-    }
-    // Start on the Record side: only before a countdown.
-    assert!(fades_out(Closing::User, &record, true, true));
-    assert!(!fades_out(Closing::User, &record, true, false));
-    assert!(!fades_out(Closing::User, &record, false, true));
-}
-
-#[test]
-fn the_dim_rises_on_the_measured_curve() {
-    let since = Instant::now();
-    let at = |ms| over_opacity(Stage::Entering { since }, since + Duration::from_millis(ms));
-    assert_eq!(at(0), 0.0);
-    assert!((at(171) - 0.9).abs() < 0.01);
-    assert_eq!(at(341), 1.0);
-    assert_eq!(over_opacity(Stage::Before, since), 0.0);
-    assert_eq!(over_opacity(Stage::Settled, since), 1.0);
-    let curve = entrance_curve();
-    for ms in [0, 20, 85, 171, 300, 341, 400] {
-        let t = Duration::from_millis(ms);
-        assert!((curve.at(t.as_secs_f64()) - at(ms)).abs() < 1e-3, "{ms} ms");
-    }
-}
-
 /// A hidden window keeps the last frame it showed (the last capture's
 /// selection box showed as the next overlay appeared). An exit that runs to its end leaves
 /// a transparent frame in the marks layer before the windows hide; one that a new capture

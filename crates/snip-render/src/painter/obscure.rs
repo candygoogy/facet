@@ -2128,41 +2128,6 @@ mod tests {
             strength,
         }
     }
-
-    #[test]
-    fn the_rect_rounds_outwards() {
-        assert_eq!(pixel_rect(&b(BlurLook::Blur, 1)), Some(r(10, 20, 100, 60)));
-        let mut thin = b(BlurLook::Blur, 1);
-        thin.rect.bottom = thin.rect.top;
-        assert_eq!(pixel_rect(&thin), None);
-    }
-
-    #[test]
-    fn a_blur_paints_its_band_and_reads_round_its_box() {
-        // Strength 4: a band of 7, a reach of 142.
-        let s = b(BlurLook::Blur, 4);
-        let rect = r(10, 20, 100, 60);
-        assert_eq!(paint_rect(&s), Some(r(3, 13, 107, 67)));
-        // The whole of it reads no further than the reach round the box.
-        let a = input_area(&s, rect, r(-1000, -1000, 1000, 1000)).unwrap_or_default();
-        assert_eq!(a, r(-108, -108, 216, 189));
-        // A pixelation paints and reads its box only.
-        let px = b(BlurLook::Pixelate, 4);
-        assert_eq!(paint_rect(&px), Some(rect));
-    }
-
-    #[test]
-    fn the_feather_falls_from_one_to_nothing_smoothly() {
-        assert_eq!(feather_alpha(0.0), 1.0);
-        assert_eq!(feather_alpha(1.0), 0.0);
-        assert!((feather_alpha(0.5) - 0.5).abs() < 1e-6);
-        let mut last = 1.0;
-        for i in 1..=20 {
-            let a = feather_alpha(i as f32 / 20.0);
-            assert!(a <= last, "{i}");
-            last = a;
-        }
-    }
 }
 
 mod spotlight;

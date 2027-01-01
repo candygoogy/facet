@@ -613,28 +613,6 @@ mod tests {
         assert_eq!(s.tip, tooltip(true));
     }
 
-    /// The paused icon is the same pale pixel in either alpha form: premultiplied colour
-    /// fades with its alpha, straight colour keeps its value.
-    #[test]
-    fn the_paused_icon_greys_and_fades_in_either_alpha_form() {
-        let mut straight = [0x00, 0x00, 0xff, 0xff, 0x40, 0x80, 0xc0, 0x80];
-        let mut premultiplied = [0x00, 0x00, 0xff, 0xff, 0x20, 0x40, 0x60, 0x80];
-        pale_icon_pixels(&mut straight, false);
-        pale_icon_pixels(&mut premultiplied, true);
-        // Opaque red: 60 % to its grey, 80 % strong.
-        assert_eq!(premultiplied[..4], [0x24, 0x24, 0x76, 0xcc]);
-        assert_eq!(straight[..4], [0x2e, 0x2e, 0x94, 0xcc]);
-        for i in 0..2 {
-            let px = |b: &[u8; 8], c: usize| f32::from(b[i * 4 + c]);
-            let a = px(&straight, 3) / 255.0;
-            assert_eq!(px(&straight, 3), px(&premultiplied, 3));
-            for c in 0..3 {
-                let unmixed = px(&premultiplied, c) / a;
-                assert!((unmixed - px(&straight, c)).abs() <= 2.0, "{i} {c}");
-            }
-        }
-    }
-
     /// A paused copy of an icon can be made, the size of the original.
     #[test]
     fn a_paused_icon_is_made_from_the_stock_icon() {

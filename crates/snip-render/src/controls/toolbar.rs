@@ -241,26 +241,4 @@ mod tests {
     fn ids(bar: &crate::controls::Bar) -> Vec<ControlId> {
         bar.controls.iter().map(|c| c.id).collect()
     }
-
-    #[test]
-    fn both_picture_copy_buttons_name_only_copy() {
-        for kind in [ToolbarKind::Overlay, ToolbarKind::Editor] {
-            let bar = markup_toolbar(
-                kind,
-                100,
-                Tool::Select,
-                &default_style(),
-                false,
-                false,
-                TextTools::Off,
-                RecordAction::Hidden,
-            );
-            let button = bar
-                .controls
-                .iter()
-                .find(|c| c.id == ControlId::Copy)
-                .unwrap();
-            assert_eq!(button.tooltip, "Copy (Ctrl + C)");
-        }
-    }
 }

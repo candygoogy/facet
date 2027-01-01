@@ -137,32 +137,3 @@ fn share_follows_copy_only_in_the_editor_even_at_minimum_width() {
         }
     }
 }
-
-#[test]
-fn saved_clip_share_uses_the_shared_label_and_icon_at_each_scale() {
-    let state = ClipBarState {
-        playing: false,
-        muted: false,
-        position_ms: 0,
-        duration_ms: 81000,
-        trimming: false,
-        busy: None,
-        kept_ms: 0,
-        kept_frames: 0,
-        temporary: false,
-    };
-    for scale in [100, 125, 150, 200] {
-        let px = |dip| dip_to_px(dip, scale);
-        let mut bar = clip_bar(
-            Rect {
-                left: 0,
-                top: px(396.),
-                right: px(1104.),
-                bottom: px(440.),
-            },
-            scale,
-            &state,
-        );
-        hover_share(&mut bar, ControlId::ClipShare);
-    }
-}

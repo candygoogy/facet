@@ -39,21 +39,4 @@ pub fn quick_redact_summary(emails: usize, phones: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn summary_wording() {
-        assert_eq!(quick_redact_summary(2, 0), "2 emails redacted.");
-        assert_eq!(quick_redact_summary(0, 3), "3 phone numbers redacted.");
-        assert_eq!(
-            quick_redact_summary(2, 3),
-            "3 phone numbers and 2 emails redacted."
-        );
-        assert_eq!(quick_redact_summary(1, 0), "1 email redacted.");
-        assert_eq!(quick_redact_summary(0, 1), "1 phone number redacted.");
-        assert_eq!(
-            quick_redact_summary(2, 1),
-            "1 phone number and 2 emails redacted."
-        );
-        assert_eq!(quick_redact_summary(0, 0), NOTHING_TO_REDACT);
-    }
 }

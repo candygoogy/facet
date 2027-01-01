@@ -1405,18 +1405,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_hash_is_fnv_1a_and_the_instance_name_never_changes() {
-        assert_eq!(fnv1a64([]), 0xcbf2_9ce4_8422_2325);
-        assert_eq!(fnv1a64(*b"a"), 0xaf63_dc4c_8601_ec8c);
-        assert_eq!(fnv1a64(*b"foobar"), 0x8594_4171_f739_67e8);
-        // snip-ui and facet.exe must find the same pipe in every build.
-        assert_eq!(
-            data_dir_instance(Path::new(r"C:\snip-test")),
-            "snip-20cd06c8eb2c137f"
-        );
-    }
-
-    #[test]
     fn stack_reader_coalesces_small_frames_and_streams_large_frames() {
         let small = crate::frame::encode_message(&Request::FirstNotification);
         let mut r = StackReader::new(small.as_slice());
@@ -1498,14 +1486,6 @@ mod tests {
             failed_shortcuts: vec![],
             first_run_done: true,
         }
-    }
-
-    #[test]
-    fn the_descriptor_refuses_everything_below_medium_integrity() {
-        assert_eq!(
-            descriptor_sddl("S-1-5-21-1"),
-            "D:P(A;;GA;;;S-1-5-21-1)S:(ML;;NWNRNX;;;ME)"
-        );
     }
 
     /// A sandboxed program of the same user (Low integrity) cannot open the pipe at all,

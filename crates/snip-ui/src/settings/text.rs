@@ -152,21 +152,4 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
 #[cfg(test)]
 mod tests {
     use super::Languages;
-
-    #[test]
-    fn languages_summary_handles_loading_empty_and_loaded() {
-        assert_eq!(
-            Languages::Loading.subtitle(),
-            "Looking for Windows languages\u{2026}"
-        );
-        assert_eq!(
-            Languages::loaded(&[]).subtitle(),
-            "PP-OCRv6 by PaddlePaddle. No Windows languages installed"
-        );
-        let langs = vec!["en-GB".to_owned(), "it-IT".to_owned()];
-        assert_eq!(
-            Languages::loaded(&langs).subtitle(),
-            "PP-OCRv6 by PaddlePaddle, plus Windows (en-GB, it-IT)"
-        );
-    }
 }

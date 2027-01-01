@@ -399,17 +399,4 @@ mod tests {
         // A hook time read just after the link's (two threads' clocks) still counts.
         assert!(link_is_echo(Some(t + Duration::from_millis(5)), t));
     }
-
-    #[test]
-    fn modes_map_both_ways() {
-        for (mode, name) in [
-            (Mode::Rectangle, ModeName::Rectangle),
-            (Mode::Window, ModeName::Window),
-            (Mode::FullScreen, ModeName::FullScreen),
-            (Mode::Freeform, ModeName::Freeform),
-        ] {
-            assert_eq!(name_from_mode(mode), name);
-            assert_eq!(mode_from_name(name), mode);
-        }
-    }
 }

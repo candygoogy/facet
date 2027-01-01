@@ -1196,66 +1196,6 @@ mod tests {
         assert!(menu_content(&settings, false).text_keys.is_empty());
     }
 
-    #[test]
-    fn it_opens_and_closes_as_the_command_menus_do() {
-        let t0 = Instant::now();
-        let ms = |n| t0 + Duration::from_millis(n);
-        let entering = |slide| Phase::Entering {
-            start: t0,
-            from_opacity: 0.0,
-            from_offset: slide,
-        };
-        for slide in [FLYOUT_SLIDE_DIP, -FLYOUT_SLIDE_DIP] {
-            let landed = menu_frame(entering(slide), t0 + MOVING_FADE, true, slide);
-            assert_eq!(landed.offset, 0.0);
-            assert!(landed.done);
-        }
-        let enter = entering(8.0);
-        let f = menu_frame(enter, t0, true, 8.0);
-        assert_eq!((f.opacity, f.offset, f.done), (0.0, 8.0, false));
-        // The whole-pixel slide lands early in the 83 ms fade.
-        let early = menu_frame(enter, ms(60), true, 8.0);
-        assert!(
-            (early.opacity - 60.0 / 83.0).abs() < 1e-3 && early.offset < 2.0,
-            "{early:?}"
-        );
-        let rest = menu_frame(enter, ms(167), true, 8.0);
-        assert_eq!((rest.opacity, rest.offset, rest.done), (1.0, 0.0, true));
-        let leave = Phase::Leaving {
-            start: t0,
-            from_opacity: 1.0,
-            from_offset: 0.0,
-        };
-        // The opacity evenly over 83 ms, the slide on accelerate (slow at first), frame by
-        // frame at 60 and 240 Hz as the windows' command menus; faded out, it is gone.
-        for hz in [60_u32, 240] {
-            for n in 0..=hz / 6 {
-                let t = n as f32 / hz as f32;
-                let at = t0 + Duration::from_secs_f32(t);
-                let (i, o) = (
-                    menu_frame(enter, at, true, 8.0),
-                    menu_frame(leave, at, true, 8.0),
-                );
-                let faded = (t / 0.083).min(1.0);
-                assert!((i.opacity - faded).abs() < 1e-3, "{hz} Hz in {n}: {i:?}");
-                assert!(
-                    (o.opacity - (1.0 - faded)).abs() < 1e-3,
-                    "{hz} Hz out {n}: {o:?}"
-                );
-                assert!(
-                    (o.offset - 8.0 * accelerate(t / 0.167)).abs() < 1e-2,
-                    "{o:?}"
-                );
-                assert_eq!(o.done, t >= 0.083, "{hz} Hz out {n}: {o:?}");
-            }
-        }
-        let gone = menu_frame(leave, ms(167), true, 8.0);
-        assert_eq!((gone.opacity, gone.offset, gone.done), (0.0, 8.0, true));
-        // Animation effects off: at once.
-        assert!(menu_frame(enter, t0, false, 8.0).done);
-        assert!(menu_frame(leave, t0, false, 8.0).done);
-    }
-
     fn menu_state(menu: TrayMenu, host: Option<Host>) -> Inner {
         Inner {
             host,

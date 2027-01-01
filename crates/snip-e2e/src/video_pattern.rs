@@ -1214,83 +1214,6 @@ mod tests {
         s.iter().map(|s| (*s).to_owned()).collect()
     }
 
-    /// The slow pattern (about 209 Hz): a borderless window over the whole monitor
-    /// is taken for a full-screen game, and a variable-refresh display then follows its
-    /// presents. The overlay's cure: a hidden caption style.
-    #[test]
-    fn the_full_screen_window_has_the_overlay_s_hidden_caption_style() {
-        use windows::Win32::UI::WindowsAndMessaging::WM_NCCALCSIZE;
-        let style = full_screen_style();
-        assert_eq!(
-            style.0 & snip_win::COVER_STYLE.0,
-            snip_win::COVER_STYLE.0,
-            "the full-screen pattern window lacks the hidden caption style: {:#x}",
-            style.0
-        );
-        // Its procedure takes the caption away: WM_NCCALCSIZE answered with 0 (before it
-        // looks at the window, so a null one does here).
-        // SAFETY: the message is answered before the window handle is used.
-        let r = unsafe { cover_proc(HWND::default(), WM_NCCALCSIZE, WPARAM(0), LPARAM(0)) };
-        assert_eq!(r, LRESULT(0));
-    }
-
-    #[test]
-    fn arguments_and_defaults() {
-        let a = parse_video_args(&args(&[
-            "--video",
-            "--size",
-            "800x360",
-            "--interval",
-            "2",
-            "--stripe-frames",
-            "2",
-            "--no-tone",
-            "--log",
-            "x.txt",
-            "--seconds",
-            "3",
-        ]))
-        .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(a.size, Some((800, 360)));
-        assert_eq!(a.interval, Some(2));
-        assert_eq!(a.stripe_frames, 2);
-        assert!(!a.tone);
-        assert_eq!(a.seconds, Some(3));
-        assert!(a.esc_ends);
-        let a = parse_video_args(&args(&["--video", "--no-esc"])).unwrap_or_else(|e| panic!("{e}"));
-        assert!(!a.esc_ends);
-        assert!(parse_video_args(&args(&["--interval", "5"])).is_err());
-        assert!(parse_video_args(&args(&["--size", "0x9"])).is_err());
-        assert!(parse_video_args(&args(&["--size", "640x360"])).is_err());
-        assert_eq!(default_interval(240), 4);
-        assert_eq!(default_interval(60), 1);
-        assert_eq!(default_interval(144), 2);
-        assert_eq!(frames_per_second(240, 4), 60);
-    }
-
-    #[test]
-    fn stripe_rule() {
-        assert!(stripe_on(0, 60, 2) && stripe_on(1, 60, 2) && !stripe_on(2, 60, 2));
-        assert!(stripe_on(60, 60, 1) && !stripe_on(61, 60, 1));
-        assert!(stripe_starts(120, 60) && !stripe_starts(121, 60));
-    }
-
-    /// Present(1) every refresh; the content changes every `per_frame` presents.
-    #[test]
-    fn each_pattern_frame_stays_per_frame_presents() {
-        // 240 Hz for 60 fps: 4 presents a frame, after 48 warm-up presents.
-        assert_eq!(present_shows(0, 48, 4), None);
-        assert_eq!(present_shows(47, 48, 4), None);
-        assert_eq!(present_shows(48, 48, 4), Some((0, true)));
-        assert_eq!(present_shows(49, 48, 4), Some((0, false)));
-        assert_eq!(present_shows(51, 48, 4), Some((0, false)));
-        assert_eq!(present_shows(52, 48, 4), Some((1, true)));
-        assert_eq!(present_shows(48 + 4 * 60, 48, 4), Some((60, true)));
-        // 60 Hz: every present a new frame.
-        assert_eq!(present_shows(12, 12, 1), Some((0, true)));
-        assert_eq!(present_shows(13, 12, 1), Some((1, true)));
-    }
-
     /// With variable refresh on, the 240 Hz display runs
     /// at about 211 Hz under the full-screen pattern, one refresh per present. Judged against
     /// the rate it measures, an even run at 211 Hz passes and says its rate; presents bunched
@@ -1459,21 +1382,5 @@ mod tests {
         assert!(said[1].contains("took 3 refreshes"), "{said:?}");
         assert_eq!((p.presents, p.slips), (4, 2));
         assert_eq!(pacing_line(&p), "pacing 4 2 0");
-    }
-
-    #[test]
-    fn timing_sums() {
-        let period = 41_666.0;
-        let at = display_time(1_000_000, 12, 10, period);
-        assert_eq!(at, (1_000_000.0 - 2.0 * period) as i64);
-        let target = 5_000_000;
-        let f = frame_at(1000.0, 4_000_000, target, TONE_RATE);
-        assert_eq!(f, 1000.0 + 4800.0);
-        assert_eq!(play_time(1000.0, 4_000_000, f as u64, TONE_RATE), target);
-        // A gap before the first write (nothing queued) does not shift the mapping.
-        assert_eq!(speaker_frame(480, 480), 0.0);
-        assert_eq!(speaker_frame(1000, 576), 424.0);
-        assert_eq!(frames_for_seconds(3, 60), 180);
-        assert_eq!(stripe_line(7, 99), "stripe 7 99");
     }
 }

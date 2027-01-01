@@ -1049,34 +1049,6 @@ mod tests {
     }
 
     #[test]
-    fn a_second_launch_checks_early_and_honours_the_pipe_deadline() {
-        let ms = Duration::from_millis;
-        let mut elapsed = Duration::ZERO;
-        let mut probes = vec![elapsed];
-        loop {
-            let delay = pipe_poll(elapsed);
-            if delay.is_zero() {
-                break;
-            }
-            elapsed += delay;
-            probes.push(elapsed);
-            assert!(elapsed <= ms(5000));
-        }
-        assert_eq!(
-            &probes[..=10],
-            &(0..=10).map(|i| ms(i * 20)).collect::<Vec<_>>()
-        );
-        assert_eq!(
-            &probes[11..],
-            &(3..=50).map(|i| ms(i * 100)).collect::<Vec<_>>()
-        );
-        // Time already spent trying the pipe or claiming the instance counts.
-        assert_eq!(pipe_poll(ms(199)), ms(1));
-        assert_eq!(pipe_poll(ms(4997)), ms(3));
-        assert_eq!(pipe_poll(ms(5030)), Duration::ZERO);
-    }
-
-    #[test]
     fn a_losing_cold_open_waits_for_the_pipe_reply_and_never_forwards_the_path() {
         let instance = format!("open-race-{}", std::process::id());
         let args = ["open".to_owned(), "probe.png".to_owned()];

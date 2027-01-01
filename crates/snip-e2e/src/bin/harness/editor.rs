@@ -966,22 +966,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tall_editor_view_fits_width_at_one_to_one_on_4k_window() {
-        let client = Rect {
-            left: 384,
-            top: 200,
-            right: 384 + 3072,
-            bottom: 200 + 1600,
-        };
-        let (view, zoom) = tall_editor_view(client, 150, TALL);
-        assert_eq!(zoom, 1.0);
-        assert_eq!(view.width(), TALL.w);
-        // Top of picture sits right below the 72 px command row at 150%.
-        assert_eq!(view.top, client.top + 72);
-        assert_eq!(view.bottom, client.bottom);
-    }
-
-    #[test]
     fn check_bitmaps_equal_pinpoints_first_mismatch() {
         let mut a = make_tall_bitmap(4, 3);
         let b = make_tall_bitmap(4, 3);

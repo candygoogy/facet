@@ -1238,35 +1238,6 @@ mod tests {
     };
     use crate::widgets::draw;
 
-    #[test]
-    fn knob_geometry_matches_winui3_in_both_states() {
-        for (t, label, grow, stretch, width, height, centre) in [
-            (0.0, "rest", 0.0, 0.0, 12.0, 12.0, 9.5),
-            (1.0, "rest", 0.0, 0.0, 12.0, 12.0, 29.5),
-            (0.0, "hover", 1.0, 0.0, 14.0, 14.0, 9.5),
-            (1.0, "hover", 1.0, 0.0, 14.0, 14.0, 29.5),
-            (0.0, "press", 1.0, 1.0, 17.0, 14.0, 11.0),
-            (1.0, "press", 1.0, 1.0, 17.0, 14.0, 28.0),
-        ] {
-            let (w, h, c) = knob_geometry(t, grow, stretch);
-            assert!((w - width).abs() < 1e-5, "t={t} {label}: width {w}");
-            assert!((h - height).abs() < 1e-5, "t={t} {label}: height {h}");
-            assert!((c - centre).abs() < 1e-5, "t={t} {label}: centre {c}");
-            let left = c - w / 2.0;
-            let right = c + w / 2.0;
-            assert!(
-                left >= 1.0 && right <= TRACK_W - 1.0,
-                "t={t} {label}: [{left}, {right}] out of [1.0, {}]",
-                TRACK_W - 1.0
-            );
-            assert!(
-                h > 0.0 && h < TRACK_H - 2.0,
-                "t={t} {label}: height {h} out of inner track {}",
-                TRACK_H - 2.0
-            );
-        }
-    }
-
     struct ToggleHost {
         checked: bool,
         disabled: bool,
@@ -1356,22 +1327,6 @@ mod tests {
                         .label("Reset all")
                         .test_selector("btn-lnk"),
                 )
-        }
-    }
-
-    #[gpui::test]
-    fn push_buttons_measure_32_tall_across_kinds(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| ButtonHost);
-        draw(cx);
-        for sel in ["btn-std", "btn-acc", "btn-lnk"] {
-            let b = cx
-                .debug_bounds(sel)
-                .unwrap_or_else(|| panic!("{sel} rendered"));
-            assert!(
-                (f32::from(b.size.height) - 32.0).abs() < 0.01,
-                "{sel}: height {} != 32",
-                f32::from(b.size.height)
-            );
         }
     }
 

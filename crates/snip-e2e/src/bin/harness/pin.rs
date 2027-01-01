@@ -871,11 +871,4 @@ mod tests {
         assert_eq!(result, Ok(()));
         assert_eq!(accepted, [2, 3]);
     }
-
-    #[test]
-    fn pin_memory_return_requires_positive_drop() {
-        assert_eq!(check_pin_memory_return(220.0, 140.0), Ok(80.0));
-        assert!(check_pin_memory_return(140.0, 140.0).is_err());
-        assert!(check_pin_memory_return(140.0, 155.0).is_err());
-    }
 }

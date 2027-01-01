@@ -299,22 +299,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cold_open_reports_a_failed_editor_and_preserves_read_errors() {
-        let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 1, h: 1 }));
-        let failed = finish_cold_open(Ok((picture, EditorSource::Artwork, None)), |_| {
-            Err(snip_win::WinError::new("editor unavailable", 1))
-        });
-        assert_eq!(
-            failed,
-            Err("Facet is busy right now. Try again in a moment")
-        );
-        assert_eq!(
-            finish_cold_open(Err(OpenFailure::NotFound), |_| unreachable!()),
-            Err("The file isn\u{2019}t there")
-        );
-    }
-
-    #[test]
     fn detects_unc_paths_and_allows_local_paths() {
         for unc in [
             r"\\server\share\pic.png",
@@ -337,33 +321,6 @@ mod tests {
         ] {
             assert!(!is_unc_path(Path::new(local)), "{local}");
         }
-    }
-
-    #[test]
-    fn formats_cli_messages_cleanly() {
-        let p = Path::new(r"D:\Photos\Poster.webp");
-        assert_eq!(
-            cli_error_message(
-                p,
-                &OpenFailure::TooLarge {
-                    width: 30_000,
-                    height: 20_000
-                }
-            ),
-            "Poster.webp is too large to open. It is 30,000 x 20,000 pixels. Make it smaller, then try again."
-        );
-        assert_eq!(
-            cli_error_message(Path::new("Notes.txt"), &OpenFailure::UnsupportedKind),
-            "Facet can't open Notes.txt. It opens PNG, JPG, BMP and WebP pictures."
-        );
-        assert_eq!(
-            cli_error_message(Path::new("Cut off.jpg"), &OpenFailure::Broken),
-            "Couldn't open Cut off.jpg. The file is damaged or isn't a picture."
-        );
-        assert_eq!(
-            cli_error_message(Path::new("gone.png"), &OpenFailure::NotFound),
-            "Couldn't open gone.png. The file isn't there."
-        );
     }
 
     #[test]

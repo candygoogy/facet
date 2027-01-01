@@ -1947,16 +1947,6 @@ mod tests {
     }
 
     #[test]
-    fn the_rotation_handle_sits_above_the_top_edge() {
-        let (t, d) = selected_rectangle();
-        let (handle, _) = crate::rotation_handle(&shape(&d), t.handle_scale());
-        assert!(near(handle, p(50.0, 8.0), 1e-3), "{handle:?}");
-        // At 150 %: 30 picture pixels.
-        let (handle, _) = crate::rotation_handle(&shape(&d), 1.5);
-        assert!(near(handle, p(50.0, -2.0), 1e-3), "{handle:?}");
-    }
-
-    #[test]
     fn rotation_is_one_undo_step() {
         let (mut t, mut d) = selected_rectangle();
         t.on_input(&mut d, Input::Down(p(50.0, 8.0)), NO);

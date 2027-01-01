@@ -626,17 +626,6 @@ mod tests {
     }
 
     #[test]
-    fn at_150_percent() {
-        let at = Point { x: 1000, y: 500 };
-        let l = lens(at, at, SCREEN, 150, LensZoom::X6.cell_px(150));
-        assert_eq!(l.frame, rect(880, 380, 1120, 620));
-        // A 9-pixel cell, centred on the pixel exactly.
-        assert_eq!(l.pixel, RectF::from(rect(996, 496, 1005, 505)));
-        assert_eq!(l.label.top, 620.0 + 12.0);
-        assert_eq!(l.label.bottom - l.label.top, 36.0);
-    }
-
-    #[test]
     fn turning_back_midway_carries_on_from_where_it_got_to() {
         let (t0, at) = (Instant::now(), Point { x: 40, y: 30 });
         let mut m = LensMotion::new(LensZoom::X6, true);

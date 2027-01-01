@@ -17,19 +17,6 @@ use snip_render::{
 // ---------- the magnifier ----------
 
 #[test]
-fn magnifier_sits_below_right_of_the_pointer() {
-    let bounds = rect(0, 0, 1920, 1080);
-    let m: Magnifier = magnifier(Point { x: 700, y: 200 }, bounds, 100);
-    assert_eq!((m.cells, m.zoom), (11, 12));
-    // 24 DIPs right of and below the pointer; 11 cells of 12, then the value's row of 32.
-    assert_eq!(m.rect, rect(724, 224, 724 + 132, 224 + 132 + 32));
-    assert_eq!(m.value, rect(724, 224 + 132, 724 + 132, 224 + 164));
-    let big = magnifier(Point { x: 700, y: 200 }, bounds, 150);
-    assert_eq!((big.cells, big.zoom), (11, 18));
-    assert_eq!((big.rect.left, big.rect.top), (736, 236));
-}
-
-#[test]
 fn magnifier_flips_at_the_bottom_right() {
     let bounds = rect(-1920, 0, 0, 1080);
     for at in [

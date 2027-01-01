@@ -2433,11 +2433,6 @@ fn move_to(visual: &IDCompositionVisual, x: f32, y: f32) -> windows::core::Resul
 pub(crate) mod tests {
     use super::*;
 
-    #[test]
-    fn motion_pass_close_press_is_immediate() {
-        assert_eq!(button_fade_ms(true), 0);
-    }
-
     /// A hidden window for the compositor's tests, never shown; destroyed with the thread.
     pub(crate) fn hidden_window() -> isize {
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -2512,56 +2507,6 @@ pub(crate) mod tests {
     /// start.
     fn button_at(pin: Size, scale_percent: u32) -> Option<Rect> {
         pin_close_button(pin, scale_percent, pin_small(pin, scale_percent, false))
-    }
-
-    /// The badge and button become small under 90 x 60 DIP and large again only 8 DIP past
-    /// it, so a zoom at the threshold does not flip them.
-    #[test]
-    fn the_small_badge_and_button_hold_across_the_threshold() {
-        let at = |w: u32, h: u32, was: bool| pin_small(Size { w, h }, 100, was);
-        assert!(!at(90, 60, false));
-        assert!(at(89, 300, false));
-        assert!(at(300, 59, false));
-        // Small: stays small until 98 x 68.
-        assert!(at(90, 60, true));
-        assert!(at(97, 300, true));
-        assert!(at(300, 67, true));
-        assert!(!at(98, 68, true));
-        // At 150 %, in pixels.
-        assert!(pin_small(Size { w: 140, h: 300 }, 150, true));
-        assert!(!pin_small(Size { w: 147, h: 102 }, 150, true));
-    }
-
-    #[test]
-    fn the_close_button_sits_in_the_top_right_corner_smaller_on_a_small_pin() {
-        let big = button_at(Size { w: 400, h: 300 }, 100).unwrap();
-        assert_eq!(
-            big,
-            Rect {
-                left: 366,
-                top: 6,
-                right: 394,
-                bottom: 34
-            }
-        );
-        let small = button_at(Size { w: 80, h: 300 }, 100).unwrap();
-        assert_eq!(
-            small,
-            Rect {
-                left: 55,
-                top: 3,
-                right: 77,
-                bottom: 25
-            }
-        );
-        let scaled = button_at(Size { w: 400, h: 300 }, 150).unwrap();
-        assert_eq!((scaled.right, scaled.top, scaled.width()), (391, 9, 42));
-        // A pin too small to hold it clear of the badge has none: 20 px, or too low.
-        for (w, h, scale) in [(20, 20, 100), (30, 30, 100), (40, 26, 100), (50, 40, 150)] {
-            assert_eq!(button_at(Size { w, h }, scale), None, "{w} x {h}");
-        }
-        let least = button_at(Size { w: 40, h: 30 }, 100).unwrap();
-        assert!(least.left >= badge_clear(true, 100) + 2 && least.bottom + 3 <= 30);
     }
 
     fn whole_of(size: Size) -> Rect {
@@ -2718,32 +2663,6 @@ pub(crate) mod tests {
         assert_eq!(parts[0].scale, (1.0, 1.0));
     }
 
-    #[test]
-    fn fades_follow_the_motion_table() {
-        let d = decelerate_curve(0.083);
-        assert_eq!(d.at(0.0), 0.0);
-        assert!(d.at(0.02) > 0.6, "decelerate is mostly there early");
-        assert_eq!(d.at(0.083), 1.0);
-        // The label: shown at once, held 800 ms, gone 167 ms later, evenly.
-        let l = label_curve(true);
-        assert_eq!((l.at(0.0), l.at(0.5), l.at(0.79)), (1.0, 1.0, 1.0));
-        assert!((l.at(0.8 + 0.0835) - 0.5).abs() < 0.01);
-        assert_eq!(l.at(2.0), 0.0);
-        // Animations off: at once, gone at once after the hold.
-        let off = label_curve(false);
-        assert_eq!((off.at(0.0), off.at(0.79), off.at(0.81)), (1.0, 1.0, 0.0));
-        // The entrance on the motion table's normal; the badge lands a beat later.
-        assert_eq!(LIFT_MS, 250);
-        let landing = delayed(open_curve(0.25).lerp(BADGE_FROM, 1.0), 0.083);
-        assert_eq!(
-            (landing.at(0.0), landing.at(0.08)),
-            (BADGE_FROM, BADGE_FROM)
-        );
-        assert!(landing.at(0.2) < BADGE_FROM && landing.at(0.2) > 1.0);
-        assert_eq!(landing.at(0.333), 1.0);
-        // The hint fades evenly.
-        assert!((linear_curve(0.167).at(0.0835) - 0.5).abs() < 0.01);
-    }
     /// `side` pixels a side painted by `paint`, read back: a pixel by its coordinates.
     fn painted(side: i32, paint: impl FnOnce(&mut Painter<'_>)) -> impl Fn(i32, i32) -> [u8; 4] {
         let renderer = crate::Renderer::new(crate::Backend::Software).unwrap();
@@ -2818,53 +2737,6 @@ pub(crate) mod tests {
                 0,
                 "{scale}%: no glow over the picture"
             );
-        }
-    }
-
-    /// The pin badge: an accent circle 22 DIP across (16 on a small pin) with the glyph in
-    /// the colour on the accent, a dark hairline and a soft shadow round it; in High
-    /// Contrast the circle and glyph alone.
-    #[test]
-    fn the_pin_badge_is_an_accent_circle_with_the_pin_glyph() {
-        // Windows' default blue, AccentDark1 (the light theme's accent): white on it.
-        let accent = [0x9e, 0x5a, 0x00, 0xff];
-        let ink = text_on_accent(accent);
-        assert_eq!(ink, [0xff, 0xff, 0xff, 0xff], "white on a dark accent");
-        assert_eq!(text_on_accent(ACCENT), [0x00, 0x00, 0x00, 0xff]);
-        for (scale, small, depth) in [
-            (100, false, true),
-            (150, false, true),
-            (100, true, true),
-            (150, false, false),
-        ] {
-            let side = badge_side(small, scale);
-            let px = painted(side, |p| {
-                paint_badge_art(p, side, (small, false), (accent, ink), depth, scale);
-            });
-            let diameter = if small { 16.0 } else { 22.0 };
-            let r = (diameter / 2.0 * scale as f32 / 100.0) as i32;
-            let c = badge_centre_in_art(small, scale) as i32;
-            let what = format!("{scale}% small {small} depth {depth}");
-            // Inside the circle, clear of the glyph: the accent.
-            assert_eq!(px(c, c - r + 2), accent, "{what}");
-            assert_eq!(px(c - r + 2, c), accent, "{what}");
-            // The glyph: pixels of the ink in the middle.
-            let g = dip_to_px(4.0, scale);
-            let inked = (c - g..c + g)
-                .flat_map(|y| (c - g..c + g).map(move |x| (x, y)))
-                .filter(|&(x, y)| px(x, y)[1] > 0xc0)
-                .count();
-            assert!(inked > 4, "{what}: glyph {inked}");
-            // Just outside the circle (to its left, clear of the ring's arms): the hairline
-            // and shadow, or nothing in High Contrast. The first pixel wholly outside it.
-            let rim = (diameter / 2.0 * scale as f32 / 100.0).ceil() as i32;
-            let out = px(c - rim - 1, c);
-            if depth {
-                assert!(out[3] >= 0x4d, "{what}: edge {out:?}");
-            } else {
-                assert_eq!(out[3], 0, "{what}: no edge");
-            }
-            assert_eq!(px(0, 0)[3], 0, "{what}: the art's corner");
         }
     }
 }

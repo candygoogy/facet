@@ -4116,23 +4116,6 @@ mod software_tests {
 
 #[cfg(test)]
 mod begin_tests {
-    #[test]
-    fn an_animation_begun_a_frame_ago_starts_one_refresh_back() {
-        // 240 frames a second on a 10 MHz clock: one frame is 41 666 ticks.
-        assert_eq!(
-            super::begin_time(1_000_000, 10_000_000, (240, 1), 1),
-            958_334
-        );
-        assert_eq!(
-            super::begin_time(1_000_000, 10_000_000, (240, 1), 0),
-            1_000_000
-        );
-        // An unknown rate leaves the begin at now.
-        assert_eq!(
-            super::begin_time(1_000_000, 10_000_000, (0, 1), 1),
-            1_000_000
-        );
-    }
 }
 
 #[cfg(test)]

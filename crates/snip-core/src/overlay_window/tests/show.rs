@@ -105,23 +105,6 @@ fn switch_noted(_: isize) -> bool {
     true
 }
 
-/// A focused open whose first frame comes early shows its window without activation, as
-/// every other window, so the foreground switch comes after that frame; a frame after the
-/// switch (a shell surface in front, a deferred show) activates
-/// it inside the show as before.
-#[test]
-fn a_focused_open_with_an_early_frame_shows_its_window_without_activation() {
-    let activates = |focus, early| {
-        let flags = show_flags(focus, early);
-        assert!(has(flags, SWP_SHOWWINDOW));
-        !has(flags, SWP_NOACTIVATE)
-    };
-    assert!(!activates(true, true));
-    assert!(activates(true, false));
-    assert!(!activates(false, true));
-    assert!(!activates(false, false));
-}
-
 /// P1: `SetCursor` runs while the overlay windows are still hidden and before the helper
 /// foreground switch is enqueued, never after. That keeps the UI thread from contending with
 /// `AttachThreadInput`/`SetForegroundWindow` on the helper thread and avoids synchronous

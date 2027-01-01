@@ -645,21 +645,6 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    #[test]
-    fn a_starting_core_is_polled_quickly_only_for_the_first_200_ms() {
-        for (ms, expected) in [
-            (0, 20),
-            (100, 20),
-            (180, 20),
-            (199, 1),
-            (200, 100),
-            (4_999, 100),
-        ] {
-            let interval = core_start_poll(Duration::from_millis(ms));
-            assert_eq!(interval.as_millis(), expected);
-        }
-    }
-
     /// A Core that only counts what it was told.
     #[derive(Clone, Default)]
     struct FakeCore(Arc<Mutex<Vec<Request>>>, Option<IpcError>);

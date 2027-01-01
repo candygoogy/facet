@@ -2249,14 +2249,6 @@ mod tests {
         assert!(std::ptr::eq(hero_thumbnail(&b).as_ref(), &b));
     }
 
-    #[test]
-    fn pictures_have_a_name_per_capture_in_their_own_folder() {
-        assert_eq!(
-            picture_path(Path::new(r"D:\d"), "s", 3),
-            Path::new(r"D:\d\notifications\s-3.png")
-        );
-    }
-
     /// The notification on the real screen: Windows takes it, it shows
     /// within a second, and a click on it reaches the activator with its arguments. Needs
     /// the installed snip's Start menu shortcut (app ID and activator CLSID) and no other

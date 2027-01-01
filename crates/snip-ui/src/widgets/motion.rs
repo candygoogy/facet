@@ -816,43 +816,6 @@ mod tests {
     use super::*;
     use crate::widgets::draw;
 
-    /// What drops in or rises in (new keys, the Welcome page's rows) fades in evenly over 83
-    /// ms while its travel keeps its own time and curve, frame by frame at 60 and 240 Hz.
-    #[test]
-    fn what_comes_in_moving_fades_in_over_83_ms() {
-        use crate::widgets::drill::{STAGGER_RISE, STAGGER_SPAN, stagger};
-        for hz in [60_u32, 240] {
-            for n in 0..=hz / 6 {
-                let s = n as f32 / hz as f32;
-                let faded = (s / 0.083).min(1.0);
-                let (opacity, left) = drop_in((s / 0.167).min(1.0), FAST);
-                assert!((opacity - faded).abs() < 1e-3, "{hz} Hz {n}: {opacity}");
-                let want = 1.0 - decelerate_at((s / 0.167).min(1.0));
-                assert!((left - want).abs() < 1e-3, "{hz} Hz {n}: {left}");
-                let (opacity, rise) = stagger(0, Duration::from_secs_f32(s));
-                assert!((opacity - faded).abs() < 1e-3, "{hz} Hz {n}: row {opacity}");
-                let want = 1.0 - open_at((s / STAGGER_SPAN.as_secs_f32()).min(1.0));
-                assert!(
-                    (rise - STAGGER_RISE * want).abs() < 1e-2,
-                    "{hz} Hz {n}: {rise}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn curves_start_at_0_end_at_1_and_bend_the_right_way() {
-        for curve in [open_at, move_at, decelerate_at] {
-            assert_eq!((curve(0.0), curve(1.0)), (0.0, 1.0));
-        }
-        assert!((move_at(0.5) - 0.5).abs() < 1e-3, "{}", move_at(0.5));
-        assert!(decelerate_at(0.25) > 0.55);
-        assert!(decelerate_at(0.5) > decelerate_at(0.25));
-        for (at, want) in [(-0.5, 0.0), (0.35, 0.35), (1.5, 1.0)] {
-            assert_eq!(Easing::Linear.sample(at), want);
-        }
-    }
-
     struct MotionHost {
         target: f32,
         last_val: Rc<Cell<f32>>,

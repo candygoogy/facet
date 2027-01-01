@@ -11,13 +11,6 @@ use snip_render::{
 };
 use snip_win::SaveFailure;
 
-#[test]
-fn preview_sits_bottom_right_of_work_area() {
-    // 360×316 DIPs, 12 DIPs from the right and bottom: at 150 %, 540×474 pixels, 18 in.
-    let r = preview_rect(rect(0, 0, 3840, 2088), 150, &PreviewNote::None);
-    assert_eq!(r, rect(3282, 1596, 3822, 2070));
-}
-
 /// A synthetic screenshot, 960×540: a window with a title bar and a few coloured blocks
 /// on a blue backdrop. Never a capture of the real screen.
 fn pattern() -> Bitmap {

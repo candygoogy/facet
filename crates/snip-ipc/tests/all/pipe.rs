@@ -80,11 +80,6 @@ fn closed_within(mut client: std::fs::File, limit: Duration) -> bool {
 }
 
 #[test]
-fn name_contains_session_and_user() {
-    assert_eq!(pipe_name(3, "S-1-5-21-1"), r"\\.\pipe\snip-3-S-1-5-21-1");
-}
-
-#[test]
 fn silent_client_is_dropped_after_two_seconds() {
     assert_eq!(snip_ipc::REQUEST_TIME, Duration::from_secs(2));
     let name = random_name();

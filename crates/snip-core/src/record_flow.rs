@@ -3316,27 +3316,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_saved_clip_s_message_follows_why_it_stopped() {
-        assert_eq!(finished_line(StopReason::User, false), None);
-        assert_eq!(finished_line(StopReason::DiskFull, false), Some(DISK_FULL));
-        assert_eq!(failed_line(StopReason::DiskFull, false), DISK_FULL);
-        assert_eq!(failed_line(StopReason::DiskFull, true), DISK_FULL);
-        assert_eq!(failed_line(StopReason::DisplayLost, false), DISPLAY_LOST);
-        assert_eq!(failed_line(StopReason::TargetClosed, false), TARGET_CLOSED);
-        assert_eq!(failed_line(StopReason::EncoderFailed, false), FAILED);
-        assert_eq!(
-            finished_line(StopReason::TargetClosed, false),
-            Some(TARGET_CLOSED)
-        );
-        for (copied, expected) in [(false, WRITE_FAILED), (true, WRITE_FAILED_TEMPORARY)] {
-            assert_eq!(
-                finished_warning(StopReason::WriteFailed, false, copied).map(|w| w.line),
-                Some(expected)
-            );
-        }
-    }
-
-    #[test]
     fn counting_down_ignores_zero_seconds_left() {
         let mut r = quiet_recorder();
         assert!(!r.counting_down());

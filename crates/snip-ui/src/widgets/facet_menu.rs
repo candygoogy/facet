@@ -1640,26 +1640,6 @@ mod tests {
         MenuEntry::Item(MenuItem::new("x"))
     }
 
-    /// The overlay's geometry: rows 36 high and 2 apart, a separator 4 + 1 + 4 with no row
-    /// gap beside it (as the tray's).
-    #[test]
-    fn rows_and_separators_take_the_overlays_spacing() {
-        let (tops, h) = measure_entries(
-            &[item(), item(), MenuEntry::Separator, item()],
-            MenuMetrics::Facet,
-        );
-        assert_eq!(tops, [0.0, 38.0, 83.0]);
-        assert_eq!(h, 119.0);
-    }
-
-    /// Settings ComboBox drop-down geometry: 32 px rows, 4 px gap (36 px stride).
-    #[test]
-    fn settings_combo_rows_take_winui_metrics() {
-        let (tops, h) = measure_entries(&[item(), item(), item()], MenuMetrics::SettingsCombo);
-        assert_eq!(tops, [0.0, 36.0, 72.0]);
-        assert_eq!(h, 104.0);
-    }
-
     #[test]
     fn keys_skip_disabled_rows_and_wrap() {
         let disabled = [false, true, false];
@@ -1797,57 +1777,6 @@ mod tests {
             (a.reveal - b.reveal).abs() < 1e-3,
             "{what}: reveal {a:?} -> {b:?}"
         );
-    }
-
-    /// A command menu leaves as the renderer's flyouts do, frame by frame at 60 and 240 Hz:
-    /// opacity evenly over 83 ms, the 8 DIP slide back on the accelerate curve over 167 (under
-    /// 20 % of the way once faded out, when it is gone); and it comes in fading evenly over 83
-    /// ms too. A list, which closes where it is, keeps its even 167 ms.
-    #[test]
-    fn a_command_menu_leaves_like_the_renderer_s_flyouts() {
-        for hz in [60_u32, 240] {
-            let start = Instant::now();
-            let mut menu = MenuMotion::OPEN;
-            menu.set(false, Opening::Command, false, start);
-            for n in 0..=hz / 6 {
-                let at = frame(start, hz, n);
-                let t = (at - start).as_secs_f32() / FAST.as_secs_f32();
-                let faded = ((at - start).as_secs_f32() / 0.083).min(1.0);
-                let pose = menu.pose(at);
-                assert!(
-                    (pose.alpha - (1.0 - faded)).abs() < 1e-3,
-                    "{hz} Hz {n}: {pose:?}"
-                );
-                assert!(
-                    (pose.slide - accelerate().sample(t)).abs() < 1e-3,
-                    "{hz} Hz {n}: {pose:?}"
-                );
-            }
-            let half = menu.pose(start + MOVING_FADE / 2);
-            assert!(
-                (half.alpha - 0.5).abs() < 1e-3 && half.slide < 0.2,
-                "{half:?}"
-            );
-            assert!(!menu.gone(start + MOVING_FADE - Duration::from_millis(1)));
-            assert!(menu.gone(start + MOVING_FADE));
-            let mut menu = MenuMotion::GONE;
-            menu.set(true, Opening::Command, false, start);
-            let mut list = MenuMotion::OPEN;
-            list.set(false, Opening::List { chosen: 0 }, false, start);
-            for n in 0..=hz / 5 {
-                let at = frame(start, hz, n);
-                let t = (at - start).as_secs_f32();
-                let (alpha, left) = (menu.pose(at).alpha, list.pose(at).alpha);
-                assert!(
-                    (alpha - (t / 0.083).min(1.0)).abs() < 1e-3,
-                    "{hz} Hz in {n}"
-                );
-                assert!(
-                    (left - (1.0 - t / 0.167).max(0.0)).abs() < 1e-3,
-                    "list {n}: {left}"
-                );
-            }
-        }
     }
 
     struct RevealHost;

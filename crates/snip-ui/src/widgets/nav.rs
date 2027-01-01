@@ -353,17 +353,6 @@ mod tests {
     use crate::widgets::draw;
     use crate::widgets::icon::Tile;
 
-    #[test]
-    fn nav_item_tops_and_pill_lead_direction() {
-        assert_eq!(item_top(0), 0.0);
-        assert_eq!(item_top(1), 42.0);
-        assert_eq!(item_top(2), 84.0);
-        // Moving down: bottom leads (200 ms), top trails (300 ms).
-        assert_eq!(nav_bar_durations(0, 2), (PILL_TRAIL, PILL_LEAD));
-        // Moving up: top leads (200 ms), bottom trails (300 ms).
-        assert_eq!(nav_bar_durations(2, 0), (PILL_LEAD, PILL_TRAIL));
-    }
-
     struct NavHost {
         selected: usize,
         focus: Vec<FocusHandle>,

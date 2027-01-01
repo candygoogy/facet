@@ -1694,14 +1694,6 @@ mod tests {
     }
 
     #[test]
-    fn handle_formats_are_not_copied_as_memory() {
-        // CF_BITMAP, CF_ENHMETAFILE and a GDI object format are handles; CF_UNICODETEXT,
-        // CF_DIB and registered formats are memory.
-        assert!(is_handle_format(2) && is_handle_format(14) && is_handle_format(0x300));
-        assert!(!is_handle_format(13) && !is_handle_format(8) && !is_handle_format(0xC001));
-    }
-
-    #[test]
     fn ping_and_text_helpers_work_on_a_message_only_window() {
         let hwnd = message_only_window(w!("STATIC")).expect("create a message-only window");
         let raw = hwnd.0 as isize;

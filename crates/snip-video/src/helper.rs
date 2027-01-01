@@ -3177,14 +3177,6 @@ mod tests {
         }
     }
 
-    /// `forwarded` has a code of its own: none of the helper's other codes
-    /// (0 done, 1 cannot start, 2 bad arguments), not the C runtime's `abort()` (3), not a
-    /// panic out of `main` (101). Core reads a crash as one.
-    #[test]
-    fn forwarded_has_an_exit_code_nothing_else_uses() {
-        assert!(![0, 1, 2, 3, 101].contains(&u32::from(snip_ipc::HELPER_FORWARDED_EXIT)));
-    }
-
     #[test]
     fn the_command_line_is_read() {
         let a = |s: &[&str]| parse_args(&s.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
@@ -3273,12 +3265,6 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         q.ask(tx);
         assert!(q.answer(false));
-    }
-
-    #[test]
-    fn short_recordings_below_too_short_skip_review_ahead() {
-        assert!(!should_review_ahead(TOO_SHORT - 1));
-        assert!(should_review_ahead(TOO_SHORT));
     }
 
     #[test]

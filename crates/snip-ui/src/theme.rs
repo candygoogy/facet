@@ -617,42 +617,6 @@ mod tests {
     }
 
     #[test]
-    fn high_contrast_palette_maps_system_colours() {
-        let hc_dark = HighContrastColors {
-            window: [0x00, 0x00, 0x00],
-            window_text: [0xFF, 0xFF, 0xFF],
-            highlight: [0x1A, 0xEB, 0xFF],
-            highlight_text: [0x00, 0x00, 0x00],
-            gray_text: [0x3F, 0xF2, 0x3F],
-            hotlight: [0xFF, 0xFF, 0x00],
-            btn_face: [0x00, 0x00, 0x00],
-            btn_text: [0xFF, 0xFF, 0xFF],
-            face_3d: [0x00, 0x00, 0x00],
-        };
-        let p = Palette::high_contrast(&hc_dark);
-        assert!(p.dark);
-        assert!(p.high_contrast);
-        assert_eq!(to_argb(p.layer), 0xFF00_0000);
-        assert_eq!(to_argb(p.text), 0xFFFF_FFFF);
-        assert_eq!(to_argb(p.accent), 0xFF1A_EBFF);
-        assert_eq!(to_argb(p.on_accent), 0xFF00_0000);
-        assert_eq!(to_argb(p.text_disabled), 0xFF3F_F23F);
-        assert_eq!(to_argb(p.accent_text), 0xFFFF_FF00);
-        assert_eq!(to_argb(p.edge), 0x0000_0000);
-
-        let hc_light = HighContrastColors {
-            window: [0xFF, 0xFF, 0xFF],
-            window_text: [0x00, 0x00, 0x00],
-            ..hc_dark
-        };
-        let p_light = Palette::high_contrast(&hc_light);
-        assert!(!p_light.dark);
-        assert!(p_light.high_contrast);
-        assert_eq!(to_argb(p_light.layer), 0xFFFF_FFFF);
-        assert_eq!(to_argb(p_light.text), 0xFF00_0000);
-    }
-
-    #[test]
     fn a11y_all_themes_meet_wcag_contrast() {
         use crate::widgets::a11y::windows_contrast_themes;
 

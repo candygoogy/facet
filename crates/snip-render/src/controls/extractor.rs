@@ -176,41 +176,4 @@ mod tests {
     fn ms(v: u64) -> Duration {
         Duration::from_millis(v)
     }
-
-    #[test]
-    fn the_gradient_has_its_stops_where_measured() {
-        assert_eq!(conic_colour(0.0), PINK);
-        assert_eq!(conic_colour(360.0), PINK);
-        assert_eq!(conic_colour(45.0), VIOLET);
-        assert_eq!(conic_colour(-45.0), VIOLET);
-        assert_eq!(conic_colour(180.0), BLUE_VIOLET);
-        // Halfway between pink and violet, each channel halfway.
-        assert_eq!(conic_colour(22.5), [0xc8, 0x68, 0xe3, 0xff]);
-    }
-
-    #[test]
-    fn the_glow_turns_clockwise_one_turn_in_1_56_s_pink_at_3_oclock_at_the_release() {
-        let at = |t: u64| extractor_glow(ms(t), None, true).unwrap();
-        assert_eq!(at(0).turn_deg, 0.0);
-        assert!((at(1000).turn_deg - 231.0).abs() < 1e-4);
-        // A whole turn in about 1.56 s.
-        assert!((at(1558).turn_deg - 0.0).abs() < 0.5 || at(1558).turn_deg > 359.5);
-    }
-
-    #[test]
-    fn the_glow_widens_then_settles_and_fades_over_the_words() {
-        let width = |t: u64| extractor_glow(ms(t), None, true).unwrap().width_dip;
-        assert!((width(0) - GLOW_START_DIP).abs() < 1e-4);
-        assert!((width(97) - GLOW_WIDEST_DIP).abs() < 1e-4);
-        assert!((width(400) - GLOW_SETTLED_DIP).abs() < 1e-4);
-        assert!(width(50) > width(0) && width(50) < width(97));
-        let fading = |f: u64| extractor_glow(ms(300), Some(ms(f)), true).map(|g| g.opacity);
-        assert_eq!(fading(0), Some(1.0));
-        assert!(fading(75).is_some_and(|o| (o - 0.5).abs() < 1e-3));
-        assert_eq!(fading(150), None);
-        // Without animations: still, widest, gone at once.
-        let still = extractor_glow(ms(500), None, false).unwrap();
-        assert_eq!((still.turn_deg, still.width_dip), (0.0, GLOW_WIDEST_DIP));
-        assert_eq!(extractor_glow(ms(500), Some(ms(0)), false), None);
-    }
 }

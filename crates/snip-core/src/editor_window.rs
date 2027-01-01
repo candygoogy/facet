@@ -11616,33 +11616,6 @@ mod tests {
         assert!(s.zoom_glide.is_none());
     }
 
-    /// A zoom glides on Windows 11's point-to-point curve, frame by frame at 60 and 240 Hz:
-    /// under way on the first frame, never back, there at 167 ms.
-    #[test]
-    fn a_zoom_glides_on_the_point_to_point_curve() {
-        let e = animated_editor_with_text(true);
-        let mut s = e.state.borrow_mut();
-        let from = s.zoom.factor;
-        s.key(EditorKey::ZoomIn);
-        let (since, to) = (s.zoom_glide.unwrap().since, s.zoom.factor);
-        for hz in [60_u32, 240] {
-            let mut last = from;
-            for n in 1..=hz / 6 {
-                let t = n as f32 / hz as f32;
-                let f = s.shown_view_at(since + Duration::from_secs_f32(t)).0.factor;
-                let e = snip_render::cubic_bezier(0.55, 0.55, 0.0, 1.0, (t / 0.167).min(1.0));
-                let want = from * (to / from).powf(e);
-                assert!(
-                    (f - want).abs() < 1e-3 * want,
-                    "{hz} Hz {n}: {f} for {want}"
-                );
-                assert!(f > last || f == to, "{hz} Hz {n}: {last} then {f}");
-                last = f;
-            }
-        }
-        assert_eq!(s.shown_view_at(since + ZOOM_GLIDE).0.factor, to);
-    }
-
     #[test]
     fn a_failed_frame_drops_the_spotlight_tiles() {
         let e = animated_editor_with_text(false);

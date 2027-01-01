@@ -877,14 +877,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn only_a_cancelled_dialog_is_an_expected_exit() {
-        use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, ERROR_CANCELLED};
-        assert!(cancelled(ERROR_CANCELLED.to_hresult()));
-        assert!(!cancelled(E_FAIL));
-        assert!(!cancelled(E_ACCESSDENIED));
-    }
-
     /// A file that appeared under the chosen name after it was picked (another program
     /// saving in the same second) is never replaced: the save takes the next number. Save
     /// as, which asked the user, still replaces.

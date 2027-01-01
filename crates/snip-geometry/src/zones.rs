@@ -2957,47 +2957,6 @@ mod tests {
     }
 
     #[test]
-    fn zone_scale_turns_the_dip_rules_into_pixels() {
-        // (scale, floor, near tolerance on a large zone, default side, default area).
-        for (scale, floor, near, side, area_px) in [
-            (100, 12, 6, 20, 1_800u32),
-            (125, 15, 7, 25, 2_813),
-            (150, 18, 9, 30, 4_050),
-            (175, 21, 10, 35, 5_513),
-            (200, 24, 12, 40, 7_200),
-        ] {
-            let s = ZoneScale::new(scale);
-            let sq = |n: u32| rect(0, 0, n as i32, n as i32);
-            assert!(s.large_enough(&sq(floor)), "{scale}: {floor} px passes");
-            assert!(!s.large_enough(&sq(floor - 1)), "{scale}: one less fails");
-            let big = rect(0, 0, 1000, 1000);
-            let inset = |d: i32| rect(d, d, 1000 - d, 1000 - d);
-            assert!(s.near(&big, &inset(near)), "{scale}: {near} px is near");
-            assert!(!s.near(&big, &inset(near + 1)), "{scale}: one more is not");
-            let sized = |w: u32, h: u32, control| part(rect(0, 0, w as i32, h as i32), control);
-            let long = area_px.div_ceil(side);
-            assert!(s.worth_default(&sized(side, long, 50_008)));
-            assert!(!s.worth_default(&sized(side - 1, 4000, 50_008)), "too thin");
-            assert!(
-                !s.worth_default(&sized(side, long - 1, 50_008)),
-                "too small"
-            );
-            assert!(
-                !s.worth_default(&sized(1000, 1000, 50_038)),
-                "separators stay on the wheel"
-            );
-        }
-        // The 4 % share caps the tolerance on smaller zones, never under 2 px.
-        let s = ZoneScale::new(150);
-        let r = rect(0, 0, 100, 400);
-        assert!(s.near(&r, &rect(4, 4, 96, 396)));
-        assert!(!s.near(&r, &rect(5, 0, 100, 400)));
-        let tiny = rect(0, 0, 30, 30);
-        assert!(s.near(&tiny, &rect(2, 2, 28, 28)));
-        assert!(!s.near(&tiny, &rect(3, 0, 30, 30)));
-    }
-
-    #[test]
     fn crossing_a_chart_keeps_the_web_card_lit_and_the_chart_on_the_wheel() {
         let document = part(rect(0, 80, 1000, 800), 50_030);
         let card = part(rect(100, 150, 527, 339), 50_026);

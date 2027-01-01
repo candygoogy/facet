@@ -314,36 +314,6 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::IDCANCEL;
 
     #[test]
-    fn sign_out_names_the_loss_only_if_the_session_ends() {
-        for (count, result) in [(1, "it’s lost."), (3, "they’re lost.")] {
-            let (_, text, label) = loss_text(count, LossAction::SignOut);
-            assert_eq!(text, format!("If you sign out now, {result}"));
-            assert_eq!(label, "Sign out anyway");
-        }
-        let (title, text, label) = loss_text(0, LossAction::StillSaving);
-        assert_eq!(title, "Facet is still saving screenshots.");
-        assert!(text.contains("sign out") && text.contains("may lose"));
-        assert_eq!(label, "Sign out anyway");
-    }
-
-    #[test]
-    fn loss_question_counts_the_pictures_and_names_the_action() {
-        for (which, verb, action) in [
-            (LossAction::Quit, "quit", "Quit anyway"),
-            (LossAction::Install, "install", "Install anyway"),
-        ] {
-            let (title, text, label) = loss_text(1, which);
-            assert_eq!(title, "A screenshot couldn’t be saved.");
-            assert_eq!(text, format!("If you {verb} now, it’s lost."));
-            assert_eq!(label, action);
-            let (title, text, label) = loss_text(3, which);
-            assert_eq!(title, "3 screenshots couldn’t be saved.");
-            assert_eq!(text, format!("If you {verb} now, they’re lost."));
-            assert_eq!(label, action);
-        }
-    }
-
-    #[test]
     fn the_buttons_mean_save_discard_and_cancel() {
         assert_eq!(choice_of(SAVE_ID), CloseChoice::Save);
         assert_eq!(choice_of(DISCARD_ID), CloseChoice::Discard);

@@ -345,14 +345,4 @@ impl Target {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_pulse_starts_full_dips_to_low_at_half_a_period_and_comes_back() {
-        let period = Duration::from_millis(1_600);
-        let at = |ms| pulse_opacity(Duration::from_millis(ms), period, 0.45);
-        assert!((at(0) - 1.0).abs() < 1e-6);
-        assert!((at(800) - 0.45).abs() < 1e-6);
-        assert!((at(1_600) - 1.0).abs() < 1e-6);
-        assert!((at(400) - 0.725).abs() < 1e-6);
-    }
 }

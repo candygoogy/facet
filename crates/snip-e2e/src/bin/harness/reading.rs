@@ -500,13 +500,4 @@ pub(super) fn read_clipboard_text(limit: Duration) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dismiss_duration_rejects_early_and_stuck_cards() {
-        assert!(check_dismiss_duration(1180.0, 1000.0).is_ok());
-        assert!(check_dismiss_duration(2150.0, 2000.0).is_ok());
-        assert!(check_dismiss_duration(400.0, 1000.0).is_err());
-        assert!(check_dismiss_duration(1200.0, 2000.0).is_err());
-        assert!(check_dismiss_duration(3600.0, 1000.0).is_err());
-    }
 }

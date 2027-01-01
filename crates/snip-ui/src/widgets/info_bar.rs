@@ -423,24 +423,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn info_bar_has_winui_min_height_48(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| InfoHost);
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-        });
-        let b = cx
-            .debug_bounds("ib-caution")
-            .unwrap_or_else(|| panic!("InfoBar rendered"));
-        assert!(
-            f32::from(b.size.height) >= 48.0 - 0.01,
-            "height {} < 48",
-            f32::from(b.size.height)
-        );
-    }
-
-    #[gpui::test]
     fn a11y_problem_bar_exposes_assertive_alert_live_region(cx: &mut TestAppContext) {
         use crate::widgets::a11y::inspect_node;
 

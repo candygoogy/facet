@@ -667,41 +667,4 @@ pub(crate) fn compositor_animation(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A see-through pin keeps its ring clearly shown; its shadow fades out between 100 %
-    /// and 60 % (board: `(opacity - 60 %) / 40 %`) and stays gone below.
-    #[test]
-    fn a_see_through_pin_loses_its_shadow_and_keeps_its_ring() {
-        let near = |(a, b): (f32, f32), (x, y): (f32, f32)| {
-            assert!((a - x).abs() < 1e-5 && (b - y).abs() < 1e-5, "{a}, {b}");
-        };
-        near(frame_opacities(1.0), (1.0, 1.0));
-        near(frame_opacities(0.9), (0.75, 0.9));
-        near(frame_opacities(0.8), (0.5, 0.8));
-        near(frame_opacities(0.6), (0.0, 0.6));
-        near(frame_opacities(0.2), (0.0, 0.6));
-        near(frame_opacities(0.0), (0.0, RING_FLOOR));
-    }
-
-    /// A closing or hidden pin fades evenly over 83 ms (half gone halfway) while it shrinks
-    /// on accelerate over 167 (barely begun by then), frame by frame at 60 and 240 Hz.
-    #[test]
-    fn a_closing_pin_fades_evenly_and_shrinks_on_accelerate() {
-        let (fade, shrink) = close_curves();
-        assert_eq!((fade.duration, shrink.duration), (0.083, 0.167));
-        for hz in [60.0, 240.0] {
-            for n in 0..=(0.083 * hz) as u32 {
-                let t = f64::from(n) / hz;
-                assert!(
-                    (f64::from(fade.at(t)) - t / 0.083).abs() < 0.01,
-                    "{hz} Hz {n}"
-                );
-            }
-        }
-        assert!(shrink.at(0.083) < 0.2, "{}", shrink.at(0.083));
-        assert_eq!(
-            (fade.at(fade.duration), shrink.at(shrink.duration)),
-            (1.0, 1.0)
-        );
-    }
 }

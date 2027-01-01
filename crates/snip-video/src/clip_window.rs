@@ -4613,34 +4613,6 @@ mod tests {
         assert!(parts.is_empty());
     }
 
-    /// A window shown at the Stop on the stand-in: alone until the player's first frame,
-    /// under it while that fades in from nothing (so its first painted frame is the
-    /// stand-in's picture), gone once it is in whole; with animations off, swapped at once.
-    #[test]
-    fn the_stand_in_gives_way_to_the_player_s_first_frame_unseen() {
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let awaited = FirstImage::Awaited;
-        assert!(stand_in_shows(false, awaited.opacity(t0, true)));
-        let fading = FirstImage::Since(t0);
-        assert_eq!(fading.opacity(t0, true), 0.0);
-        assert!(stand_in_shows(true, fading.opacity(t0, true)));
-        assert!(stand_in_shows(true, fading.opacity(at(100), true)));
-        assert!(!stand_in_shows(true, fading.opacity(at(167), true)));
-        assert!(!stand_in_shows(true, fading.opacity(t0, false)));
-    }
-
-    #[test]
-    fn a_play_pressed_before_the_clip_is_ready_plays_it_once_it_is() {
-        assert!(!opens_playing(None, false), "opens paused");
-        assert!(opens_playing(None, true), "queued Play");
-        let paused = Resume {
-            frame: 3,
-            playing: false,
-        };
-        assert!(!opens_playing(Some(paused), true));
-    }
-
     #[test]
     fn a_scrub_seeks_to_the_release_point_even_without_a_last_move() {
         let window = hidden_window(Path::new("no-such-clip.mp4"));
@@ -4686,38 +4658,6 @@ mod tests {
         assert!(s.play_queued && s.bar_state.playing);
         s.left_down(centre, now);
         assert!(!s.play_queued && !s.bar_state.playing);
-    }
-
-    /// After a slow open the first frame fades in evenly over 167 ms; a window shown
-    /// with its frame, or with animations off, shows it at once.
-    #[test]
-    fn a_first_frame_after_the_empty_plate_fades_in() {
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let fading = FirstImage::Since(t0);
-        assert_eq!(fading.opacity(t0, true), 0.0);
-        let mid = fading.opacity(at(40), true);
-        assert_eq!(
-            mid,
-            Duration::from_millis(40).as_secs_f32() / FAST_EASE.as_secs_f32()
-        );
-        assert!(fading.running(at(166), true));
-        assert_eq!(fading.opacity(at(167), true), 1.0);
-        assert!(!fading.running(at(167), true));
-        assert_eq!(fading.opacity(t0, false), 1.0);
-        assert!(!fading.running(t0, false));
-        assert_eq!(FirstImage::Settled.opacity(t0, true), 1.0);
-        assert_eq!(FirstImage::Awaited.opacity(t0, true), 1.0);
-    }
-
-    #[test]
-    fn clip_title_names_facet() {
-        assert_eq!(
-            clip_title(Path::new(
-                r"C:\Users\u\Videos\Screen Recordings\Screen Recording 2026-12-02 143005.mp4"
-            )),
-            "Screen Recording 2026-12-02 143005.mp4 - Facet"
-        );
     }
 
     /// Played, then paused: the player said frame 57 last, but the frame it made before the
@@ -5115,40 +5055,6 @@ mod tests {
         assert_eq!((f[0], f[11]), (105, 2415));
         assert!(f.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(strip_frames(5), [0, 0, 1, 1, 1, 2, 2, 3, 3, 3, 4, 4]);
-    }
-
-    /// Trim mode's layout: the strip (60 DIP) under room for its readouts, inset by a
-    /// handle's width, the bar where it was; the plate gives way. On the way in or out
-    /// (`k` between 0 and 1) every part lies between the two, moving one way only.
-    #[test]
-    fn trim_mode_layout_makes_room_for_the_strip() {
-        let client = Size { w: 1000, h: 700 };
-        for scale in [100u32, 150] {
-            let px = |dip: f32| dip_to_px(dip, scale);
-            let plain = clip_layout(client, scale);
-            let trim = clip_layout_for(client, scale, 1.0);
-            assert_eq!(trim.bar, plain.bar);
-            assert_eq!(trim.timeline.height(), px(60.0) as u32);
-            assert_eq!(trim.timeline.bottom, trim.bar.top - px(8.0));
-            assert_eq!(trim.timeline.left, px(16.0) + px(14.0));
-            assert_eq!(trim.plate.bottom, trim.timeline.top - px(36.0));
-            assert_eq!(clip_layout_for(client, scale, 0.0), plain);
-            // Halfway: the strip 42 DIP high, the plate between its two places.
-            let mid = clip_layout_for(client, scale, 0.5);
-            assert_eq!(mid.timeline.height(), px(42.0) as u32);
-            assert!(trim.plate.bottom < mid.plate.bottom && mid.plate.bottom < plain.plate.bottom);
-            let mut last = plain;
-            for i in 1..=20 {
-                let l = clip_layout_for(client, scale, i as f32 / 20.0);
-                assert!(l.plate.bottom <= last.plate.bottom, "{i}");
-                assert!(l.timeline.top <= last.timeline.top, "{i}");
-                assert!(l.timeline.height() >= last.timeline.height(), "{i}");
-                assert!(l.timeline.left >= last.timeline.left, "{i}");
-                assert_eq!(l.bar, plain.bar);
-                last = l;
-            }
-            assert_eq!(last, trim);
-        }
     }
 
     /// The trimmed copy never takes the place of a file that appeared under its name

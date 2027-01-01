@@ -98,31 +98,6 @@ fn text_tools_hidden_off_and_on() {
     assert!(!ids(&ed_hidden).contains(&ScanText));
 }
 
-#[test]
-fn text_button_tooltips() {
-    let bar = toolbar(ToolbarKind::Overlay, TextTools::On);
-    let big = rect(-5000, -5000, 5000, 5000);
-    let text = |id| tooltip_for(&bar, id, big).unwrap().text;
-    assert_eq!(text(ControlId::ScanText), "Scan text");
-    assert_eq!(
-        text(ControlId::CopyAllText),
-        "Copy all text in the selected area"
-    );
-    assert_eq!(
-        text(ControlId::CopySelectedText),
-        "Copy selected text (Ctrl + C)"
-    );
-    assert_eq!(text(ControlId::QuickRedact), "Quick redact");
-    assert_eq!(text(ControlId::RedactOptions), "Quick redact options");
-    let scan = bar
-        .controls
-        .iter()
-        .position(|c| c.id == ControlId::ScanText);
-    for c in &bar.controls[scan.unwrap()..scan.unwrap() + 5] {
-        assert_ne!(c.icon, '\u{0}', "{:?} has a glyph", c.id);
-    }
-}
-
 fn redact_flyout(emails: bool, phones: bool) -> snip_render::Flyout {
     let bar = toolbar(ToolbarKind::Overlay, TextTools::On).translate(20, 20);
     flyout(

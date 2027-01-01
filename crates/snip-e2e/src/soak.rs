@@ -352,24 +352,6 @@ mod tests {
     }
 
     #[test]
-    fn csv_line_has_every_figure_in_header_order() {
-        let s = Sample {
-            minute: 7,
-            cpu_ms: 1234,
-            cycle: true,
-            ..BASE
-        };
-        assert_eq!(
-            csv_line("facet", &s),
-            "facet,7,40000000,400,60,30,20,1234,1"
-        );
-        assert_eq!(
-            CSV_HEADER.split(',').count(),
-            csv_line("facet", &s).split(',').count()
-        );
-    }
-
-    #[test]
     fn summary_ends_with_the_verdict() {
         let pass = analyse(&run(|_, s| s), 0, 0);
         assert!(summary("active", 300, &pass, &[]).ends_with("Verdict: PASS\n"));

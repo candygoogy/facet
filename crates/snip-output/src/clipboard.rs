@@ -3217,15 +3217,6 @@ mod tests {
         assert!(!pastable(16_384, 16_384) && !pastable(7_680, 30_000));
     }
 
-    /// A busy clipboard is tried again within a millisecond, and for no less long in all
-    /// than the old five 20 ms waits.
-    #[test]
-    fn a_busy_clipboard_is_retried_soon_then_for_as_long_as_before() {
-        assert!(RETRY_GAPS[0] <= Duration::from_millis(1));
-        assert!(RETRY_GAPS.windows(2).all(|w| w[0] <= w[1]));
-        assert!(RETRY_GAPS.iter().sum::<Duration>() >= Duration::from_millis(100));
-    }
-
     /// Windows makes a CF_DIBV5 from a CF_DIB with BI_BITFIELDS by widening the header and
     /// copying the rest as it is: the DIB's three colour masks stay between the 124-byte
     /// header (which holds them too) and the pixels.

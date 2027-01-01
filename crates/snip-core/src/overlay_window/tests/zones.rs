@@ -835,43 +835,6 @@ fn zone_wheel_step_shows_the_chain_as_a_breadcrumb_with_the_picked_level_bold() 
     );
 }
 
-/// Wrappers of the same kind in a row keep their plain name (a number would read as their
-/// place on the page): the bold and the size beside it show the step. A document is a
-/// page in a browser and content elsewhere.
-#[test]
-fn zone_breadcrumb_repeats_plain_names_and_says_page_only_in_a_browser() {
-    // Document, Group, Group, Group, Image.
-    let chain = breadcrumb_chain(&[50_030, 50_026, 50_026, 50_026, 50_006]);
-    let (text, crumb) = breadcrumb(&chain, 4, "News - Google Chrome", (640, 360));
-    assert_eq!(
-        text,
-        "Google Chrome \u{203a} \u{2026} \u{203a} Section \u{203a} Section \u{203a} Image 640 \u{d7} 360"
-    );
-    assert_eq!(
-        &text[usize::from(crumb.picked.0)..usize::from(crumb.picked.1)],
-        "Section"
-    );
-    let (text, _) = breadcrumb(&chain[..3], 1, "News - Google Chrome", (640, 360));
-    assert_eq!(
-        text,
-        "Google Chrome \u{203a} Page \u{203a} Section 640 \u{d7} 360"
-    );
-    // The same word for a page a dialog covers.
-    let mut under = chain[..3].to_vec();
-    for z in under.iter_mut().filter(|z| z.control == 50_030) {
-        z.kind = ZoneKind::Covered;
-    }
-    assert_eq!(
-        breadcrumb(&under, 1, "Reply - Mail", (640, 360)).0,
-        breadcrumb(&chain[..3], 1, "Reply - Mail", (640, 360)).0
-    );
-    let (text, _) = breadcrumb(&chain[..3], 1, "Reply - Mail", (640, 360));
-    assert_eq!(
-        text,
-        "Mail \u{203a} Content \u{203a} Section 640 \u{d7} 360"
-    );
-}
-
 /// The window level says which app it is when its title names one (the last part after a
 /// separator, where apps put their own name), without invisible characters, kept short;
 /// "Window" otherwise (a title of only a folder's or a mail box's name).

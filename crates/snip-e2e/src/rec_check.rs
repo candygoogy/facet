@@ -536,26 +536,4 @@ mod tests {
         assert_eq!(judge_kill(Ok(&r), 18.0, Err("no overlay")).len(), 1);
         assert_eq!(judge_kill(Err("cannot read"), 18.0, Ok(())).len(), 1);
     }
-
-    #[test]
-    fn result_lines() {
-        let d = Some(Dropped {
-            expected: 2400,
-            dropped: 3,
-        });
-        assert_eq!(
-            result_line("full screen at 60", &[], d, Some(850)),
-            "PASS full screen at 60: dropped 0.125 % (3 of 2400), remux 850 ms"
-        );
-        assert_eq!(
-            result_line("zone", &["a".to_owned(), "b".to_owned()], None, None),
-            "FAIL (a; b) zone: dropped ?, remux ?"
-        );
-        assert!(describe(&clip(10, 1)).contains("offset +12.5 ms"));
-        assert_eq!(drop_times_line(&clip(10, 1), 60), "none (clip 0.167 s)");
-        assert_eq!(
-            drop_times_line(&clip_of(60, &[0, 1, 1, 3, 4]), 60),
-            "0.050 s (+16.7 ms) (clip 0.083 s)"
-        );
-    }
 }

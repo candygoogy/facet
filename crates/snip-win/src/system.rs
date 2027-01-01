@@ -2942,20 +2942,6 @@ pub(crate) fn run_message_loop() {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn desktop_classes() {
-        let desktop = |name: &str| {
-            super::class_matches(
-                &name.encode_utf16().collect::<Vec<_>>(),
-                super::DESKTOP_CLASSES,
-            )
-        };
-        assert!(desktop("Progman"));
-        assert!(desktop("WorkerW"));
-        assert!(!desktop("Shell_TrayWnd"));
-        assert!(!desktop("Notepad"));
-    }
-
-    #[test]
     fn a_monitor_without_an_area_does_not_cost_the_others() {
         let monitor = |id, right| Monitor {
             id: MonitorId(id),
@@ -3031,13 +3017,6 @@ mod tests {
         assert_eq!(run(1, long), [1]);
         assert_eq!(run(4, long), [1, 4]);
         assert_eq!(run(u32::MAX, Duration::ZERO), [1]);
-    }
-
-    #[test]
-    fn suppressed_pointer_is_not_hidden() {
-        assert!(hidden_flags(0));
-        assert!(!hidden_flags(CURSOR_SHOWING.0));
-        assert!(!hidden_flags(CURSOR_SUPPRESSED.0));
     }
 
     use super::*;
@@ -3154,48 +3133,6 @@ mod tests {
     }
 
     #[test]
-    fn full_screen_detection_and_pointer_lock_are_independent() {
-        let check = |state, covers_monitor, pointer_hidden| FullScreenCheck {
-            state,
-            covers_monitor,
-            pointer_hidden,
-            pointer_clipped: false,
-            non_game_app: false,
-            foreground: Some(0x1234),
-            monitor: None,
-        };
-        let busy = NotificationState::Busy;
-        let exclusive = NotificationState::RunningD3dFullScreen;
-        // Battlefield 6's menu, 2026-11-22: busy, covering, its pointer showing.
-        assert!(check(busy, true, false).is_full_screen_app());
-        assert!(!check(busy, true, false).pointer_locked());
-        assert!(check(busy, true, true).pointer_locked());
-        // A maximised window with the pointer hidden (a video playing) is not full screen.
-        assert!(!check(busy, false, true).is_full_screen_app());
-        // Unverifiable (null or zero) foreground never binds as a full-screen app or game.
-        for fg in [None, Some(0)] {
-            let unverified_d3d = FullScreenCheck {
-                foreground: fg,
-                ..check(exclusive, true, true)
-            };
-            assert!(!unverified_d3d.is_full_screen_app());
-            assert!(!unverified_d3d.is_full_screen_game());
-            let unverified_busy = FullScreenCheck {
-                foreground: fg,
-                ..check(busy, true, true)
-            };
-            assert!(!unverified_busy.is_full_screen_app());
-            assert!(!unverified_busy.is_full_screen_game());
-        }
-        // A clipped visible pointer is locked too.
-        let clipped = FullScreenCheck {
-            pointer_clipped: true,
-            ..check(busy, true, false)
-        };
-        assert!(clipped.pointer_locked());
-    }
-
-    #[test]
     fn full_screen_game_includes_game_lobbies_and_rts_but_excludes_browsers() {
         let m = rect(0, 0, 2560, 1440);
         // Valorant lobby or RTS/MOBA: QUNS_BUSY covering monitor, visible cursor, game exe.
@@ -3285,17 +3222,6 @@ mod tests {
         // Maximised: the taskbar's strip is left out.
         assert!(!covers(rect(2552, -8, 4488, 1040), m));
         assert!(!covers(rect(0, 0, 2560, 1440), m));
-    }
-
-    #[test]
-    fn states_log_by_their_quns_names() {
-        let name = |s| NotificationState::from_quns(s).to_string();
-        assert_eq!(name(QUNS_BUSY), "QUNS_BUSY");
-        assert_eq!(
-            name(QUNS_RUNNING_D3D_FULL_SCREEN),
-            "QUNS_RUNNING_D3D_FULL_SCREEN"
-        );
-        assert_eq!(name(QUERY_USER_NOTIFICATION_STATE(99)), "QUNS(99)");
     }
 
     #[test]

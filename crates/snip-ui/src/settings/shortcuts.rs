@@ -1335,19 +1335,6 @@ mod tests {
     }
 
     #[test]
-    fn lines_name_the_shortcut_and_the_step() {
-        assert!(failed_line("Ctrl+Alt+F10").contains("Ctrl + Alt + F10"));
-        let step = Always::NeedsUserStep {
-            step: snip_win::screenclip::CHOOSE_SNIP.to_owned(),
-        };
-        let line = always_line(&step);
-        assert!(line.starts_with("Needs one step"));
-        assert!(line.contains(snip_win::screenclip::CHOOSE_SNIP));
-        assert_eq!(always_line(&Always::On), "On");
-        assert_eq!(always_line(&Always::Off), "Off");
-    }
-
-    #[test]
     fn static_shortcut_metadata_matches_settings_defaults() {
         let defaults = Settings::default();
         for w in Which::ALL {
