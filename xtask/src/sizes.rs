@@ -30,7 +30,7 @@ pub const FILE_LINES: usize = 1500;
 pub const FN_LINES: usize = 100;
 /// Two blocks with this many equal lines of code are copies. Comments and blank lines are
 /// left out, and a string over several lines counts as one.
-pub const REPEAT_LINES: usize = 20;
+pub const REPEAT_LINES: usize = 12;
 
 /// The list, from the workspace root.
 pub const LIST: &str = "xtask/sizes.txt";
@@ -350,6 +350,10 @@ fn token_len(rest: &str) -> (usize, bool) {
             .find(|c| !f(c))
             .map_or(rest.len(), |n| from + n)
     };
+    // Most tokens are plain ASCII. Punctuation other than quotes and slashes stands alone.
+    if bytes[0].is_ascii_punctuation() && !matches!(bytes[0], b'_' | b'"' | b'\'' | b'/') {
+        return (1, true);
+    }
     if rest.starts_with("//") {
         return (rest.find('\n').unwrap_or(rest.len()), false);
     }
@@ -361,10 +365,11 @@ fn token_len(rest: &str) -> (usize, bool) {
         return (run(2, &word), true);
     }
     // `b"`, `c"`, `r#"`, `br"` and the like: the letters belong to the literal.
-    let prefix = ["br", "cr", "b", "c", "r"]
-        .into_iter()
-        .find(|p| rest.starts_with(p) && matches!(bytes.get(p.len()), Some(b'"' | b'#' | b'\'')))
-        .unwrap_or("");
+    let prefix = match bytes {
+        [b'b' | b'c', b'r', b'"' | b'#', ..] => &rest[..2],
+        [b'b' | b'c' | b'r', b'"' | b'#' | b'\'', ..] => &rest[..1],
+        _ => "",
+    };
     let body = &rest[prefix.len()..];
     if prefix.ends_with('r') {
         let hashes = body.len() - body.trim_start_matches('#').len();

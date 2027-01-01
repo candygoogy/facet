@@ -65,11 +65,11 @@ fn only_what_is_over_a_limit_is_listed() {
             format!("{{\n// other comment\n    {}}}\n", copy(REPEAT_LINES)),
         ),
     ]);
-    assert_eq!(entries(&sizes), ["repeat 20 d.rs", "repeat 20 e.rs"]);
+    assert_eq!(entries(&sizes), ["repeat 12 d.rs", "repeat 12 e.rs"]);
 
     let text = copy(REPEAT_LINES - 2) + "end(\"two\nlines\");\n";
     let sizes = measure(&[("d.rs", text.replace('\n', "\r\n")), ("e.rs", text)]);
-    assert_eq!(entries(&sizes), ["repeat 20 d.rs", "repeat 20 e.rs"]);
+    assert_eq!(entries(&sizes), ["repeat 12 d.rs", "repeat 12 e.rs"]);
 }
 
 /// Braces in strings, characters and comments don't end a function, and lifetimes and
@@ -372,7 +372,7 @@ fn a_new_copied_block_is_found() {
     // Equal lines in a row are copies only when there are enough for two blocks.
     let ticks = |lines| measure(&[("a.rs", "tick();\n".repeat(lines))]);
     assert!(entries(&ticks(2 * REPEAT_LINES - 1)).is_empty());
-    assert_eq!(entries(&ticks(2 * REPEAT_LINES)), ["repeat 40 a.rs"]);
+    assert_eq!(entries(&ticks(2 * REPEAT_LINES)), ["repeat 24 a.rs"]);
     // Next to a copy elsewhere, all of them count.
     let ticks = "tick();\n".repeat(39);
     let sizes = measure(&[("a.rs", ticks.clone()), ("b.rs", ticks)]);
