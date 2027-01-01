@@ -164,6 +164,8 @@ fn settings_status_cannot_reverse_a_newer_overlay_audio_choice() {
     )
     .unwrap();
     let mut app = headless_app(&dir);
+    // Its read would keep the file from being opened alone.
+    drop(app.watcher.take());
     let earlier = mic(true);
     let held = std::fs::OpenOptions::new()
         .read(true)

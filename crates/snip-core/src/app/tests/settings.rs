@@ -14,6 +14,8 @@ fn a_refused_choice_outlasts_reads_of_the_same_file() {
     };
     std::fs::write(&path, file(true)).unwrap();
     let mut app = headless_app(&dir);
+    // Its read would keep the file from being opened alone.
+    drop(app.watcher.take());
     assert!(app.settings.recording.microphone);
     // Read before the choice, and handled after it.
     assert!(app.read_settings_off_thread(Event::SettingsRechecked));

@@ -5,7 +5,6 @@
 // A test program: unwrapping is how it reports failure.
 
 use std::collections::HashMap;
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -106,12 +105,9 @@ fn locked_settings_file_keeps_last_good() {
     sb.write("[screenshots]\npreview_seconds = 7\n");
     let mut app = sb.start(headless());
     let before = app.settings().clone();
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .share_mode(0)
-        .open(sb.settings())
-        .unwrap();
+    // Opening it alone would fail while the watcher reads it.
+    let lock = std::fs::File::open(sb.settings()).unwrap();
+    lock.lock().unwrap();
     app.on_settings_file_changed();
     assert_eq!(app.settings(), &before);
     drop(lock);
