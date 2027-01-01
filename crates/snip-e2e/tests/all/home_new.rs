@@ -63,6 +63,18 @@ impl Drop for Leftovers<'_> {
     }
 }
 
+/// Puts the user's clipboard back at the end, even when the test fails.
+struct Clipboard(Option<sys::ClipboardBackup>);
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        if let Some(kept) = &self.0
+            && !sys::restore_clipboard(kept)
+        {
+            eprintln!("the clipboard could not be put back");
+        }
+    }
+}
+
 /// The middle of the button named `name` in the window `hwnd`, on the screen, once UI
 /// Automation has it (Home makes its tree when the first client asks).
 fn button_centre(hwnd: isize, name: &str) -> Option<(i32, i32)> {
@@ -146,7 +158,8 @@ fn homes_new_leaves_home_out_of_the_picture() {
         ),
     )
     .unwrap();
-    let clip = sys::backup_clipboard();
+    // Before the programs it starts, so it is put back once they have ended.
+    let _clipboard = Clipboard(sys::backup_clipboard());
     let command = || {
         let mut c = test_command_with_others(&facet, KeptApartBy::DataFolder)
             .unwrap_or_else(|why| panic!("{why}"));
@@ -302,9 +315,6 @@ fn homes_new_leaves_home_out_of_the_picture() {
     drop(leftovers);
     drop(core);
     drop(pattern);
-    if let Some(c) = clip {
-        sys::restore_clipboard(&c);
-    }
     let _ = std::fs::remove_dir_all(&root);
     assert!(all > 0, "Home is not in the picture's bounds");
     assert_eq!(off, 0, "Home (or something) shows in the frozen picture");
