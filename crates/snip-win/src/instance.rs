@@ -729,6 +729,9 @@ mod tests {
         });
         assert!(forward_to_running(&name, &words).unwrap());
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), words);
+        assert!(forward_to_running(&name, &[]).unwrap());
+        let none = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(none.is_empty(), "started without words: {none:?}");
 
         drop(guard);
         assert!(

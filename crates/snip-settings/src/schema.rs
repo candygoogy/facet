@@ -1169,6 +1169,7 @@ mod tests {
     #[test]
     fn picker_pin_and_pen_settings_override_the_defaults() {
         let mut want = Settings::default();
+        want.screenshots.preview_seconds = 30;
         want.screenshots.pins = false;
         want.text.pen_hides_words = false;
         want.shortcuts.take_picker_key = false;
@@ -1177,6 +1178,7 @@ mod tests {
         want.shortcuts.take_pin_clipboard_key = true;
         let s = parse(
             r#"[screenshots]
+preview_seconds=99
 pins=false
 [text]
 pen_hides_words=false

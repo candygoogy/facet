@@ -1691,13 +1691,21 @@ mod tests {
         for swap_only in [false, true] {
             let mut p = VrrPacer::new();
             p.set_nominal_for_test(Some(P240));
-            let t0 = Instant::now();
-            assert!(p.observe_stretch(
-                t0,
-                None,
-                Some(comp(1, 1, P60_TICKS as u64, 1_000_000)),
-                FREQ
-            ));
+            let mut t0 = Instant::now();
+            if swap_only {
+                p.note_present(t0);
+                for (present, qpc) in [(1, 10_000_000), (2, 10_000_000 + 113_636)] {
+                    t0 += Duration::from_micros(11_400);
+                    assert!(p.on_signal_wake(t0));
+                    let found =
+                        p.observe_stretch(t0, Some(swap(present, 99 + present, qpc)), None, FREQ);
+                    assert_eq!(found, present == 2);
+                    p.note_present(t0);
+                }
+            } else {
+                let sample = comp(1, 1, P60_TICKS as u64, 1_000_000);
+                assert!(p.observe_stretch(t0, None, Some(sample), FREQ));
+            }
             p.note_present(t0);
 
             // First active recheck seeds the baseline immediately.

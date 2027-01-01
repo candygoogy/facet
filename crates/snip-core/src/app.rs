@@ -12880,6 +12880,12 @@ mod tests {
         app.on_settings_file_changed();
         assert_eq!(app.settings.screenshots.preview_seconds, 9);
         assert_eq!(app.toasts_said, said);
+        // A slip in a value in use changes nothing.
+        std::fs::write(&path, file("30", "")).unwrap();
+        app.on_settings_file_changed();
+        std::fs::write(&path, file("\"fast\"", "mode = 1\n")).unwrap();
+        app.on_settings_file_changed();
+        assert_eq!(app.settings.recording.fps, 30);
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -13369,6 +13375,25 @@ mod tests {
                 .all(|px| *px != [10, 20, 30, 255])
         );
         // A pen line too, over the same pixels.
+        let stroke = |a| {
+            snip_draw::Object::Stroke(snip_draw::Stroke {
+                points: vec![
+                    snip_geometry::PointF { x: 103.0, y: 202.0 },
+                    snip_geometry::PointF { x: 104.0, y: 202.0 },
+                ]
+                .into(),
+                color: snip_draw::Color {
+                    a,
+                    ..snip_draw::Color::default()
+                },
+                width: 1.8,
+                highlighter: false,
+            })
+        };
+        let mut d = Document::new(snip_geometry::Size { w: 4000, h: 3000 });
+        d.add(stroke(0));
+        let card = masked(plain.clone(), &d, Point { x: 100, y: 200 });
+        assert_eq!(card.bgra, plain.bgra, "a see-through line hides nothing");
         for object in [
             snip_draw::Object::Redaction(snip_draw::Redaction {
                 rect: rf(102.5, 201., 104.2, 202.5),
@@ -13378,19 +13403,7 @@ mod tests {
                 look: snip_draw::BlurLook::Pixelate,
                 strength: 5,
             }),
-            snip_draw::Object::Stroke(snip_draw::Stroke {
-                points: vec![
-                    snip_geometry::PointF { x: 103.0, y: 202.0 },
-                    snip_geometry::PointF { x: 104.0, y: 202.0 },
-                ]
-                .into(),
-                color: snip_draw::Color {
-                    a: 255,
-                    ..snip_draw::Color::default()
-                },
-                width: 1.8,
-                highlighter: false,
-            }),
+            stroke(255),
         ] {
             let mut d = Document::new(snip_geometry::Size { w: 4000, h: 3000 });
             let kind = format!("{object:?}");

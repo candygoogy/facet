@@ -503,6 +503,7 @@ mod tests {
         key.sync(Some(42), |_, _, _| Some(()), &Once::new(), || panic!());
         assert!(key.first(Route::Hook, 42, 100));
         assert_eq!(key.hotkey(&message(250), || Some(42)), Some(42));
+        assert!(key.first(Route::Hook, 43, 251), "another window");
     }
 
     #[test]

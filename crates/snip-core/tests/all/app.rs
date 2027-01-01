@@ -1347,5 +1347,13 @@ fn auto_save_off_records_into_the_temporary_folder_and_copies_at_the_stop() {
     assert!(pump_until(&mut app, Duration::from_secs(3), |_| {
         copied.lock().unwrap().len() == 2
     }));
-    assert_eq!(copied.lock().unwrap().len(), 2);
+    snip_core::start_recording(&mut app, zone(100, 100, 900, 600)).unwrap();
+    app.on_recording_state(snip_ipc::RecState::Failed {
+        reason: snip_ipc::StopReason::EncoderFailed,
+    });
+    assert_eq!(
+        copied.lock().unwrap().len(),
+        2,
+        "a failed recording copies nothing"
+    );
 }

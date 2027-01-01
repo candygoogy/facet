@@ -922,6 +922,11 @@ mod tests {
         assert!(d.undo());
         assert!(d.objects().map(|(id, _)| id).eq(before));
         assert_eq!(redactions(&d).len(), 3);
+        // With none, it says there is nothing, and adds no step.
+        assert!(d.redo());
+        assert_eq!(remove_all_redactions(&mut d), NOTHING_TO_REDACT);
+        assert!(d.undo());
+        assert_eq!(redactions(&d).len(), 3);
     }
 
     /// What the user hid with Blur or Pixelate is hidden in every text that leaves, as
