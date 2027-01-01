@@ -397,6 +397,26 @@ fn a_line_the_list_cannot_have_is_reported() {
 
 #[test]
 fn public_items_need_a_use_outside_the_library() {
+    let collision = |caller: &str| {
+        let files = [
+            (
+                "crates/snip-video/src/lib.rs",
+                "pub const NOT_NOW: u8 = 0;".into(),
+            ),
+            (
+                "crates/snip-ui/src/lib.rs",
+                "pub const NOT_NOW: u8 = 1;".into(),
+            ),
+            ("crates/app/src/main.rs", caller.to_owned()),
+        ];
+        Sizes::default().problems(&measure(&files))
+    };
+    let both = collision(r#"println!("snip_video snip_ui {NOT_NOW}");"#);
+    assert_eq!(both.len(), 2, "{both:?}");
+    let one = collision("use snip_video::NOT_NOW;");
+    assert!(matches!(&one[..], [s] if s.contains("snip-ui/src/lib.rs:1")));
+    assert!(collision("fn run() { compare(snip_ui::NOT_NOW, snip_video::NOT_NOW); }").is_empty());
+
     let check = |outside: &str| {
         let files = [
             ("crates/a/src/lib.rs", r#"
@@ -419,8 +439,9 @@ fn public_items_need_a_use_outside_the_library() {
             ("crates/a/src/app/mod.rs", "pub fn program_only() { computed(); }".into()),
             ("crates/a/src/bin/tool.rs", "pub fn another_program() { callback(); }".into()),
             ("crates/a/build.rs", r#"println!("{LIMIT}");"#.into()),
-            ("crates/a/tests/all.rs", r#"use a::renamed; let s = "SLOT";"#.into()),
-            ("crates/b/src/lib.rs", format!("/* fetch */ // also_unused\nfn fetch_more() {{ {outside} }}")),
+            ("crates/a/tests/all.rs", r#"use a::renamed; println!("{SLOT:?} fetch {{also_unused}}");"#.into()),
+            ("crates/bridge/src/lib.rs", "use a::Example;".into()),
+            ("crates/b/src/lib.rs", format!("use bridge::make; /* fetch */ // also_unused\nfn fetch_more() {{ {outside} }}")),
         ];
         Sizes::default().problems(&measure(&files))
     };
@@ -434,7 +455,7 @@ fn public_items_need_a_use_outside_the_library() {
         bad.iter()
             .any(|s| s.contains("inner.rs:1") && s.contains("unused"))
     );
-    assert!(check("fetch(); also_unused();").is_empty());
+    assert!(check("make().fetch(); also_unused();").is_empty());
 }
 
 #[test]

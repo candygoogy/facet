@@ -1,4 +1,4 @@
-//! Only names matter here. A matching word anywhere outside the library is enough.
+//! Look for public names in packages that can receive values from the library.
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,7 +11,11 @@ fn program_modules<'a>(
 ) -> HashSet<(&'a str, &'a str)> {
     let mut modules = HashSet::new();
     for ((path, _), code) in files.iter().zip(tokens) {
-        if let Some(package) = path.strip_suffix("/src/main.rs") {
+        if let Some(package) = path
+            .strip_prefix("crates/")
+            .unwrap_or(path)
+            .strip_suffix("/src/main.rs")
+        {
             for part in code.windows(3) {
                 if let [(_, "mod"), (_, name), (_, ";")] = part {
                     modules.insert((package, *name));
@@ -60,74 +64,128 @@ fn exported_paths<'a>(code: &[Token<'a>], names: &mut HashSet<&'a str>) {
     }
 }
 
+#[derive(Default)]
+struct Package<'a> {
+    library: HashSet<&'a str>,
+    other: HashSet<&'a str>,
+    aliases: HashMap<&'a str, Vec<&'a str>>,
+    items: Vec<(&'a str, usize, &'a str)>,
+}
+
+/// A library can pass another library's values on to its own callers. Its tests and
+/// programs can consume those values, but cannot pass them on.
+fn callers<'a>(
+    packages: &'a HashMap<String, Package<'a>>,
+    root: &'a str,
+) -> Vec<&'a HashSet<&'a str>> {
+    let mut reached = HashSet::from([root]);
+    let mut pending = vec![root];
+    while let Some(dependency) = pending.pop() {
+        for (name, package) in packages {
+            if package.library.contains(dependency) && reached.insert(name.as_str()) {
+                pending.push(name);
+            }
+        }
+    }
+    let mut words = Vec::new();
+    for (name, package) in packages {
+        if reached.contains(name.as_str()) {
+            if name != root {
+                words.push(&package.library);
+            }
+            words.push(&package.other);
+        } else if reached.iter().any(|dep| package.other.contains(dep)) {
+            words.push(&package.other);
+        }
+    }
+    words
+}
+
+/// A literal can refer to a name through format capture. Doubled braces are text.
+fn captures<'a>(mut text: &'a str, names: &mut HashSet<&'a str>) {
+    while let Some((_, rest)) = text.split_once('{') {
+        if let Some(after) = rest.strip_prefix('{') {
+            text = after;
+            continue;
+        }
+        let Some((field, after)) = rest.split_once('}') else {
+            break;
+        };
+        let name = field.split_once(':').map_or(field, |(name, _)| name);
+        names.insert(name.trim_end());
+        text = after;
+    }
+}
+
 pub(super) fn problems(files: &[(String, String)], tokens: &[Vec<Token<'_>>]) -> Vec<String> {
     let programs = program_modules(files, tokens);
-    let mut items = Vec::new();
-    let mut aliases = HashMap::<_, Vec<_>>::new();
-    let mut exported = HashSet::new();
-    // Keep the sole library to mention each word. None means it appears in a program,
-    // a test target, a build script or more than one library.
-    let mut uses = HashMap::new();
+    let mut packages = HashMap::<_, Package>::new();
     for ((path, _), code) in files.iter().zip(tokens) {
-        let library = path.split_once("/src/").and_then(|(package, file)| {
-            let module = file.split('/').next()?.trim_end_matches(".rs");
-            (file != "main.rs"
-                && !file.starts_with("bin/")
-                && !programs.contains(&(package, module)))
-            .then_some(package)
+        let Some((name, file)) = path.strip_prefix("crates/").unwrap_or(path).split_once('/')
+        else {
+            continue;
+        };
+        let package = packages.entry(name.replace('-', "_")).or_default();
+        let library = file.strip_prefix("src/").is_some_and(|file| {
+            let module = file
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches(".rs");
+            file != "main.rs" && !file.starts_with("bin/") && !programs.contains(&(name, module))
         });
-        let mut record = |name| {
-            let owner = uses.entry(name).or_insert(library);
-            if *owner != library {
-                *owner = None;
-            }
+        if library {
+            exported_paths(code, &mut package.other);
+        }
+        let words = if library {
+            &mut package.library
+        } else {
+            &mut package.other
         };
         for (i, &(line, token)) in code.iter().enumerate() {
             if token.len() > 1 && token.contains('"') {
-                for word in token.split(|c: char| !c.is_alphanumeric() && c != '_') {
-                    if !word.is_empty() {
-                        record(word);
-                    }
-                }
+                captures(token, words);
             } else if token.starts_with(|c: char| c.is_alphabetic() || c == '_') {
-                record(token.trim_start_matches("r#"));
+                words.insert(token.trim_start_matches("r#"));
             }
-            if token == "pub"
-                && let Some(package) = library
-            {
-                let rest = &code[i + 1..];
-                if let Some(name) = item(rest) {
-                    items.push((package, path, line, name.trim_start_matches("r#")));
-                } else if let [(_, "use"), rest @ ..] = rest {
-                    for part in rest.windows(3).take_while(|part| part[0].1 != ";") {
-                        if let [(_, name), (_, "as"), (_, alias)] = part {
-                            aliases
-                                .entry((package, name.trim_start_matches("r#")))
-                                .or_default()
-                                .push(alias.trim_start_matches("r#"));
-                        }
+            if token != "pub" || !library {
+                continue;
+            }
+            let rest = &code[i + 1..];
+            if let Some(name) = item(rest) {
+                package
+                    .items
+                    .push((path, line, name.trim_start_matches("r#")));
+            } else if let [(_, "use"), rest @ ..] = rest {
+                for part in rest.windows(3).take_while(|part| part[0].1 != ";") {
+                    if let [(_, name), (_, "as"), (_, alias)] = part {
+                        package
+                            .aliases
+                            .entry(name.trim_start_matches("r#"))
+                            .or_default()
+                            .push(alias.trim_start_matches("r#"));
                     }
                 }
             }
-        }
-        if library.is_some() {
-            exported_paths(code, &mut exported);
         }
     }
     let mut problems = Vec::new();
-    for (package, path, line, name) in items {
-        let outside =
-            |word: &str| uses.get(word) != Some(&Some(package)) || exported.contains(word);
-        if outside(name)
-            || aliases
-                .get(&(package, name))
-                .is_some_and(|v| v.iter().any(|a| outside(a)))
-        {
-            continue;
+    for (library, package) in &packages {
+        let words = callers(&packages, library);
+        let used = |word: &str| words.iter().any(|names| names.contains(word));
+        for &(path, line, name) in &package.items {
+            if !used(name)
+                && !package
+                    .aliases
+                    .get(name)
+                    .is_some_and(|v| v.iter().any(|a| used(a)))
+            {
+                problems.push(format!(
+                    "{path}:{line}: no caller outside this library names {name}; use pub(crate)"
+                ));
+            }
         }
-        problems.push(format!(
-            "{path}:{line}: only this library names {name}; use pub(crate)"
-        ));
     }
+    problems.sort();
     problems
 }
