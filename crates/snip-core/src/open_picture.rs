@@ -42,16 +42,18 @@ fn try_decode(gate: &Mutex<()>) -> Option<MutexGuard<'_, ()>> {
     }
 }
 
-/// Whether `path` is a Windows UNC network path (`\\server\share`, `//server/share`,
-/// `\\?\UNC\...`, `\\.\UNC\...`). Used to refuse network fetches on paste.
+/// Refuse UNC paths on paste before Windows normalises mixed separators.
 pub(crate) fn is_unc_path(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix(r"\\.\")) {
-        return rest
-            .get(..4)
-            .is_some_and(|head| head.eq_ignore_ascii_case(r"UNC\"));
+    match path.as_os_str().as_encoded_bytes() {
+        [b'\\', b'\\', b'?' | b'.', b'\\', rest @ ..]
+        | [b'\\' | b'/', b'?', b'?', b'\\' | b'/', rest @ ..] => {
+            rest.get(..3)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"UNC"))
+                && matches!(rest.get(3), Some(b'\\' | b'/'))
+        }
+        [b'\\' | b'/', b'\\' | b'/', ..] => true,
+        _ => false,
     }
-    s.starts_with(r"\\") || s.starts_with("//")
 }
 
 /// Maps `snip_output::OpenError` into the IPC `OpenFailure` sent back to Home or the CLI.
@@ -346,7 +348,12 @@ mod tests {
         for unc in [
             r"\\server\share\pic.png",
             r"//server/share/pic.png",
+            r"\/server\share\pic.png",
+            r"/\server/share/pic.png",
             r"\\?\UNC\server\share\pic.png",
+            r"//?/UNC/server/share/pic.png",
+            r"\\?\uNc/server\share\pic.png",
+            r"\??\UNC\server\share\pic.png",
             r"\\.\unc\server\share\pic.png",
         ] {
             assert!(is_unc_path(Path::new(unc)), "{unc}");
