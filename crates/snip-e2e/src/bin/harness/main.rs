@@ -999,7 +999,7 @@ fn clipboard_picture(limit: Duration) -> Result<Bitmap, String> {
         "no picture on the clipboard".to_owned()
     } else if !sys::clipboard_can_open() {
         format!(
-            "a picture is on the clipboard, but another program kept the clipboard open for              {} s",
+            "a picture is on the clipboard, but another program kept the clipboard open for {} s",
             limit.as_secs()
         )
     } else {

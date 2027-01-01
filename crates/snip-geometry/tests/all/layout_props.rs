@@ -276,7 +276,8 @@ fn seeded_mixed_scale_negative_rotated_and_tiny_layouts() {
         if parts.is_empty() {
             assert_eq!(got, None, "seed={seed:#x} case={case}");
         } else {
-            let (idx, part) = got.expect("seed={seed:#x} case={case}: expected recording_zone");
+            let (idx, part) = got
+                .unwrap_or_else(|| panic!("seed={seed:#x} case={case}: expected recording_zone"));
             assert_eq!(mon_rects[idx].intersect(&zone), Some(part));
             let best_area = area(&part);
             for (_, p) in &parts {
