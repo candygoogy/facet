@@ -126,7 +126,7 @@ jobs:
       - name: cargo xtask boundaries
         run: cargo xtask boundaries
 
-      # Check code growth and public names used only inside their library (xtask/src/sizes.rs).
+      # Check code growth, public names and ignored tests (xtask/src/sizes.rs).
       - name: cargo xtask sizes
         run: cargo xtask sizes
 

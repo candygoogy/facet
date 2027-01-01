@@ -11,7 +11,7 @@ fn measure(files: &[(&str, String)]) -> Sizes {
         .iter()
         .map(|(path, text)| ((*path).to_owned(), text.clone()))
         .collect();
-    Sizes::measure(&files)
+    Sizes::measure(&files, (&[], ""))
 }
 
 #[expect(
@@ -158,6 +158,11 @@ fn moved_code_takes_its_room_along() {
             [format!("fn {one} b.rs one"), format!("fn {two} b.rs two")]
         );
     }
+    let was = "ignore 1 a.rs\nignore 2 b.rs";
+    let moved = "ignore 3 a.rs";
+    assert_eq!(update(was, moved).unwrap(), [moved]);
+    assert_eq!(update(was, "ignore 4 a.rs"), Err(1));
+
     // Copied blocks moved to a file that has some already, after both files used their slack.
     let was = "repeat 90 a.rs\nrepeat 40 b.rs";
     assert_eq!(
@@ -257,17 +262,17 @@ proptest! {
     /// Whatever changes, no kind's total ever rises, and neither does the longest file or
     /// function.
     #[test]
-    fn no_total_ever_rises(steps in vec(vec((0..3_usize, 0..6_u8, 101..400_usize), 0..9), 2..6)) {
+    fn no_total_ever_rises(steps in vec(vec((0..4_usize, 0..6_u8, 101..400_usize), 0..9), 2..6)) {
         let text = |items: &[(usize, u8, usize)]| -> String {
-            let kinds = ["file", "fn", "repeat"];
+            let kinds = ["file", "fn", "repeat", "ignore"];
             let items: BTreeMap<_, _> = items.iter().map(|(kind, name, n)| ((kind, name), n)).collect();
             items.iter().map(|((kind, name), n)| format!("{} {n} {name}\n", kinds[**kind])).collect()
         };
         let sums = |sizes: &Sizes| {
-            let mut sums = [(0, 0); 3];
+            let mut sums = [(0, 0); 4];
             for entry in entries(sizes) {
                 let words: Vec<_> = entry.split(' ').collect();
-                let kind = ["file", "fn", "repeat"].iter().position(|kind| *kind == words[0]);
+                let kind = ["file", "fn", "repeat", "ignore"].iter().position(|kind| *kind == words[0]);
                 let lines: usize = words[1].parse().unwrap();
                 let sum = &mut sums[kind.unwrap()];
                 *sum = (sum.0 + lines, sum.1.max(lines));
@@ -430,4 +435,63 @@ fn public_items_need_a_use_outside_the_library() {
             .any(|s| s.contains("inner.rs:1") && s.contains("unused"))
     );
     assert!(check("fetch(); also_unused();").is_empty());
+}
+
+#[test]
+fn ignored_tests_need_their_own_command() {
+    let path = "crates/paint/tests/all/brush.rs";
+    let check = |attribute: &str| {
+        let text = format!("// #[ignore]\n#[test]\n#[{attribute}]\nfn stroke() {{}}");
+        Sizes::measure(
+            &[(path.to_owned(), text)],
+            (&["paint"], "test(=brush::stroke)"),
+        )
+    };
+    let was = list("ignore 1 crates/paint/tests/all/brush.rs");
+    for attr in [
+        "ignore",
+        r#"ignore = "desktop: run with --ignored""#,
+        r#"ignore = "other: `cargo test -p paint stroke -- --ignored`""#,
+        r#"ignore = "media: `cargo test -p paints stroke -- --ignored`""#,
+        r#"ignore = "media: `cargo test -p paint stroke`""#,
+        r#"ignore = "media: `cargo test -p paint strokes -- --ignored`""#,
+        r#"cfg_attr(all(windows, test), ignore = "measure: `cargo test -p paint --test all -- --ignored`")"#,
+    ] {
+        let now = check(attr);
+        assert_eq!(entries(&now), ["ignore 1 crates/paint/tests/all/brush.rs"]);
+        let problems = was.problems(&now);
+        assert!(
+            matches!(&problems[..], [one] if one.contains("brush.rs:3")),
+            "{attr}: {problems:?}"
+        );
+    }
+    for attr in [
+        r#"ignore = "desktop: `cargo xtask hidden`""#,
+        r#"ignore = "desktop: away only, `VAR=1 cargo test -p paint --test all brush -- --ignored`""#,
+        r#"cfg_attr(windows, ignore = "measure: `cargo nextest run -p paint --run-ignored only brush::stroke`")"#,
+        r#"ignore = "media: started by the test `record`""#,
+    ] {
+        let now = check(attr);
+        assert!(was.problems(&now).is_empty(), "{attr}");
+        assert_eq!(Sizes::default().problems(&now).len(), 1);
+    }
+    let wrong = measure(&[(
+        "crates/paint/src/lib.rs",
+        r#"#[ignore = "desktop: `cargo xtask hidden`"] fn stroke() {}"#.into(),
+    )]);
+    assert!(
+        was.problems(&wrong)
+            .iter()
+            .any(|s| s.contains("HIDDEN_SAFE"))
+    );
+    assert!(entries(&check("cfg_attr(ignore, test)")).is_empty());
+    let nested = "crates/paint/src/brush/tests/ink.rs";
+    let check = |command: &str| {
+        let text = format!("#[ignore = \"media: `{command}`\"] fn stroke() {{}}");
+        let was = list(&format!("ignore 1 {nested}"));
+        was.problems(&measure(&[(nested, text)]))
+    };
+    assert!(check("cargo test -p paint ink -- --ignored").is_empty());
+    assert!(!check("cargo test -p paint stroke --ignored").is_empty());
+    assert!(!check("cargo test -- --ignored -p paint stroke").is_empty());
 }

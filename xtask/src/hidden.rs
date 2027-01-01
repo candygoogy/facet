@@ -20,7 +20,7 @@ pub const HIDDEN_SAFE: &str = "\
     | test(=preview_window::tests::a_newer_card_takes_the_window_where_it_is_and_a_capture_clears_it_at_once)";
 
 /// The packages that hold the tests of [`HIDDEN_SAFE`].
-const PACKAGES: &[&str] = &["snip-render", "snip-core"];
+pub(super) const PACKAGES: &[&str] = &["snip-render", "snip-core"];
 
 /// The arguments of the nextest run, before the caller's `extra`.
 pub fn nextest_args(extra: &[String]) -> Vec<String> {

@@ -1,4 +1,4 @@
-# Code that is over the limits in xtask/src/sizes.rs, with its size in lines.
+# Code that is over the limits in xtask/src/sizes.rs, in lines or ignored tests.
 # It may shrink but not grow. Written by `cargo xtask sizes --update`, which never raises the
 # total. Don't edit it by hand to let new code in.
 file 3443 crates/snip-capture/src/freeze.rs
@@ -439,3 +439,57 @@ repeat 25 crates/snip-settings/src/write.rs
 repeat 25 crates/snip-settings/tests/all/common.rs
 repeat 28 crates/snip-video/tests/all/helper.rs
 repeat 20 crates/snip-win/tests/all/journal.rs
+ignore 2 crates/snip-capture/src/zones_pages.rs
+ignore 2 crates/snip-capture/src/zones_probe.rs
+ignore 5 crates/snip-capture/tests/all/freeze.rs
+ignore 1 crates/snip-capture/tests/all/measure.rs
+ignore 1 crates/snip-core/src/editor_window.rs
+ignore 2 crates/snip-core/src/editor_window/measure.rs
+ignore 3 crates/snip-core/src/editor_window/readme_stills.rs
+ignore 1 crates/snip-core/src/notify.rs
+ignore 1 crates/snip-core/src/overlay_window/slow_pointer.rs
+ignore 2 crates/snip-core/src/overlay_window/tests/measure.rs
+ignore 1 crates/snip-core/src/overlay_window/tests/narrator.rs
+ignore 1 crates/snip-core/src/overlay_window/tests/readme_stills.rs
+ignore 1 crates/snip-core/src/overlay_window/tests/zones.rs
+ignore 1 crates/snip-core/src/pin/measure.rs
+ignore 2 crates/snip-core/src/preview_window.rs
+ignore 1 crates/snip-core/tests/all/app.rs
+ignore 6 crates/snip-core/tests/all/editor.rs
+ignore 1 crates/snip-core/tests/all/overlay.rs
+ignore 1 crates/snip-e2e/tests/all/hidden.rs
+ignore 1 crates/snip-e2e/tests/all/home_new.rs
+ignore 1 crates/snip-e2e/tests/all/video_pattern.rs
+ignore 1 crates/snip-ipc/src/pipe.rs
+ignore 1 crates/snip-media/src/gif_export.rs
+ignore 1 crates/snip-media/src/recorder.rs
+ignore 1 crates/snip-media/src/remux.rs
+ignore 1 crates/snip-media/src/trim/smart.rs
+ignore 1 crates/snip-media/tests/all/audio.rs
+ignore 11 crates/snip-media/tests/all/encoder.rs
+ignore 3 crates/snip-media/tests/all/finish.rs
+ignore 11 crates/snip-media/tests/all/gif.rs
+ignore 7 crates/snip-media/tests/all/measure.rs
+ignore 7 crates/snip-media/tests/all/player.rs
+ignore 7 crates/snip-media/tests/all/recorder.rs
+ignore 4 crates/snip-media/tests/all/source.rs
+ignore 8 crates/snip-media/tests/all/trim.rs
+ignore 1 crates/snip-names/src/lib.rs
+ignore 2 crates/snip-ocr/tests/all/recognise.rs
+ignore 1 crates/snip-output/src/clipboard.rs
+ignore 4 crates/snip-output/tests/all/clipboard.rs
+ignore 1 crates/snip-render/src/window/toast_host.rs
+ignore 1 crates/snip-render/tests/all/markup_controls.rs
+ignore 3 crates/snip-render/tests/all/measure_after_capture.rs
+ignore 1 crates/snip-render/tests/all/overlay.rs
+ignore 1 crates/snip-render/tests/all/renderer.rs
+ignore 4 crates/snip-ui/tests/all/frames.rs
+ignore 4 crates/snip-ui/tests/all/start.rs
+ignore 1 crates/snip-video/src/clip_window.rs
+ignore 8 crates/snip-video/tests/all/clip.rs
+ignore 3 crates/snip-video/tests/all/helper.rs
+ignore 1 crates/snip-win/src/instance.rs
+ignore 1 crates/snip-win/src/on_top.rs
+ignore 1 crates/snip-win/src/restart.rs
+ignore 1 crates/snip-win/src/wallpaper/tests.rs
+ignore 1 crates/snip-win/tests/all/keys.rs

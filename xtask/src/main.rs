@@ -15,7 +15,7 @@
 //! `cargo xtask boundaries` checks crate dependency boundaries (`boundaries.rs`),
 //! `cargo xtask paths` scans tracked files for local workspace paths (`paths.rs`),
 //! `cargo xtask sizes [--update]` keeps files, functions and copied blocks from growing
-//! and checks that public library items have outside callers (`sizes.rs`),
+//! and checks public names and commands for ignored tests (`sizes.rs`),
 //! `cargo xtask shipped` runs the shipped-programs check alone (`shipped.rs`), and
 //! `cargo xtask bench-diff <base> <new> [--fail-pct <N>]` compares two benchmark reports
 //! (`bench_diff.rs`).
@@ -517,7 +517,7 @@ fn read_sizes(root: &Path) -> Result<sizes::Sizes, String> {
 
 fn check_sizes(root: &Path) -> Result<(), String> {
     let list = read_sizes(root)?;
-    let now = sizes::Sizes::measure(&sizes::read(root)?);
+    let now = sizes::Sizes::measure(&sizes::read(root)?, (hidden::PACKAGES, hidden::HIDDEN_SAFE));
     let problems = list.problems(&now);
     let outdated = list.outdated(&now);
     for line in problems.iter().chain(&outdated) {
@@ -540,7 +540,7 @@ fn check_sizes(root: &Path) -> Result<(), String> {
 }
 
 fn update_sizes(root: &Path) -> Result<(), String> {
-    let now = sizes::Sizes::measure(&sizes::read(root)?);
+    let now = sizes::Sizes::measure(&sizes::read(root)?, (hidden::PACKAGES, hidden::HIDDEN_SAFE));
     let list = read_sizes(root)?.updated(&now).map_err(|refused| {
         for line in &refused {
             eprintln!("  {line}");

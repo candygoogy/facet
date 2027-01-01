@@ -1,5 +1,6 @@
 //! Keeps files, functions and copied blocks from growing. Library functions and constants
-//! need a use outside their library to be public. That check has no allowance.
+//! need a use outside their library to be public. Ignored tests need a command in their
+//! reason and may only get fewer, with no slack.
 //!
 //! A Rust file may have [`FILE_LINES`] lines, a function [`FN_LINES`], and no block of
 //! [`REPEAT_LINES`] lines of code may exist twice. What was already over a limit is listed
@@ -12,6 +13,7 @@
 //! never raises the total of a kind, or lists a file or function longer than the longest one
 //! that shrank or went, so once the big pieces are gone there is no room for new ones.
 
+mod ignored;
 mod public;
 
 use std::collections::btree_map::Entry;
@@ -36,7 +38,7 @@ pub const LIST: &str = "xtask/sizes.txt";
 const FOLDERS: [&str; 2] = ["crates", "xtask"];
 
 const HEADER: &str = "\
-# Code that is over the limits in xtask/src/sizes.rs, with its size in lines.
+# Code that is over the limits in xtask/src/sizes.rs, in lines or ignored tests.
 # It may shrink but not grow. Written by `cargo xtask sizes --update`, which never raises the
 # total. Don't edit it by hand to let new code in.
 ";
@@ -51,16 +53,19 @@ pub enum Kind {
     /// The copied lines of a file, all blocks together. Blocks have no names to tell which
     /// one was split or moved.
     Repeat,
+    /// Ignored tests in one file.
+    Ignore,
 }
 
 impl Kind {
-    const ALL: [Self; 3] = [Self::File, Self::Function, Self::Repeat];
+    const ALL: [Self; 4] = [Self::File, Self::Function, Self::Repeat, Self::Ignore];
 
     fn word(self) -> &'static str {
         match self {
             Self::File => "file",
             Self::Function => "fn",
             Self::Repeat => "repeat",
+            Self::Ignore => "ignore",
         }
     }
 
@@ -70,6 +75,7 @@ impl Kind {
         match self {
             Self::File => 25,
             Self::Function | Self::Repeat => 5,
+            Self::Ignore => 0,
         }
     }
 }
@@ -131,7 +137,8 @@ impl Sizes {
     }
 
     /// What is over the limits in `files`, given as path and text.
-    pub fn measure(files: &[(String, String)]) -> Self {
+    /// `hidden` gives the packages and exact filter of `cargo xtask hidden`.
+    pub fn measure(files: &[(String, String)], hidden: (&[&str], &str)) -> Self {
         // Git may check a file out with either line ending, and a string can span lines.
         let texts: Vec<_> = files.iter().map(|f| f.1.replace("\r\n", "\n")).collect();
         let tokens: Vec<_> = texts.iter().map(|text| tokens(text)).collect();
@@ -144,7 +151,9 @@ impl Sizes {
             if lines > FILE_LINES {
                 sizes.add(Kind::File, path.clone(), lines, path.clone());
             }
-            for (name, range) in functions(tokens) {
+            let functions = functions(tokens);
+            ignored::check(&mut sizes, path, tokens, &functions, hidden);
+            for (name, range) in functions {
                 let code = &tokens[range];
                 let (first, last) = (code[0].0, code[code.len() - 1].0);
                 let lines = last - first + 1;
@@ -182,6 +191,9 @@ impl Sizes {
                 Kind::Function => format!(
                     "{place} has a function of {lines} lines{was} (limit {FN_LINES}): split it by step"
                 ),
+                Kind::Ignore => format!(
+                    "{} has {lines} ignored test(s){was}: {place}", name.1
+                ),
                 Kind::Repeat => format!(
                     "{} has {lines} copied lines{was} (blocks of {REPEAT_LINES} or more): share the code. {place}",
                     name.1
@@ -201,6 +213,9 @@ impl Sizes {
                 let (kind, word, name) = (name.0, name.0.word(), &name.1);
                 (lines + kind.slack() < *was || lines == 0).then(|| match lines {
                     0 => format!("{word} {name} is gone or within the limit"),
+                    _ if kind == Kind::Ignore => {
+                        format!("{name} went from {was} to {lines} ignored tests")
+                    }
                     _ => format!("{word} {name} went from {was} to {lines} lines"),
                 })
             });
@@ -217,9 +232,9 @@ impl Sizes {
             if left < *was {
                 let (all, longest) = free.entry(name.0).or_default();
                 *all += was - left;
-                // The copied lines of a file are several blocks. Only their sum counts.
+                // Within a file, copied lines and ignored tests count towards a single sum.
                 *longest = match name.0 {
-                    Kind::Repeat => usize::MAX,
+                    Kind::Repeat | Kind::Ignore => usize::MAX,
                     _ => *was.max(longest),
                 };
             }
@@ -236,11 +251,16 @@ impl Sizes {
                 let places = item.places.clone();
                 let lines = was.min(lines);
                 list.items.insert(name.clone(), Item { lines, places });
-            } else if listed.is_some() && kind != Kind::Repeat {
+            } else if listed.is_some() && matches!(kind, Kind::File | Kind::Function) {
                 refused.push(format!("{} grew from {was} to {lines} lines", name.1));
             } else if need > *all || was + need > *longest {
+                let unit = if kind == Kind::Ignore {
+                    "ignored test(s)"
+                } else {
+                    "lines"
+                };
                 refused.push(format!(
-                    "{} {} needs room for {need} more lines, and listed code left {}",
+                    "{} {} needs room for {need} more {unit}, and listed code left {}",
                     kind.word(),
                     name.1,
                     (*all).min(*longest)
