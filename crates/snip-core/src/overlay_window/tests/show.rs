@@ -4943,7 +4943,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                             generation: next_gen,
                             session_id: sid,
                             shown_over: GAME,
-                            over_game: true,
                             cancelled_at: Instant::now(),
                             reply: clean_slot,
                         });
@@ -5442,7 +5441,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                                     && p.session_id == sid
                             })
                             || st.cancelled_foreground.iter().any(|c| {
-                                c.session_id == sid && c.over_game && !c.reply.is_ready()
+                                c.session_id == sid && !c.reply.is_ready()
                             });
                         prop_assert!(
                             !oracle_unresolved,
@@ -5485,7 +5484,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                                 .any(|c| c.generation == p.generation && c.saw_foreign)
                     }) || st.cancelled_foreground.iter().any(|c| {
                         c.session_id == sid
-                            && c.over_game
                             && take_completed
                                 .iter()
                                 .any(|done| done.generation == c.generation && done.saw_foreign)
@@ -5500,7 +5498,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         || st
                             .cancelled_foreground
                             .iter()
-                            .any(|c| c.session_id == sid && c.over_game && !c.reply.is_ready());
+                            .any(|c| c.session_id == sid && !c.reply.is_ready());
                     (completed_foreign, unresolved)
                 };
                 match ev {
@@ -8139,7 +8137,6 @@ fn p9_game_slot_publication_race_never_authorizes_commit_or_input() {
                 generation: next_gen,
                 session_id: sid,
                 shown_over: GAME,
-                over_game: true,
                 cancelled_at: Instant::now(),
                 reply: clean_slot,
             });
@@ -8357,7 +8354,6 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
             generation: p.generation + 50,
             session_id: sid,
             shown_over: GAME,
-            over_game: true,
             cancelled_at: Instant::now(),
             reply: snip_win::ForegroundReplySlot::new(),
         });
@@ -8475,7 +8471,7 @@ fn p10_desktop_never_focused_downgrade_rechecks_fullscreen_and_binds_game() {
         settle_frames(&mut overlay);
         assert_eq!(FS_CALLS.get(), 0, "stable desktop open makes 0 fs checks");
         assert!(
-            !overlay.state.borrow().is_game_session(),
+            !overlay.state.borrow().needs_bound_guard(),
             "initially classified as desktop"
         );
 

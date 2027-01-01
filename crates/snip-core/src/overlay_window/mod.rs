@@ -784,7 +784,6 @@ struct CancelledForeground {
     generation: usize,
     session_id: u64,
     shown_over: isize,
-    over_game: bool,
     cancelled_at: Instant,
     reply: snip_win::ForegroundReplySlot,
 }
@@ -6396,7 +6395,7 @@ impl State {
         if self.session.is_none() {
             return;
         }
-        if !self.is_game_session() {
+        if !self.needs_bound_guard() {
             let Some(s) = &self.session else { return };
             if s.activation != Activation::Focused
                 || !s.had_focus
@@ -6453,7 +6452,7 @@ impl State {
     /// the overlay lost the activation, only a cancel for the focus gone to another program
     /// ([`WatchStep::FocusLeft`]): the timer sees the rest, the overlay's entrance among it.
     fn focus_moved(&mut self, foreground: isize, timer: bool) {
-        let game_active = self.is_game_session()
+        let game_active = self.needs_bound_guard()
             || self
                 .exit
                 .as_ref()
@@ -6819,25 +6818,6 @@ impl State {
         self.bound_check_with(bound, (self.foreground)())
     }
 
-    /// True when the active session (or any pending/cancelled helper job for it) is bound to
-    /// a verified full-screen game (or unverified full-screen check) and runs under the
-    /// fail-closed game state machine. Ordinary desktop sessions return `false`.
-    pub(super) fn is_game_session(&self) -> bool {
-        let sid = self
-            .session
-            .as_ref()
-            .map_or(self.current_session_id, |s| s.session_id);
-        self.session.as_ref().is_some_and(Session::is_game_session)
-            || self.foreground_pending.as_ref().is_some_and(|p| {
-                (p.over_game || p.purpose == ForegroundPurpose::Promote)
-                    && (self.session.is_none() || p.session_id == sid)
-            })
-            || self
-                .cancelled_foreground
-                .iter()
-                .any(|c| c.session_id == sid && c.over_game && !c.reply.is_ready())
-    }
-
     /// True when the open session requires live foreground verification before accepting
     /// game-routed input or committing a result. Returns `false` on ALL ordinary desktop
     /// sessions (whether focused, waiting on a desktop helper, or unfocused after timeout) so
@@ -6860,7 +6840,7 @@ impl State {
         }) || self
             .cancelled_foreground
             .iter()
-            .any(|c| c.session_id == sid && c.over_game && !c.reply.is_ready())
+            .any(|c| c.session_id == sid && !c.reply.is_ready())
     }
 
     /// Verifies all relevant game worker reply slots in strict two-phase order:
@@ -6875,6 +6855,12 @@ impl State {
     /// checking readiness before inspection eliminates the publication race where a slot
     /// transitions to ready with a foreign observation after inspection skipped it.
     pub(super) fn verify_game_worker_slots(&mut self) -> WorkerSlotsStatus {
+        self.check_game_worker_slots().0
+    }
+
+    /// [`State::verify_game_worker_slots`], and whether a cancelled job was still unready
+    /// before the replies were inspected: one that answers in between does not count as ready.
+    fn check_game_worker_slots(&mut self) -> (WorkerSlotsStatus, bool) {
         let sid = self.current_session_id;
         let has_pending_game = self.foreground_pending.as_ref().is_some_and(|p| {
             (p.over_game || p.purpose == ForegroundPurpose::Promote)
@@ -6883,7 +6869,7 @@ impl State {
         let mut any_cancelled_unready = false;
         let mut any_cancelled_expired = false;
         for c in &self.cancelled_foreground {
-            if c.session_id == sid && c.over_game && !c.reply.is_ready() {
+            if c.session_id == sid && !c.reply.is_ready() {
                 any_cancelled_unready = true;
                 if c.cancelled_at.elapsed() >= CANCELLED_FOREGROUND_GRACE {
                     any_cancelled_expired = true;
@@ -6891,7 +6877,7 @@ impl State {
             }
         }
         if self.poll_worker_observations() {
-            return WorkerSlotsStatus::Cancelled;
+            return (WorkerSlotsStatus::Cancelled, any_cancelled_unready);
         }
         if any_cancelled_expired {
             info!(
@@ -6899,12 +6885,12 @@ impl State {
                 "overlay: cancelled game foreground worker exceeded grace period; closing with no result"
             );
             self.foreign_loss();
-            return WorkerSlotsStatus::Cancelled;
+            return (WorkerSlotsStatus::Cancelled, any_cancelled_unready);
         }
         if has_pending_game || any_cancelled_unready {
-            return WorkerSlotsStatus::Unresolved;
+            return (WorkerSlotsStatus::Unresolved, any_cancelled_unready);
         }
-        WorkerSlotsStatus::CleanAndReady
+        (WorkerSlotsStatus::CleanAndReady, false)
     }
 
     /// Inspects every HWND in a worker's `observed` log against `bound_hwnd`, returning
@@ -6949,7 +6935,6 @@ impl State {
         let current_sid = self.current_session_id;
         let cancelled_foreign = self.cancelled_foreground.iter().any(|c| {
             c.session_id == current_sid
-                && c.over_game
                 && c.reply
                     .inspect(|r| self.reply_has_foreign(c.shown_over, true, &r.observed))
                     .unwrap_or(false)
@@ -7057,35 +7042,12 @@ impl State {
     /// - Never eagerly dispatches a refused `Promote` (`set == false`), so pointer input never
     ///   triggers the committing refusal action as a side effect.
     fn dispatch_published_foreground_reply(&mut self) {
-        if !self.is_game_session() {
+        if !self.needs_bound_guard() {
             return;
         }
-        let sid = self
-            .session
-            .as_ref()
-            .map_or(self.current_session_id, |s| s.session_id);
-        let mut any_cancelled_unready = false;
-        let mut cancelled_expired = false;
-        for c in &self.cancelled_foreground {
-            if c.session_id == sid && c.over_game && !c.reply.is_ready() {
-                any_cancelled_unready = true;
-                if c.cancelled_at.elapsed() >= CANCELLED_FOREGROUND_GRACE {
-                    cancelled_expired = true;
-                }
-            }
-        }
-        if self.poll_worker_observations() {
-            return;
-        }
-        if cancelled_expired {
-            if self.session.is_some() {
-                self.cancel_foreign_loss();
-            } else {
-                self.revoke_all_restore();
-            }
-            return;
-        }
-        if any_cancelled_unready {
+        // A pending job alone leaves the slots unresolved too: its answer is handled below.
+        let (slots, cancelled_unready) = self.check_game_worker_slots();
+        if slots == WorkerSlotsStatus::Cancelled || cancelled_unready {
             return;
         }
         let ready = self.foreground_pending.as_ref().and_then(|p| {
@@ -7203,7 +7165,7 @@ impl State {
         live_fg: isize,
         take_generation: Option<usize>,
     ) -> bool {
-        if self.is_game_session()
+        if self.needs_bound_guard()
             && self.verify_game_worker_slots() != WorkerSlotsStatus::CleanAndReady
         {
             return false;
@@ -7431,7 +7393,6 @@ impl State {
                     generation: p.generation,
                     session_id: p.session_id,
                     shown_over: p.shown_over,
-                    over_game: true,
                     cancelled_at: Instant::now(),
                     reply: p.reply,
                 });
@@ -7665,7 +7626,7 @@ impl State {
             return;
         }
         if let Some(reply) = reply
-            && self.reply_has_foreign(cancelled.shown_over, cancelled.over_game, &reply.observed)
+            && self.reply_has_foreign(cancelled.shown_over, true, &reply.observed)
         {
             self.foreign_loss();
             return;
@@ -7710,7 +7671,7 @@ impl State {
                     && cancelled.shown_over != 0
                     && !is_ours(cancelled.shown_over)
                 {
-                    Some((cancelled.shown_over, cancelled.over_game))
+                    Some(cancelled.shown_over)
                 } else {
                     None
                 }
@@ -7728,24 +7689,20 @@ impl State {
                     && !self.restore_revoked
                     && !self.session_restore_revoke.is_revoked()
                 {
-                    Some((
-                        target,
-                        cancelled.over_game || s.restore_over_game || s.full_screen_game.is_some(),
-                    ))
+                    Some(target)
                 } else {
                     None
                 }
             }
             Some(_) => None,
         };
-        if let Some((target, over_game)) = repair {
+        if let Some(target) = repair {
             // `allow_none_until` is never granted on stale-reply repair (only at the final
             // hide check in `State::hide`).
-            let _ =
-                self.restore_target_foreground(target, over_game, None, cancelled.generation, 0, 0);
+            let _ = self.restore_target_foreground(target, true, None, cancelled.generation, 0, 0);
             info!(
                 set,
-                over_game,
+                over_game = true,
                 generation = cancelled.generation,
                 "overlay: repaired stray foreground from cancelled helper reply"
             );
@@ -7872,9 +7829,7 @@ impl State {
             }
             return;
         }
-        if self.session_restore_revoke.is_revoked()
-            && (p.over_game || p.purpose == ForegroundPurpose::Promote)
-        {
+        if self.session_restore_revoke.is_revoked() {
             self.foreign_loss();
             return;
         }
@@ -7923,19 +7878,11 @@ impl State {
                 }
                 // Already in front. The pending activation will give us focus without `SetFocus`.
                 if matches!(status, BoundForeground::Facet { overlay: true, .. }) {
-                    // Desktop path: reuse the single fresh `current` sample so desktop Show
-                    // does only one foreground read (matching 20f6f5e:5354).
-                    // Game path: re-verify live ownership before releasing clip and disabling
-                    // hook Esc; if confirmation fails, keep hook Esc or cancel on foreign.
-                    let live_fg = if p.over_game {
-                        (self.foreground)()
-                    } else {
-                        current
-                    };
+                    // Re-verify live ownership before releasing clip and disabling hook Esc;
+                    // if confirmation fails, keep hook Esc or cancel on foreign.
+                    let live_fg = (self.foreground)();
                     if self.confirm_foreground_ownership_with(live_fg, Some(p.generation)) {
-                        if p.over_game {
-                            self.notify_routing_changed();
-                        }
+                        self.notify_routing_changed();
                         info!(
                             waited_ms,
                             set,
@@ -7985,7 +7932,7 @@ impl State {
                 }
                 // Transient null/unknown foreground on a game Show keeps `had_focus = false`
                 // and hook Esc active without adopting `0` or losing focus tracking.
-                if p.over_game && matches!(status, BoundForeground::Unknown) {
+                if matches!(status, BoundForeground::Unknown) {
                     info!(
                         waited_ms,
                         set,
@@ -7995,57 +7942,31 @@ impl State {
                     );
                     return;
                 }
-                let over_game = if p.over_game
-                    || self
-                        .session
-                        .as_ref()
-                        .is_some_and(|s| s.restore_over_game || s.full_screen_game.is_some())
-                {
-                    true
-                } else if let Some((open_fg, open_fs)) =
-                    self.session.as_ref().map(|s| s.open_full_screen_app)
-                    && open_fg != 0
-                    && current == open_fg
-                {
-                    open_fs
-                } else {
-                    (self.full_screen_check)().is_some_and(|h| h == current)
-                };
                 // A clean final `Show` refusal (or immediate game reclaim after the final
                 // attempt) over the bound game preserves any buffered pointer press across the
                 // switch to hook input and replays it with the full session, expiry, slot, and
                 // live foreground checks. Missing replies, foreign switches, and cancellations
                 // still discard the buffer.
-                let clean_show_refusal = p.over_game
-                    && matches!(status, BoundForeground::Game(_))
+                let clean_show_refusal = matches!(status, BoundForeground::Game(_))
                     && worker_reply.as_ref().is_some_and(|r| {
                         !r.observed.is_empty()
                             && !self.reply_has_foreign(p.shown_over, true, &r.observed)
                     });
-                if over_game {
-                    // Keep the original game HWND (`shown_over`), never adopting another app.
-                    if clean_show_refusal {
-                        self.fallback_to_unfocused_keeping_pointer();
-                    } else {
-                        self.fallback_to_unfocused();
-                    }
+                // Keep the original game HWND (`shown_over`), never adopting another app.
+                if clean_show_refusal {
+                    self.fallback_to_unfocused_keeping_pointer();
                 } else {
-                    let test_mode = self.test_mode;
-                    if let Some(s) = self.session.as_mut()
-                        && !test_mode
-                    {
-                        arm_shell_check(s, p.target);
-                    }
+                    self.fallback_to_unfocused();
                 }
                 info!(
                     waited_ms,
                     set,
                     had_focus = false,
                     attempts = p.attempts,
-                    over_game,
+                    over_game = true,
                     "overlay: foreground taken on the helper thread"
                 );
-                if over_game && clean_show_refusal {
+                if clean_show_refusal {
                     self.replay_pending_game_pointer();
                 }
             }
