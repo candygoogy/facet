@@ -1070,6 +1070,11 @@ mod tests {
     fn each_kind_holds_its_time() {
         assert_eq!(ToastKind::Done.hold(), ms(1500));
         assert_eq!(ToastKind::Pinned.hold(), ms(1500));
+        let colour = ToastColour {
+            color: [44, 200, 7, 255],
+            format: ColorFormat::Hex,
+        };
+        assert_eq!(ToastKind::Colour(colour).hold(), ms(1500));
         assert_eq!(ToastKind::Note.hold(), ms(3000));
         assert_eq!(ToastKind::Problem.hold(), ms(3000));
         // The hold starts once the toast is in, after 250 ms; the leave takes 167 ms.

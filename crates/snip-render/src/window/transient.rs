@@ -996,7 +996,10 @@ mod tests {
             if offset < 0.0 {
                 let sixth = at(motion.enter_move / 6).offset;
                 assert!(sixth > -6.0 && sixth < 0.0, "{sixth}");
-                assert_eq!(entrance_placements(&motion, 60, 40, 100).len(), 6);
+                let placed = entrance_placements(&motion, 60, 40, 100);
+                assert_eq!(placed.len(), 6);
+                assert_eq!(placed[0], Placement { alpha: 0, y: 28 });
+                assert_eq!(placed[5], Placement { alpha: 255, y: 40 });
             }
         }
     }
