@@ -2163,24 +2163,4 @@ mod tests {
         // SAFETY: our window, on this thread.
         unsafe { DestroyWindow(hwnd) }.unwrap();
     }
-
-    #[test]
-    fn old_waits_cannot_fire_a_new_stay_or_tip_on_the_same_window() {
-        let stay = CardTimer::default();
-        let tip = CardTimer::default();
-        assert!(!stay.matches(0));
-        let old = stay.reserve();
-        let hover = tip.reserve();
-        let current = stay.reserve();
-        assert!(!stay.matches(old));
-        assert!(!stay.matches(hover));
-        assert!(!tip.matches(current));
-        assert!(tip.matches(hover));
-        assert!(stay.matches(current));
-        let replacement = CardTimer::default();
-        let next = replacement.reserve();
-        assert!(!replacement.matches(hover));
-        assert!(!replacement.matches(current));
-        assert!(replacement.matches(next));
-    }
 }

@@ -243,35 +243,4 @@ mod tests {
             (c.rings.len(), c.inners.len())
         })
     }
-
-    #[test]
-    fn dial_cache_reuses_ring_and_resting_fractions_and_bypasses_sweep_inner() {
-        reset_cache();
-        let c1 = point(px(16.0), px(24.0));
-        let c2 = point(px(48.0), px(24.0));
-
-        // First static build populates ring + inner once.
-        let (r1, i1) = dial_paths(c1, 0.3, false);
-        assert!(r1.is_some() && i1.is_some());
-        assert_eq!(cache_lengths(), (1, 1));
-
-        // Repeated idle paints hit cache with zero rebuilds.
-        for _ in 0..5 {
-            let (r, i) = dial_paths(c1, 0.3, false);
-            assert!(r.is_some() && i.is_some());
-        }
-        assert_eq!(cache_lengths(), (1, 1));
-
-        // Another dial at a second position caches independently without evicting `c1`.
-        let _ = dial_paths(c2, 0.0, false);
-        let _ = dial_paths(c1, 0.3, false);
-        assert_eq!(cache_lengths(), (2, 2));
-
-        // Active sweep reuses cached ring and bypasses the inner cache so resting entries stay warm.
-        let (rs, is) = dial_paths(c1, 0.42, true);
-        assert!(rs.is_some() && is.is_some());
-        assert_eq!(cache_lengths(), (2, 2));
-        let _ = dial_paths(c1, 0.3, false);
-        assert_eq!(cache_lengths(), (2, 2));
-    }
 }

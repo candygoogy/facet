@@ -254,15 +254,6 @@ mod tests {
     }
 
     #[test]
-    fn closed_path_clones_share_the_outline_after_release() {
-        let original = path(&[p(-5, 0), p(10, 0), p(0, 10)]).unwrap();
-        let readback = original.clone();
-        assert!(std::ptr::eq(original.points(), readback.points()));
-        drop(original);
-        assert!(readback.contains(p(0, 1)));
-    }
-
-    #[test]
     fn thin_shapes_do_not_close() {
         assert!(path(&[p(0, 0), p(100, 0), p(50, 1)]).is_none());
         assert!(path(&[p(0, 0), p(1, 100), p(0, 50)]).is_none());

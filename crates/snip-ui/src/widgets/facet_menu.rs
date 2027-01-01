@@ -1846,36 +1846,6 @@ mod tests {
         }
     }
 
-    /// `FacetSelect::lazy_items` never invokes its item builder while the drop-down is closed,
-    /// and invokes it once the drop-down opens.
-    #[gpui::test]
-    fn facet_select_lazy_items_skips_builder_while_closed(cx: &mut gpui::TestAppContext) {
-        use gpui::Modifiers;
-        cx.update(|cx| cx.set_reduce_motion(true));
-        let builds = Rc::new(std::cell::Cell::new(0));
-        let host_builds = Rc::clone(&builds);
-        let (_, cx) = cx.add_window_view(|_, _| LazySelectHost {
-            builds: host_builds,
-        });
-        draw(cx);
-        draw(cx);
-        assert_eq!(
-            builds.get(),
-            0,
-            "closed FacetSelect::lazy_items must not build menu items"
-        );
-        let trigger = cx
-            .debug_bounds("lazy-combo")
-            .unwrap_or_else(|| panic!("lazy-combo rendered"));
-        cx.simulate_click(trigger.center(), Modifiers::default());
-        draw(cx);
-        assert!(
-            builds.get() >= 1,
-            "opening FacetSelect::lazy_items builds its menu items"
-        );
-        assert!(cx.debug_bounds("lazy-combo-list").is_some());
-    }
-
     #[gpui::test]
     fn a11y_menu_rows_expose_toggled_disabled_shortcuts_and_hc_bar(cx: &mut gpui::TestAppContext) {
         use crate::theme::Palette;

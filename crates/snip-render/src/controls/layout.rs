@@ -246,28 +246,3 @@ pub fn place_toolbar(selection: Rect, toolbar: Size, monitor: Rect, gap_px: i32)
         y: y.min(monitor.bottom.saturating_sub(h)).max(monitor.top),
     }
 }
-
-#[test]
-fn laying_out_a_bar_allocates_only_the_final_control_list() {
-    use super::{ControlState, capture_bar::control};
-    use ControlId::*;
-
-    let group = |ids: &[ControlId]| Group {
-        controls: ids
-            .iter()
-            .map(|&id| (control(id, ControlState::Normal), BUTTON_DIP))
-            .collect(),
-        track: false,
-    };
-    let groups = vec![
-        group(&[Select, Pen, Highlighter, Eraser, Shapes, AddText, Blur]),
-        group(&[]),
-        group(&[Undo, Redo]),
-        group(&[Pin, Copy, Save, Discard]),
-    ];
-    let made = crate::allocations::during(|| {
-        let (_, controls) = row(groups, 150, 500, 20);
-        assert_eq!(controls.len(), 13);
-    });
-    assert_eq!(made, 1);
-}

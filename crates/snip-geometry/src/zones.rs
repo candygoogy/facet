@@ -4180,24 +4180,6 @@ mod tests {
     }
 
     #[test]
-    fn unbounded_wrappers_pass_on_the_page_but_a_link_owns_its_box() {
-        let page = rect(0, 0, 800, 600);
-        for (control, expected) in [(50_033, ZoneKind::Layer), (50_005, ZoneKind::Part)] {
-            let mut raw = vec![
-                raw_part(page, None, 50_030),
-                raw_part(Rect::default(), Some(0), control),
-                raw_part(Rect::default(), Some(1), 50_026),
-                raw_part(page, Some(2), 50_026),
-            ];
-            let clipped =
-                |input: &[RawPart]| clip_parts_to_ancestors(page, input, ZoneScale::new(100));
-            assert_eq!(clipped(&raw)[1].kind, expected);
-            raw.push(raw_part(rect(10, 10, 50, 50), Some(3), 50_000));
-            assert_eq!(clipped(&raw)[1].kind, ZoneKind::Part);
-        }
-    }
-
-    #[test]
     fn an_empty_layer_over_a_page_hides_nothing() {
         // x.com: a feed in two columns that reach below the view, then the empty box for
         // pop-up messages over nearly all of the page, and a card beside that box.

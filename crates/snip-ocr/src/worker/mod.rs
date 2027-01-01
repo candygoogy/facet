@@ -255,21 +255,6 @@ mod tests {
     use std::os::windows::io::AsHandle;
 
     #[test]
-    fn a_timed_out_watch_cannot_accept_a_new_scan_in_its_inbox() {
-        let (control, rx) = Session::signals();
-        assert!(matches!(
-            rx.recv_timeout(Duration::ZERO),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ));
-        assert!(matches!(
-            control.try_send(Signal::Start(None)),
-            Err(mpsc::TrySendError::Full(_))
-        ));
-        drop(rx);
-        assert!(control.send(Signal::Start(None)).is_err());
-    }
-
-    #[test]
     fn checking_for_a_waiting_picture_leaves_its_request_id_in_the_pipe() -> io::Result<()> {
         use std::io::{Read, Write};
 

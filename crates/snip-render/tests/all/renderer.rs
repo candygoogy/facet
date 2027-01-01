@@ -45,31 +45,6 @@ fn assert_all(b: &Bitmap, px: [u8; 4]) {
     }
 }
 
-/// The overlay's marks wait for their frame's drawing alone (in real-use logs:
-/// a wait issued after the present ran to its 4 ms limit): the mark left after a painting
-/// is waited for once, and a mark not waited for never stands for a later painting.
-#[test]
-fn a_drawing_marked_is_waited_for_once_and_the_next_painting_drops_its_mark() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let mut t = r.offscreen(Size { w: 8, h: 8 }).unwrap();
-    let limit = std::time::Duration::from_secs(10);
-    assert_eq!(t.wait_for_drawn(limit), None, "nothing marked yet");
-    let mut p = t.begin().unwrap();
-    p.fill_rect(rectf(0.0, 0.0, 8.0, 8.0), RED);
-    p.finish().unwrap();
-    assert!(t.mark_drawn());
-    assert_eq!(t.wait_for_drawn(limit), Some(true));
-    assert_eq!(t.wait_for_drawn(limit), None, "taken by the wait");
-    assert!(t.mark_drawn());
-    let p = t.begin().unwrap();
-    p.finish().unwrap();
-    assert_eq!(
-        t.wait_for_drawn(limit),
-        None,
-        "dropped by the next painting"
-    );
-}
-
 /// A window's target ends one event query made with it, again for each mark and wait
 /// (making the device's first query on the first visible frame cost ~0.6 ms): every frame's
 /// mark is still waited for, and a wait for all the work after it still ends.

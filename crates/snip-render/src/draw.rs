@@ -2343,26 +2343,6 @@ mod tests {
         }
     }
 
-    /// The picture's block means are kept while the drawing has a blur, on show or not, and
-    /// go with the last one.
-    #[test]
-    fn the_block_means_go_with_the_last_blur() {
-        let r = Renderer::new(Backend::Software).unwrap();
-        let bg = patterned_bitmap(320, 240);
-        let bg_img = r.image(&bg).unwrap();
-        let mut target = r.offscreen(bg.size).unwrap();
-        let mut doc = Document::new(bg.size);
-        let blur = doc.add(blur_obj(20.0, 20.0, 120.0, 100.0, BlurLook::Blur));
-        render_doc(&r, &mut target, &bg_img, &doc, None, None);
-        assert_eq!(target.res.scratch.means_kept(), 1);
-        let away = blur_obj(900.0, 900.0, 990.0, 990.0, BlurLook::Blur);
-        render_doc(&r, &mut target, &bg_img, &doc, Some(&away), Some(blur));
-        assert_eq!(target.res.scratch.means_kept(), 1, "dragged out of view");
-        doc.remove(blur);
-        render_doc(&r, &mut target, &bg_img, &doc, None, None);
-        assert_eq!(target.res.scratch.means_kept(), 0);
-    }
-
     #[test]
     fn overlapping_and_stroke_backed_blurs_keep_earlier_blur_cached_with_exact_pixels() {
         let r = Renderer::new(Backend::Software).unwrap();

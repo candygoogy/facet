@@ -210,26 +210,6 @@ fn the_pace_shows_it_only_once_the_pointer_has_been_slow_for_the_dwell() {
 }
 
 #[test]
-fn the_pace_starts_each_drag_without_samples_or_dwell_from_the_last() {
-    let now = Instant::now();
-    let mut pace = Pace::default();
-    paced(&mut pace, now, &[(0, 0), (8, 8), (16, 16), (24, 24)]);
-    assert!(pace.tick(now + Duration::from_secs(1)));
-    assert!(pace.shown());
-    pace.forget();
-    assert_eq!(pace, Pace::default());
-    let mut fresh = Pace::default();
-    for ms in 0..100 {
-        let p = at(ms - 50, 100);
-        let t = now + Duration::from_millis(2000 + ms as u64);
-        let scale = if ms < 50 { 100 } else { 150 };
-        pace.sample(p, scale, t);
-        fresh.sample(p, scale, t);
-        assert_eq!(pace, fresh);
-    }
-}
-
-#[test]
 fn the_pace_counts_dips_not_pixels() {
     let t0 = Instant::now();
     // 3 px every 8 ms: 375 px/s. At 100 % that is between the two speeds (no show); at

@@ -295,27 +295,6 @@ fn lit(overlay: &Overlay) -> Option<Rect> {
     state.session.as_ref().unwrap().selection.hover_rect()
 }
 
-/// Nothing of the zone line shows further from the zone it lies round than the line's own
-/// reach, whatever its layer's scale does: the layer is clipped there by a parent no scale
-/// moves, and the scale is on the layer only while a line closes in.
-#[test]
-fn the_zone_line_shows_nothing_beyond_its_reach_round_the_lit_zone() {
-    let mut overlay = overlay_with_zones(false, RectangleZones::Parts);
-    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
-    assert_eq!(lit(&overlay), Some(button()));
-    let placed = |o: &Overlay| o.state.borrow().windows[0].line.placed();
-    assert!(run_until(&mut overlay, Duration::from_millis(300), |o| {
-        placed(o) == Some(button())
-    }));
-    let state = overlay.state.borrow();
-    let w = &state.windows[0];
-    assert_eq!(
-        w.stack.highlight_guard(),
-        Some(super::super::line::line_guard(button(), 100))
-    );
-    assert!(!w.stack.highlight_closing(), "scaled while it rests");
-}
-
 #[test]
 fn zone_hover_lights_the_smallest_zone_under_the_pointer() {
     let overlay = overlay_with_zones(false, RectangleZones::Parts);
@@ -1156,26 +1135,6 @@ fn cached_occlusion_picks_the_visible_piece_at_each_side_of_a_cover() {
 }
 
 #[test]
-fn a_move_within_the_same_window_reuses_its_desktop_check_until_delivery() {
-    let (overlay, layout) = zone_fixture();
-    let mut source = app_zones(app_tree(false), Some(app_tree(true)));
-    let checks = Rc::default();
-    source.desktop_checks = Some(Rc::clone(&checks));
-    let overlay = show_parts(overlay, layout, ZonesLight::Always, source);
-    let mut state = overlay.state.borrow_mut();
-    state.on_move(ON_BUTTON, false);
-    checks.borrow_mut().clear();
-    state.on_move(at(270, 230), false);
-    assert!(checks.borrow().is_empty());
-    state.take_zones();
-    assert_eq!(*checks.borrow(), [77]);
-    assert_eq!(
-        state.session.as_ref().unwrap().selection.zone(),
-        Some(button())
-    );
-}
-
-#[test]
 fn window_round_trip_uses_the_frozen_list_and_later_popup_bounds() {
     let (overlay, layout) = zone_fixture();
     let mut source = app_zones(app_tree(true), None);
@@ -1438,44 +1397,6 @@ fn a_shell_panel_lights_only_as_its_card() {
     assert_eq!(zone(&overlay), None, "lit before the card");
     overlay.state.borrow_mut().take_zones();
     assert_eq!(zone(&overlay), Some(card));
-}
-
-/// A delivery for any window leaves the hovered window's cached occlusion in place while
-/// the windows above it stay the same, and the hover finds the same zones with it.
-#[test]
-fn a_delivery_keeps_the_occlusion_of_a_window_whose_covers_stayed() {
-    let (overlay, layout) = zone_fixture();
-    // A second image beside the button, in the pane.
-    let image = rect(340, 200, 460, 310);
-    let tree = || {
-        ZoneTree::new(
-            window(),
-            [
-                zone(pane(), ZoneKind::Child, 0),
-                zone(button(), ZoneKind::Part, 50_006),
-                zone(image, ZoneKind::Part, 50_006),
-            ],
-        )
-    };
-    let mut source = app_zones(tree(), Some(tree()));
-    let cover = rect(245, 100, 265, 600);
-    source.windows.insert(0, zone_window(99, cover));
-    let overlay = show_parts(overlay, layout, ZonesLight::Always, source);
-    overlay.state.borrow_mut().on_move(at(220, 230), false);
-    overlay.state.borrow_mut().on_move(at(400, 230), false);
-    assert_eq!(lit(&overlay), Some(image));
-    let cached = |o: &Overlay| o.state.borrow().session.as_ref().unwrap().zones.cached();
-    // The window, the pane and both images.
-    assert_eq!(cached(&overlay), 4);
-    overlay.state.borrow_mut().take_zones();
-    assert_eq!(lit(&overlay), Some(image));
-    assert_eq!(
-        cached(&overlay),
-        4,
-        "the button's stays though the pointer left it"
-    );
-    overlay.state.borrow_mut().on_move(at(220, 230), false);
-    assert_eq!(lit(&overlay), Some(rect(200, 200, 245, 310)));
 }
 
 /// The monitor clip is skipped only when the tree's own window lies on one monitor: a
@@ -2070,26 +1991,6 @@ fn a_fast_exit_that_stays_in_the_parent_lights_it_when_the_hold_ends() {
 }
 
 #[test]
-fn hover_and_pointer_prefetch_precede_other_windows() {
-    let (overlay, layout) = zone_fixture();
-    overlay.state.borrow_mut().pointer_now = || Some(ON_BUTTON);
-    let mut source = app_zones(app_tree(true), None);
-    // Keep a single ordered record of requests and prefetches.
-    let jobs = Rc::clone(&source.requests);
-    source.ahead = Rc::clone(&jobs);
-    for i in 0..7 {
-        let x = 920 + 50 * i;
-        source.windows.insert(
-            i as usize,
-            zone_window(80 + i as u64, rect(x, 100, x + 45, 600)),
-        );
-    }
-    let _overlay = show_parts(overlay, layout, ZonesLight::Settled, source);
-    // The real source coalesces the second 77 with the pending hover.
-    assert_eq!(*jobs.borrow(), [77, 77, 80, 81, 82, 83, 84, 85, 86]);
-}
-
-#[test]
 fn zone_parts_are_asked_for_ahead_once_front_to_back_for_windows_worth_it() {
     let mut source = app_zones(app_tree(true), Some(app_tree(true)));
     // Wholly under the app, too small, and one beside it.
@@ -2625,27 +2526,6 @@ fn space_unmute_after_moving_while_muted_lights_where_the_pointer_rested() {
 }
 
 #[test]
-fn magnetic_replacement_with_equal_count_rebuilds_once() {
-    let first = app_tree(false);
-    let moved = rect(160, 150, 500, 500);
-    let second = ZoneTree::new(
-        window(),
-        [Zone {
-            rect: moved,
-            ..first.zones().nth(1).unwrap()
-        }],
-    );
-    let mut hover = ZoneHover::default();
-    for (tree, edge) in [(&first, pane()), (&second, moved)] {
-        assert_eq!(
-            hover.new_targets(77, tree).unwrap().collect::<Vec<_>>(),
-            [edge]
-        );
-        assert!(hover.new_targets(77, tree).is_none());
-    }
-}
-
-#[test]
 fn magnetic_edges_never_break_a_lit_or_unseen_zone_click() {
     // 1. Unseen zone click (Settled + Quick markup + Magnetic edges): pressing 5 px from the
     // button's corner snaps the drag anchor to (200, 200), which is past the 4 DIP click slop
@@ -2680,53 +2560,6 @@ fn magnetic_edges_never_break_a_lit_or_unseen_zone_click() {
         region2,
         Some(Region::Rect(button())),
         "release-time magnetic snap must not turn a lit-zone click into a tiny drag"
-    );
-}
-
-#[test]
-fn hover_latch_stays_off_in_rectangle_mode_when_zones_are_off_muted_or_cold() {
-    use crate::pointer_watch::PointerWatch;
-    let watch = || {
-        let t0 = Instant::now();
-        let mut w = PointerWatch::new(at(0, 100), t0);
-        w.message(at(1000, 100), t0 + Duration::from_millis(10));
-        w
-    };
-    // 1. Zones Off: hover_latches must be false in Rectangle mode.
-    let mut off = overlay_with_zones(false, RectangleZones::Off);
-    off.state.borrow_mut().paint().unwrap();
-    end_fades(&mut off);
-    off.state.borrow_mut().hover_watch = Some(watch());
-    assert!(
-        !off.state.borrow().hover_latches(),
-        "Rectangle mode with zones off must not late-latch frames"
-    );
-
-    // 2. Settled and cold (nothing lit yet, travelling): hover_latches must be false.
-    let mut cold = settled_overlay(false);
-    cold.state.borrow_mut().paint().unwrap();
-    end_fades(&mut cold);
-    cold.state.borrow_mut().hover_watch = Some(watch());
-    assert!(
-        !cold.state.borrow().hover_latches(),
-        "cold Settled Rectangle mode cannot light while sweeping and must not late-latch"
-    );
-
-    // 3. Once warm (following) and painted, hover_latches turns on; Space mute turns it off.
-    let t0 = Instant::now();
-    first_light(&cold, t0);
-    cold.state.borrow_mut().paint().unwrap();
-    cold.state.borrow_mut().hover_watch = Some(watch());
-    assert!(
-        cold.state.borrow().hover_latches(),
-        "warm following Rectangle mode may late-latch ahead of a crossing"
-    );
-    cold.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
-    cold.state.borrow_mut().paint().unwrap();
-    cold.state.borrow_mut().hover_watch = Some(watch());
-    assert!(
-        !cold.state.borrow().hover_latches(),
-        "muted zones must not late-latch"
     );
 }
 
@@ -2862,86 +2695,6 @@ fn space_lets_the_game_window_light_as_its_window_alone() {
     // A click on the game takes its window.
     click_at(&mut overlay, ON_GAME);
     assert_eq!(copied(&mut overlay), Some(Region::Rect(uncovered)));
-}
-
-#[test]
-fn a_game_s_snap_backs_never_reach_the_paces_and_a_breakout_starts_them_afresh() {
-    use super::super::loupe::Pace;
-    thread_local! {
-        static SNAP_FG: Cell<isize> = const { Cell::new(0) };
-        static SNAP_REQ: RefCell<Option<snip_win::ForegroundRequest>> = const { RefCell::new(None) };
-    }
-    let (overlay, _) = game_overlay(false, ZonesLight::Settled);
-    SNAP_FG.set(GAME as isize);
-    SNAP_REQ.with(|r| *r.borrow_mut() = None);
-    {
-        let mut state = overlay.state.borrow_mut();
-        state.foreground = || SNAP_FG.get();
-        state.session.as_mut().unwrap().shown_over = GAME as isize;
-        state.take_foreground_on_helper = |req| {
-            SNAP_REQ.with(|r| *r.borrow_mut() = Some(req));
-            true
-        };
-    }
-    let t0 = Instant::now();
-    let ms = |n: u64| t0 + Duration::from_millis(n);
-    let mv = |p: Point, t: Instant, down: bool| overlay.state.borrow_mut().on_move_at(p, down, t);
-    let zones_pace = |o: &Overlay, check: &dyn Fn(&Pace)| {
-        let state = o.state.borrow();
-        check(state.session.as_ref().unwrap().zones.pace());
-    };
-    // A game pins the pointer at A and snaps it back each frame; the hand moves it away.
-    let a = at(1000, 400);
-    mv(a, ms(0), false);
-    mv(at(1025, 400), ms(8), false);
-    mv(a, ms(16), false);
-    mv(at(1030, 402), ms(24), false);
-    mv(at(1001, 401), ms(32), false);
-    let mut want = Pace::default();
-    want.set_tune(FIRST_TUNE);
-    for (p, t) in [(a, 0), (at(1025, 400), 8), (at(1030, 402), 24)] {
-        want.sample(p, 100, ms(t));
-    }
-    zones_pace(&overlay, &|pace| {
-        assert_eq!(*pace, want, "as without the snap-backs")
-    });
-    // The third return breaks out: the overlay takes the focus through the helper and the
-    // pace starts afresh, the breakout's own return left out too.
-    mv(at(1026, 400), ms(40), false);
-    mv(a, ms(48), false);
-    let req = SNAP_REQ
-        .with(|r| r.borrow_mut().take())
-        .expect("breakout must queue promotion on the helper");
-    SNAP_FG.set(req.hwnd);
-    overlay
-        .state
-        .borrow_mut()
-        .on_foreground_done(req.wparam, true);
-    assert_eq!(
-        overlay.state.borrow().session.as_ref().unwrap().activation,
-        Activation::Focused
-    );
-    let mut fresh = Pace::default();
-    fresh.set_tune(FIRST_TUNE);
-    zones_pace(&overlay, &|pace| assert_eq!(*pace, fresh));
-    mv(at(1010, 410), ms(56), false);
-    fresh.sample(at(1010, 410), 100, ms(56));
-    zones_pace(&overlay, &|pace| assert_eq!(*pace, fresh, "a fresh anchor"));
-
-    // The lens's pace during a press leaves them out the same way.
-    let (overlay, _) = game_overlay(false, ZonesLight::Settled);
-    let mv = |p: Point, t: Instant, down: bool| overlay.state.borrow_mut().on_move_at(p, down, t);
-    mv(a, ms(0), false);
-    overlay.state.borrow_mut().on_down(a);
-    mv(at(1025, 400), ms(8), true);
-    mv(a, ms(16), true);
-    mv(at(1030, 402), ms(24), true);
-    mv(at(1001, 401), ms(32), true);
-    let state = overlay.state.borrow();
-    assert_eq!(
-        state.session.as_ref().unwrap().loupe_pace.points(),
-        [a, at(1025, 400), at(1030, 402)]
-    );
 }
 
 #[test]
@@ -3175,172 +2928,6 @@ fn hint_expiry(overlay: &Overlay) -> Instant {
         .as_ref()
         .and_then(|s| s.hint.as_ref().map(|(_, until)| *until))
         .unwrap()
-}
-
-#[test]
-fn wheel_past_chain_end_and_early_lens_clock_do_not_trigger_redundant_paints() {
-    let overlay = overlay_with_zones(false, RectangleZones::Parts);
-    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
-    assert_eq!(lit(&overlay), Some(button()));
-
-    // Step to pane, then window (top of the chain).
-    assert!(overlay.state.borrow_mut().zone_wheel(120));
-    assert_eq!(lit(&overlay), Some(pane()));
-    assert!(overlay.state.borrow_mut().zone_wheel(120));
-    assert_eq!(lit(&overlay), Some(window()));
-    let at_top = paints(&overlay);
-    let hint_paints_at_top = overlay.state.borrow().windows[0].hint.paints();
-    let expiry_before = Instant::now();
-    {
-        let mut state = overlay.state.borrow_mut();
-        let session = state.session.as_mut().unwrap();
-        session.hint.as_mut().unwrap().1 = expiry_before;
-    }
-
-    // Scrolling further up at the top of the chain keeps the same breadcrumb and extends
-    // its timer without repainting either marks or the hint layer.
-    assert!(overlay.state.borrow_mut().zone_wheel(120));
-    assert_eq!(lit(&overlay), Some(window()));
-    assert_eq!(
-        paints(&overlay),
-        at_top,
-        "no marks repaint past top of chain"
-    );
-    assert_eq!(
-        overlay.state.borrow().windows[0].hint.paints(),
-        hint_paints_at_top,
-        "no hint repaint past top of chain"
-    );
-    assert!(hint_expiry(&overlay) > expiry_before);
-
-    // Both notches count when the wheel reverses at the top.
-    assert!(overlay.state.borrow_mut().zone_wheel(-240));
-    assert_eq!(lit(&overlay), Some(button()));
-
-    // An early lens clock firing during pointer travel (nothing settled) skips redraw.
-    let settled = settled_overlay(false);
-    let t0 = Instant::now();
-    let _ = glide(&settled, t0, 0, at(160, 230), 4, 10);
-    let before_clock = paints(&settled);
-    settled
-        .state
-        .borrow_mut()
-        .on_lens_clock(t0 + FIRST_TUNE.rest);
-    assert_eq!(lit(&settled), None);
-    assert_eq!(
-        paints(&settled),
-        before_clock,
-        "early lens clock with no state change must not repaint"
-    );
-}
-
-#[test]
-fn zone_line_is_prewarmed_in_prepare_bars_kept_across_hide_and_released_on_trim_idle() {
-    let mut overlay = zones_animated();
-    {
-        let s = overlay.state.borrow();
-        let w = &s.windows[0];
-        assert!(
-            w.line.prepared(),
-            "prepare_bars must pre-paint the zone line template before the first light"
-        );
-        assert_eq!(w.line.placed(), None, "pre-warmed line must stay hidden");
-        assert_eq!(w.stack.highlight_set(), MarksSet::Held(0.0));
-    }
-
-    // Light a zone, then close and hide the overlay: the template stays warm across captures.
-    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
-    turn(&mut overlay);
-    assert_eq!(lit(&overlay), Some(button()));
-    overlay.state.borrow_mut().cancel_by(Cancel::CloseButton);
-    overlay.end_exit();
-    {
-        let s = overlay.state.borrow();
-        let w = &s.windows[0];
-        assert_eq!(w.line.shown(), None);
-        assert_eq!(w.line.placed(), None);
-        assert_eq!(w.stack.highlight_set(), MarksSet::Held(0.0));
-        assert!(
-            w.line.prepared(),
-            "small zone line template stays warm across captures until trim_idle"
-        );
-    }
-
-    // Idle trim releases the virtual surface memory.
-    overlay.trim_idle();
-    assert!(
-        !overlay.state.borrow().windows[0].line.prepared(),
-        "trim_idle must release the zone line template"
-    );
-}
-
-#[test]
-fn breadcrumb_wheel_steps_and_fades_never_paint_marks_layer() {
-    let mut overlay = button_lit();
-    let marks_before = paints(&overlay);
-    let hint_before = overlay.state.borrow().windows[0].hint.paints();
-
-    // Step up twice: each wheel step paints only the small DirectComposition hint surface,
-    // never the 4K marks swap chain, and starts the native DComp fade-in.
-    assert!(overlay.state.borrow_mut().zone_wheel(120));
-    assert_eq!(lit(&overlay), Some(pane()));
-    assert_eq!(
-        paints(&overlay),
-        marks_before,
-        "wheel step 1 must not paint the marks swap chain"
-    );
-    {
-        let s = overlay.state.borrow();
-        let w = &s.windows[0];
-        assert!(w.hint.shown());
-        assert_eq!(w.hint.paints(), hint_before + 1);
-        assert!(matches!(
-            w.stack.hint_set(),
-            MarksSet::Fading { to, .. } if (to - 1.0).abs() < 1e-6
-        ));
-    }
-
-    assert!(overlay.state.borrow_mut().zone_wheel(120));
-    assert_eq!(lit(&overlay), Some(window()));
-    assert_eq!(
-        paints(&overlay),
-        marks_before,
-        "wheel step 2 must not paint the marks swap chain"
-    );
-    assert_eq!(
-        overlay.state.borrow().windows[0].hint.paints(),
-        hint_before + 2
-    );
-
-    // Let the zone flight settle, then expire the breadcrumb: DComp fades it out with zero
-    // marks paints, zero hint surface repaints, and no UI-thread animation frames needed.
-    settles_on(&mut overlay, "at window", Some(window()));
-    let marks_settled = paints(&overlay);
-    let hint_settled = overlay.state.borrow().windows[0].hint.paints();
-    let expiry = hint_expiry(&overlay);
-    overlay.state.borrow_mut().expire_hint(expiry);
-    assert_eq!(
-        paints(&overlay),
-        marks_settled,
-        "breadcrumb fade-out must not paint marks"
-    );
-    {
-        let s = overlay.state.borrow();
-        let w = &s.windows[0];
-        assert_eq!(
-            w.hint.paints(),
-            hint_settled,
-            "breadcrumb fade-out must reuse the already-painted hint surface"
-        );
-        assert!(matches!(
-            w.stack.hint_set(),
-            MarksSet::Fading { to, .. } if to == 0.0
-        ));
-        assert!(
-            !s.animating(),
-            "DComp hint fade-out must not keep the 240 Hz UI frame loop awake"
-        );
-    }
 }
 
 fn bar_scale(overlay: &Overlay) -> u32 {

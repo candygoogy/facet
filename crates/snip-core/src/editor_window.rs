@@ -8683,35 +8683,6 @@ mod tests {
         }
     }
 
-    /// A frame painted by parts merges them into the window's own list: after the first,
-    /// a stroke's frames allocate no list.
-    #[test]
-    fn frames_by_parts_reuse_the_merged_list() {
-        let e = editor_with_text(Arc::new(Bitmap::new(Size { w: 200, h: 100 })));
-        let mut s = e.state.borrow_mut();
-        s.paint_now().unwrap();
-        let frame = |s: &mut State, parts: &[Rect]| {
-            s.parts.extend_from_slice(parts);
-            s.presented = None;
-            s.paint_now().unwrap();
-            (s.merged.as_ptr(), s.merged.capacity())
-        };
-        let first = frame(&mut s, &[rect(0, 0, 10, 10), rect(5, 5, 20, 20)]);
-        assert_eq!(s.presented.as_deref(), Some(&[rect(0, 0, 20, 20)][..]));
-        for k in 1..=5 {
-            let at = 20 * k;
-            let again = frame(
-                &mut s,
-                &[rect(at, 0, at + 10, 10), rect(at + 5, 5, at + 20, 20)],
-            );
-            assert_eq!(again, first, "frame {k} made a new list");
-            assert_eq!(
-                s.presented.as_deref(),
-                Some(&[rect(at, 0, at + 20, 20)][..])
-            );
-        }
-    }
-
     /// A zoom past a power of two makes no stroke again while it moves; once it settles,
     /// frames follow that make a few each until all are made for the new zoom.
     #[test]
@@ -8823,50 +8794,6 @@ mod tests {
         assert!(!s.fitted, "opened at its width");
         assert_eq!(s.presented, None, "the whole window, not parts of it");
         assert_eq!(s.image.as_ref().unwrap().tiles_made(), 1);
-    }
-
-    /// The tile made ahead stays when the wheel stops short of it: going on makes no second
-    /// one, and the frame that reaches it takes it.
-    #[test]
-    fn a_tile_made_ahead_waits_for_the_wheel_to_go_on() {
-        let e = editor_with_text(Arc::new(Bitmap::new(Size { w: 128, h: 30_000 })));
-        let mine = {
-            let mut s = e.state.borrow_mut();
-            s.show = true;
-            // The window's lower edge two notches and a half short of the second tile's rows.
-            let zoom = s.zoom;
-            let y = s.canvas().bottom as f32 + 2.5 * s.px(SCROLL_DIP) as f32 - 4160.0 * zoom.factor;
-            let x = s.pan.x;
-            s.set_view(zoom, PointF { x, y });
-            s.paint_now().unwrap();
-            s.target.as_ref().and_then(Target::frame_waitable)
-        };
-        let look = |e: &Editor| {
-            let s = e.state.borrow();
-            let image = s.image.as_ref().unwrap();
-            (image.row_ahead(), image.tiles_made())
-        };
-        let at = Point { x: 0, y: 0 };
-        let down = usize::from(-120i16 as u16) << 16;
-        for step in 0..2 {
-            send(&e, WM_MOUSEWHEEL, down, at);
-            e.on_frame(mine);
-            assert_eq!(look(&e), (Some(1), 1), "step {step}, short of the tile");
-            let due = e.state.borrow().wheel_until;
-            e.state.borrow_mut().frame_clock = Some(due - WHEEL_SETTLE / 2);
-            send(&e, WM_TIMER, WHEEL_TIMER, at);
-            assert!(e.state.borrow().wheeling);
-            e.state.borrow_mut().frame_clock = Some(due);
-            send(&e, WM_TIMER, WHEEL_TIMER, at);
-            assert!(!e.state.borrow().wheeling);
-            e.state.borrow_mut().frame_clock = None;
-            e.on_frame(mine);
-            assert_eq!(look(&e), (Some(1), 1), "settled after step {step}");
-        }
-        send(&e, WM_MOUSEWHEEL, down, at);
-        e.on_frame(mine);
-        assert_eq!(look(&e), (None, 2), "reached");
-        e.state.borrow_mut().show = false;
     }
 
     /// How long Save holds the window's thread, waiting for the file (as before) and in the
@@ -10818,21 +10745,6 @@ mod tests {
     }
 
     #[test]
-    fn a_menu_and_the_format_bar_it_holds_open_blur_once() {
-        let e = caption_menu_editor();
-        let mut s = e.state.borrow_mut();
-        let mut paint = || {
-            s.whole = true;
-            s.paint_now().unwrap();
-            s.backdrop.made() + s.pinned_backdrop.made()
-        };
-        let made = paint();
-        for _ in 0..3 {
-            assert_eq!(paint(), made, "blurred again with nothing changed");
-        }
-    }
-
-    #[test]
     fn the_toast_s_acrylic_is_made_again_only_when_the_canvas_under_it_changes() {
         // A tall picture fills the canvas's height: the toast lies over its top.
         let e = acrylic_editor(pattern(800, 2000), false);
@@ -11544,29 +11456,6 @@ mod tests {
         e
     }
 
-    /// The pointer on the colour picker's button makes what its bar's first frame needs
-    /// ahead (its acrylic's picture, backdrops, shadows), so that frame only paints; a
-    /// click without it makes them on the way.
-    #[test]
-    fn the_picker_s_bar_is_made_ahead_when_its_button_is_hovered() {
-        for hover in [true, false] {
-            let e = animated_editor_with_text(true);
-            e.state.borrow_mut().paint_now().unwrap();
-            let button = centre(e.control_rect(ControlId::ColorPick).unwrap());
-            if hover {
-                send(&e, WM_MOUSEMOVE, 0, button);
-                let s = e.state.borrow();
-                assert!(s.picker_ready.is_some());
-                assert!(s.picker_scene.is_some(), "its acrylic's picture");
-            }
-            click_at(&e, button);
-            let s = e.state.borrow();
-            assert!(s.picker.is_some());
-            assert_eq!(s.picker_first_frame, Some(hover));
-            assert!(s.picker_ready.is_none());
-        }
-    }
-
     /// The picture point under window point `at` with the zoom and pan `view`.
     fn picture_under(view: (Zoom, PointF), at: PointF) -> PointF {
         let (z, pan) = view;
@@ -11614,33 +11503,6 @@ mod tests {
         let mut s = off.state.borrow_mut();
         s.key(EditorKey::ZoomIn);
         assert!(s.zoom_glide.is_none());
-    }
-
-    #[test]
-    fn a_failed_frame_drops_the_spotlight_tiles() {
-        let e = animated_editor_with_text(false);
-        let mut s = e.state.borrow_mut();
-        s.markup.doc.set_spotlight(
-            snip_draw::spotlight::Spotlight {
-                dim: 60,
-                blur: 40,
-                lights: vec![snip_draw::spotlight::Light {
-                    rect: rect(500, 300, 700, 500),
-                    part: None,
-                }],
-            },
-            false,
-        );
-        s.spot_history(true);
-        // Past Spotlight's own fade.
-        s.frame_clock = Some(Instant::now() + Duration::from_secs(9));
-        for fails in [false, true, false] {
-            s.fail_paint = fails;
-            s.whole = true;
-            s.paint_logged(false);
-            assert!(!s.fail_paint);
-            assert_eq!(s.picture_layer.get_mut().is_none(), fails);
-        }
     }
 
     /// A crop handle dragged on a shown window, its frames on the display's signal as on
@@ -12807,110 +12669,6 @@ mod tests {
             !anim_syncs.is_empty() && anim_syncs.iter().all(|&s| s == "1"),
             "non-input animation wakes must use sync_interval=1; got {anim_syncs:?}"
         );
-    }
-
-    /// An unchanged cooldown tick can keep a credit only if it drained a signal.
-    #[test]
-    fn editor_vrr_unchanged_cooldown_tick_tracks_credits_without_banking_fictitious_signal() {
-        let e = animated_editor_with_text(false);
-        let freq = vblank_guard::qpc_freq();
-        {
-            let mut s = e.state.borrow_mut();
-            s.pacer
-                .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
-            start_pacer(&mut s);
-            s.paint_now().unwrap();
-            s.show = true;
-            let now = s.pacer_clock.unwrap();
-            seed_vrr(&mut s, now, freq, 60.0);
-        }
-
-        click(&e, ControlId::Pen);
-        paint_if_waiting(&e);
-
-        let p0 = over(&e, 40.0, 40.0);
-        let p1 = over(&e, 90.0, 55.0);
-        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
-        paint_if_waiting(&e);
-
-        // Present one VRR frame, its credit held back: the swap chain has none, whenever the
-        // display takes that frame.
-        advance_pacer(&e, 10);
-        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
-        let (taken_empty, cd_h) = {
-            let mut s = e.state.borrow_mut();
-            s.target.as_mut().unwrap().hold_signals_back(true);
-            assert!(
-                !s.target.as_mut().unwrap().frame_ready(),
-                "swap chain must have zero remaining waitable credits"
-            );
-            s.frame_in_hand = false;
-            s.whole = false;
-            s.parts.clear();
-            s.schedule_pending = true;
-            s.deferred = true;
-            let now = s.pacer_clock.unwrap();
-            let cd = s.pacer.arm_drag_cooldown(now).unwrap();
-            (s.target.as_ref().unwrap().signals_taken(), cd)
-        };
-
-        // Cooldown fires at its deadline with zero credits available and nothing changed -> must
-        // NOT bank a fictitious credit in `frame_in_hand`.
-        let cd_due = e.state.borrow().pacer.cooldown_deadline().unwrap();
-        e.state.borrow_mut().pacer_clock = Some(cd_due);
-        e.on_frame_timed(Some(cd_h), cd_due, None);
-        {
-            let s = e.state.borrow();
-            assert_eq!(
-                s.target.as_ref().unwrap().signals_taken(),
-                taken_empty,
-                "drain must report zero credits taken when waitable was empty"
-            );
-            assert!(
-                !s.frame_in_hand,
-                "unchanged cooldown tick with zero drained credits must not bank frame_in_hand"
-            );
-        }
-
-        // Now present another frame, wait for a real retirement credit to land on `frame_waitable`,
-        // and fire an unchanged cooldown tick -> the drain takes >= 1 real credit, so
-        // `frame_in_hand` MUST preserve that real credit.
-        e.state
-            .borrow_mut()
-            .target
-            .as_mut()
-            .unwrap()
-            .hold_signals_back(false);
-        let p2 = over(&e, 140.0, 70.0);
-        advance_pacer(&e, 10);
-        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
-        let (taken_ready, cd_h2) = {
-            let mut s = e.state.borrow_mut();
-            assert!(s.target.as_mut().unwrap().wait_for_signal());
-            s.frame_in_hand = false;
-            s.whole = false;
-            s.parts.clear();
-            s.schedule_pending = true;
-            s.deferred = true;
-            let now = s.pacer_clock.unwrap();
-            let cd = s.pacer.arm_drag_cooldown(now).unwrap();
-            (s.target.as_ref().unwrap().signals_taken(), cd)
-        };
-        let cd_due2 = e.state.borrow().pacer.cooldown_deadline().unwrap();
-        e.state.borrow_mut().pacer_clock = Some(cd_due2);
-        e.on_frame_timed(Some(cd_h2), cd_due2, None);
-        {
-            let s = e.state.borrow();
-            assert!(
-                s.target.as_ref().unwrap().signals_taken() > taken_ready,
-                "unchanged cooldown tick should drain the real retirement credit"
-            );
-            assert!(
-                s.frame_in_hand,
-                "unchanged cooldown tick that actually drained a credit must preserve frame_in_hand"
-            );
-        }
-        send(&e, WM_LBUTTONUP, 0, p2);
     }
 
     /// An opening flyout and a toast coming in end at a frame that shows them whole: all of

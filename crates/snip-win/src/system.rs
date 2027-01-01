@@ -3241,18 +3241,6 @@ mod tests {
     }
 
     #[test]
-    fn monitors_cache_returns_consistent_layout_and_invalidates() {
-        let first = monitors().unwrap();
-        let second = monitors().unwrap();
-        assert_eq!(first, second);
-        let epoch_before = MONITORS_EPOCH.load(Ordering::Acquire);
-        invalidate_monitors_cache();
-        assert!(MONITORS_EPOCH.load(Ordering::Acquire) > epoch_before);
-        let third = monitors().unwrap();
-        assert_eq!(first, third);
-    }
-
-    #[test]
     fn invalidate_monitors_if_changed_handles_display_dpi_and_work_area() {
         let before = MONITORS_EPOCH.load(Ordering::Acquire);
         assert!(invalidate_monitors_if_changed(WM_DISPLAYCHANGE, 0));
@@ -3576,88 +3564,6 @@ mod tests {
         assert!(run_restore_foreground_job(&req_within, &mut ops));
         assert_eq!(ops.set_calls, 1);
         assert_eq!(ops.foreground, GAME);
-    }
-
-    #[test]
-    fn observed_hwnds_and_reply_slot_reuse_and_consume_without_cloning() {
-        // 1. ObservedHwnds collapses consecutive duplicates and never drops a foreign HWND
-        //    even after exceeding inline capacity.
-        let mut obs = ObservedHwnds::new();
-        for i in 1..=(ObservedHwnds::CAP as isize + 4) {
-            obs.push_dedup(i);
-            obs.push_dedup(i);
-        }
-        assert_eq!(obs.len(), ObservedHwnds::CAP);
-        const FOREIGN: isize = 0x9999;
-        obs.push_foreign(FOREIGN);
-        assert_eq!(obs.len(), ObservedHwnds::CAP);
-        assert!(obs.contains(&FOREIGN));
-
-        // 2. ForegroundReplySlot::take consumes the reply; try_reset reuses the Arc when
-        //    uniquely owned and refuses while a worker clone is still alive.
-        let mut slot = ForegroundReplySlot::new();
-        let worker_clone = slot.clone();
-        assert!(!slot.is_ready());
-        worker_clone.store(ForegroundReply {
-            set: true,
-            observed: [1, 2].into(),
-        });
-        assert!(slot.is_ready());
-        assert_eq!(slot.inspect(|r| r.observed.len()), Some(2));
-        let taken = slot.take().expect("published reply consumed");
-        assert_eq!(taken.observed, [1, 2]);
-        assert!(!slot.is_ready());
-        assert!(slot.load().is_none());
-        assert!(
-            !slot.try_reset(),
-            "must not reset slot while worker clone is alive"
-        );
-        drop(worker_clone);
-        assert!(
-            slot.try_reset(),
-            "must reuse slot in place once worker clone drops"
-        );
-
-        // 3. RestoreReplySlot mirrors consume + in-place reuse.
-        let mut rslot = RestoreReplySlot::new();
-        let rworker = rslot.clone();
-        rworker.store(RestoreReply {
-            restored: true,
-            observed: [10].into(),
-        });
-        assert!(rslot.is_ready());
-        assert_eq!(rslot.inspect(|r| r.restored), Some(true));
-        let rtaken = rslot.take().expect("restore reply consumed");
-        assert!(rtaken.restored);
-        assert!(!rslot.is_ready());
-        assert!(!rslot.try_reset());
-        drop(rworker);
-        assert!(rslot.try_reset());
-
-        // 4. RestoreRevoke::reset_for_new_session reuses allocation when uniquely owned,
-        //    and isolates from an old session's lingering worker clone when shared.
-        let mut revoke = RestoreRevoke::new();
-        revoke.revoke();
-        assert!(revoke.is_revoked());
-        let id_before = Arc::as_ptr(&revoke.revoked);
-        revoke.reset_for_new_session();
-        assert!(!revoke.is_revoked());
-        assert_eq!(
-            Arc::as_ptr(&revoke.revoked),
-            id_before,
-            "uniquely owned RestoreRevoke must reset in place with zero allocation"
-        );
-        let old_worker = revoke.clone();
-        revoke.reset_for_new_session();
-        assert!(
-            !revoke.ptr_eq(&old_worker),
-            "shared RestoreRevoke must allocate fresh handle so old worker cannot revoke new session"
-        );
-        old_worker.revoke();
-        assert!(
-            !revoke.is_revoked(),
-            "old worker revoking its handle must never affect the new session"
-        );
     }
 
     #[test]

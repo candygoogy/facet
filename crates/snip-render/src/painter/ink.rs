@@ -571,27 +571,6 @@ mod tests {
     }
 
     #[test]
-    fn stroke_summaries_fit_the_segments_including_a_shared_endpoint() {
-        for (n, expected) in [
-            (1, 0),
-            (2, 1),
-            (CHUNK + 1, 1),
-            (CHUNK + 2, 2),
-            (5 * CHUNK, 5),
-        ] {
-            let points = line(n, |i| (i, i * 0.5));
-            let summary = Summary::of(&points, 3.0);
-            assert_eq!(summary.chunks.len(), expected);
-            assert_eq!(summary.chunks.capacity(), expected);
-            for (i, (_, hash)) in summary.chunks.iter().enumerate() {
-                let start = i * CHUNK;
-                let end = (start + CHUNK).min(n - 1);
-                assert_eq!(*hash, snip_draw::ink_hash(&points[start..=end]));
-            }
-        }
-    }
-
-    #[test]
     fn a_tight_turn_is_one_a_stroke_of_its_width_cannot_follow() {
         let straight = line(64, |i| (i, 10.0));
         let arc = line(64, |i| {

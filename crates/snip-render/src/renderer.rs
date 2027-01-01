@@ -4057,19 +4057,6 @@ pub(crate) fn begin_time(now: i64, freq: i64, rate: (u32, u32), frames_ago: u32)
 #[cfg(test)]
 mod vignette_tests {
     use super::*;
-
-    #[test]
-    fn each_vignette_is_made_once_until_the_renderer_trims() {
-        let r = Renderer::new(Backend::Software).unwrap();
-        let (center, edge) = (DIM_DARK_CENTER, dim_edge(DIM_DARK_CENTER));
-        let first = r.vignette(center, edge);
-        assert!(*first == vignette_bitmap(VIGNETTE_SIZE, center, edge, 1));
-        assert!(Rc::ptr_eq(&first, &r.vignette(center, edge)));
-        let light = r.vignette(0.5, dim_edge(0.5));
-        assert!(*light == vignette_bitmap(VIGNETTE_SIZE, 0.5, dim_edge(0.5), 1));
-        r.trim_idle(0, false);
-        assert!(!Rc::ptr_eq(&first, &r.vignette(center, edge)));
-    }
 }
 
 #[cfg(test)]

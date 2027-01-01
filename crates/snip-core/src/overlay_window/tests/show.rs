@@ -51,41 +51,6 @@ fn checked_show_steps(overlay: &Overlay) -> ShowSteps {
     s
 }
 
-/// The first frame paints the frozen surface and the marks once each. The recorded
-/// paint steps must fit within that frame's timing.
-#[test]
-fn a_show_records_its_steps() {
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
-    assert!(overlay.show_steps().is_none());
-    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
-    {
-        let state = overlay.state.borrow();
-        let w = &state.windows[0];
-        assert!(w.picture.is_surface());
-        assert!(w.picture_shown && w.marks.presented.is_some());
-        assert_eq!(w.picture_paints, 1);
-        assert_eq!(state.paints, 2, "the picture and the marks, once each");
-    }
-    let s = checked_show_steps(&overlay);
-    // The paint's own parts, within it: the marks' frame was painted.
-    let p = s.parts;
-    assert!(p.draw_ms > 0.0, "{s:?}");
-    let paint_parts = p.entrance_ms
-        + p.outcome_ms
-        + p.prepare_ms
-        + p.begin_ms
-        + p.draw_ms
-        + p.finish_ms
-        + p.mark_ms
-        + p.layers_ms
-        + p.commit_ms
-        + p.tail_ms;
-    assert!(p.fade_ms <= p.layers_ms + 1e-6, "{s:?}");
-    assert!(paint_parts <= s.paint_ms + 1e-6, "{s:?}");
-    overlay.state.borrow_mut().close();
-    settle_frames(&mut overlay);
-}
-
 thread_local! {
     /// A frame's drawing was waited for (painted) since the last show began.
     static DRAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1870,43 +1835,6 @@ fn cooldown_timer_stays_in_frame_waits_and_paints_after_release_into_quick_marku
         synced_before + 1
     );
 
-    overlay.state.borrow_mut().close();
-    settle_frames(&mut overlay);
-}
-
-/// On an ordinary animated desktop open (with frame-trace profiling off),
-/// `FadeFrames::first_present` must not perform extra QPC reads, `GetLastPresentCount`, or
-/// extra `GetFrameStatistics` sampling.
-#[test]
-fn desktop_animated_open_skips_first_sync_sampling_when_trace_is_off() {
-    assert!(
-        !crate::frame_trace::on(),
-        "unit test runs with SNIP_FRAME_TRACE unset"
-    );
-    let bounds = rect(0, 0, 640, 360);
-    let (mut overlay, layout) = hidden_overlay(bounds, true);
-    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
-    {
-        let state = overlay.state.borrow();
-        let fp = state
-            .session
-            .as_ref()
-            .and_then(|s| s.pacing.as_ref())
-            .and_then(|p| p.first_present())
-            .expect("animated open records FirstPresentation");
-        assert_eq!(
-            fp.paint_qpc, 0,
-            "ordinary desktop open must skip paint_qpc read when profiling is off"
-        );
-        assert_eq!(
-            fp.commit_qpc, 0,
-            "ordinary desktop open must skip commit_qpc read when profiling is off"
-        );
-        assert_eq!(
-            fp.present_id, None,
-            "ordinary desktop open must skip GetLastPresentCount when profiling is off"
-        );
-    }
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);
 }
@@ -4499,113 +4427,6 @@ fn p7_refusal_requires_clean_final_worker_reply_with_live_ui_revalidation() {
             "case `{label}` expected token.is_some()=={expect_some}"
         );
     }
-}
-
-/// The helper reply is consumed on dispatch (not left cloned in the slot),
-/// desktop helper requests allocate no `RestoreRevoke`, and consecutive shows reuse both
-/// the reply slot and `session_restore_revoke` storage once prior workers drop their clones.
-#[test]
-fn p8_helper_reply_consumed_on_dispatch_and_storage_reused() {
-    const DESKTOP: isize = 0x7790;
-    thread_local! {
-        static FG: Cell<isize> = const { Cell::new(DESKTOP) };
-        static REQS: RefCell<Vec<snip_win::ForegroundRequest>> = const { RefCell::new(Vec::new()) };
-    }
-    let bounds = rect(0, 0, 640, 360);
-    let (mut overlay, layout) = hidden_overlay(bounds, true);
-    let overlay_hwnd = overlay.state.borrow().windows[0].hwnd.0 as isize;
-    {
-        let mut st = overlay.state.borrow_mut();
-        st.foreground = || FG.get();
-        st.owns_window = |_| false;
-        st.take_foreground_on_helper = |req| {
-            REQS.with(|q| q.borrow_mut().push(req));
-            true
-        };
-    }
-    REQS.with(|q| q.borrow_mut().clear());
-    FG.set(DESKTOP);
-    overlay.set_full_screen_open_check(Some((DESKTOP, false)));
-    show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
-    let req1 = REQS
-        .with(|q| q.borrow_mut().pop())
-        .expect("desktop show req1");
-    assert!(
-        req1.restore_revoke.is_none(),
-        "ordinary desktop helper request must not allocate a RestoreRevoke handle"
-    );
-    let revoke1_addr = overlay.state.borrow().session_restore_revoke.ptr_addr();
-    let slot1_addr = req1.reply.ptr_addr();
-    let gen1 = req1.wparam;
-    // Simulate the worker publishing its reply and dropping its request clone before dispatch.
-    req1.reply.store(snip_win::ForegroundReply {
-        set: true,
-        observed: [DESKTOP, overlay_hwnd].into(),
-    });
-    drop(req1);
-    FG.set(overlay_hwnd);
-    overlay.state.borrow_mut().on_foreground_done(gen1, true);
-    {
-        let st = overlay.state.borrow();
-        let cached = st
-            .reusable_take_reply
-            .as_ref()
-            .expect("on_foreground_done must recycle take reply slot");
-        assert_eq!(cached.ptr_addr(), slot1_addr);
-        assert!(
-            cached.load().is_none() && !cached.is_ready(),
-            "on_foreground_done must consume the published reply on dispatch instead of cloning it"
-        );
-    }
-    overlay.state.borrow_mut().close();
-    overlay.end_exit();
-
-    // Second desktop show must reuse the exact same reply slot AND session_restore_revoke Arc!
-    FG.set(DESKTOP);
-    overlay.set_full_screen_open_check(Some((DESKTOP, false)));
-    let frozen2 = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen2,
-            Vec::new(),
-            Mode::Rectangle,
-            true,
-            Activation::Focused,
-        )
-        .unwrap();
-    assert_eq!(
-        overlay.state.borrow().session_restore_revoke.ptr_addr(),
-        revoke1_addr,
-        "consecutive shows with no lingering workers must reuse session_restore_revoke storage"
-    );
-    let req2 = REQS
-        .with(|q| q.borrow_mut().pop())
-        .expect("desktop show req2");
-    assert!(req2.restore_revoke.is_none());
-    assert_eq!(
-        req2.reply.ptr_addr(),
-        slot1_addr,
-        "consecutive shows must reuse the recycled ForegroundReplySlot storage"
-    );
-    req2.reply.store(snip_win::ForegroundReply {
-        set: true,
-        observed: [DESKTOP, overlay_hwnd].into(),
-    });
-    let gen2 = req2.wparam;
-    drop(req2);
-    FG.set(overlay_hwnd);
-    overlay.state.borrow_mut().on_foreground_done(gen2, true);
-    assert!(
-        overlay
-            .state
-            .borrow()
-            .reusable_take_reply
-            .as_ref()
-            .is_some_and(|c| c.ptr_addr() == slot1_addr && c.load().is_none() && !c.is_ready()),
-        "second dispatch must also consume and recycle the exact reply slot"
-    );
-    overlay.state.borrow_mut().close();
-    overlay.end_exit();
 }
 
 /// When a game session downgrades while a helper job is

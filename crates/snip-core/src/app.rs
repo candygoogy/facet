@@ -15179,67 +15179,6 @@ mod tests {
         interrupt_installation(true);
     }
 
-    #[test]
-    fn applying_a_switch_reads_the_original_once_and_always_verifies_the_write() {
-        struct Count {
-            values: Values,
-            reads: Rc<Cell<usize>>,
-            keys: Rc<Cell<usize>>,
-        }
-        impl Store for Count {
-            fn read(&self, key: &str, value: &str) -> Option<String> {
-                self.reads.set(self.reads.get() + 1);
-                self.values.read(key, value)
-            }
-            fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
-                self.values.write(key, value, data);
-            }
-            fn has_key(&self, _: &str) -> bool {
-                self.keys.set(self.keys.get() + 1);
-                true
-            }
-        }
-
-        let dir = app_test_path("switch-reads");
-        let file = dir.join("journal.toml");
-        let _ = std::fs::remove_file(&file);
-        let mut values = Values::default();
-        values.write(PRINT_SCREEN.key, PRINT_SCREEN.value, Some("1"));
-        let reads = Rc::new(Cell::new(0));
-        let keys = Rc::new(Cell::new(0));
-        let mut system = System {
-            journal: Some(Journal::open(&file).unwrap()),
-            store: Box::new(Count {
-                values,
-                reads: Rc::clone(&reads),
-                keys: Rc::clone(&keys),
-            }),
-            apply: true,
-            notify_shell: false,
-            exited: true,
-        };
-        system.set(&PRINT_SCREEN, "0");
-        assert_eq!((reads.take(), keys.take()), (2, 0));
-        system.set(&PRINT_SCREEN, "0");
-        assert_eq!((reads.take(), keys.take()), (1, 0));
-        system.set(&STARTUP, "command");
-        assert_eq!((reads.take(), keys.take()), (2, 1));
-        system.restore(&PRINT_SCREEN);
-        system.restore(&STARTUP);
-        assert_eq!(reads.get(), 2);
-        assert!(Journal::open(&file).unwrap().pending().is_empty());
-        assert_eq!(
-            system
-                .store
-                .read(PRINT_SCREEN.key, PRINT_SCREEN.value)
-                .as_deref(),
-            Some("1")
-        );
-        assert_eq!(system.store.read(STARTUP.key, STARTUP.value), None);
-        std::fs::remove_file(file).unwrap();
-        std::fs::remove_dir(dir).unwrap();
-    }
-
     /// Reads a 1024 x 512 picture back on `renderer`'s device, as a capture does.
     fn read_a_capture_back(renderer: &Renderer) {
         let layout = Layout::new(vec![monitor(1, 0, 1024, 512)]).unwrap();

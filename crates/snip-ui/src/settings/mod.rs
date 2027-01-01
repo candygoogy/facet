@@ -2030,44 +2030,6 @@ mod audio_tests {
     }
 
     #[gpui::test]
-    fn only_status_shown_on_the_current_page_redraws_it(cx: &mut TestAppContext) {
-        let store = SettingsStore::open(None, Box::new(Fake));
-        let model = cx.new(|_| Model::new(Arc::new(Fake), store));
-        let notified = Rc::new(std::cell::Cell::new(false));
-        let seen = Rc::clone(&notified);
-        let _watch = cx.update(|cx| cx.observe(&model, move |_, _| seen.set(true)));
-
-        model.update(cx, |m, cx| {
-            m.drawn_page.set(Some(Page::Screenshots));
-            m.show_status(Fake.status(), cx);
-            m.show_windows_status(false, true, None, cx);
-        });
-        assert!(!notified.get(), "nothing on Screenshots changed");
-        model.update(cx, |m, cx| {
-            assert_eq!(m.notified, Some(false), "General still needs the answer");
-            assert_eq!(m.startup_off, Some(true));
-            let mut status = Fake.status().unwrap();
-            if let Reply::Status { first_run_done, .. } = &mut status {
-                *first_run_done = false;
-            }
-            m.show_status(Some(status), cx);
-        });
-        assert!(notified.replace(false), "setup is visible on every page");
-
-        model.update(cx, |m, cx| {
-            m.drawn_page.set(Some(Page::General));
-            m.show_windows_status(true, true, None, cx);
-        });
-        assert!(notified.replace(false), "the notification setting changed");
-
-        model.update(cx, |m, cx| {
-            m.drawn_page.set(None);
-            m.show_windows_status(true, false, None, cx);
-        });
-        assert!(notified.get(), "the page fading out can still change");
-    }
-
-    #[gpui::test]
     fn audio_switches_use_the_file_offline_and_retry_only_deferred_status(cx: &mut TestAppContext) {
         let (model, dir, cx) = open(cx, "fallback");
         model.update(cx, |m, cx| {

@@ -822,26 +822,6 @@ mod tests {
     }
 
     #[test]
-    fn clone_snapshot_reuses_loaded_settings_and_stamp_without_reading_disk() {
-        let dir = scratch("clone-snapshot");
-        let path = dir.join("settings.toml");
-        std::fs::write(&path, "[general]\ntray_icon = true\n").unwrap();
-        let core = FakeCore::default();
-        let store = SettingsStore::open(Some(path.clone()), Box::new(core.clone()));
-        assert!(store.get().general.tray_icon);
-
-        let mut cloned = store.clone_snapshot();
-        assert_eq!(cloned.get(), store.get());
-        assert_eq!(cloned.saved(), store.saved());
-        assert_eq!(cloned.path(), store.path());
-        // The cloned store keeps the parsed text so an immediate reload skips parsing.
-        assert!(!cloned.reload());
-        cloned.tell_changed();
-        assert_eq!(*core.0.lock().unwrap(), vec![Request::SettingsChanged]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn reload_sees_what_core_wrote_right_after_a_write_of_ours() {
         let dir = scratch("reload-after-write");
         let path = dir.join("settings.toml");

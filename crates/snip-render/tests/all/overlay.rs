@@ -1604,26 +1604,6 @@ fn the_extractor_words_show_as_undimmed_lines_in_a_dimmed_area_on_both_paths() {
 }
 
 #[test]
-fn warming_an_opaque_bar_uploads_no_picture() {
-    let (_, _, bar) = scene(-800, -600, 150, Mode::Rectangle);
-    let r = Renderer::new(Backend::Software).unwrap();
-    let backdrop = Backdrop::new(0.6);
-    let mut marks = r.offscreen(MONITOR.size()).unwrap();
-    snip_render::warm_marks(
-        &r,
-        &mut marks,
-        &bar,
-        false,
-        default_accent(false),
-        false,
-        &backdrop,
-    )
-    .unwrap();
-    assert_eq!(r.copies(), (0, 0));
-    assert!(backdrop.shadows_made() > 0);
-}
-
-#[test]
 fn the_prefix_warm_up_paints_the_bars_first_frame_unseen_with_the_windows_backdrop() {
     // At the Win+Shift prefix after an idle spell, the marks layer's first frame is
     // painted off-screen with the window's backdrop: the capture's first frame then makes

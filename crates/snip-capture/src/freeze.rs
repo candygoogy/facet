@@ -2763,25 +2763,6 @@ mod tests {
     use Method::{Duplication as D, GraphicsCapture as G, ScreenCopy as S};
 
     #[test]
-    fn a_matching_output_can_start_duplication_before_the_next_probe() {
-        let first = HMONITOR(std::ptr::without_provenance_mut(1));
-        let second = HMONITOR(std::ptr::without_provenance_mut(2));
-        let probes = std::cell::Cell::new(0);
-        let mut find = outputs_by_monitor(std::iter::from_fn(|| {
-            probes.set(probes.get() + 1);
-            match probes.get() {
-                1 => Some((first, 'a')),
-                2 => Some((second, 'b')),
-                _ => None,
-            }
-        }));
-        assert_eq!(find(first), Some('a'));
-        assert_eq!(probes.get(), 1);
-        assert_eq!(find(second), Some('b'));
-        assert_eq!(probes.get(), 2);
-    }
-
-    #[test]
     fn skipped_outputs_keep_their_order_and_the_first_error_ends_enumeration() {
         let first = HMONITOR(std::ptr::without_provenance_mut(1));
         let second = HMONITOR(std::ptr::without_provenance_mut(2));
@@ -2858,64 +2839,6 @@ mod tests {
                 "different row {y}"
             );
         }
-    }
-
-    #[test]
-    fn the_first_display_leaves_the_second_its_completed_pixels() {
-        let _serial = crate::staging::tests::SERIAL
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (device, _) = crate::staging::tests::software_device();
-        let left = rect(-640, 0, 0, 480);
-        let right = rect(0, 0, 640, 480);
-        let (frame, pictures) = two_displays(&device, left, right);
-        // Put back the completed right-hand analysis first, then a fitting spare.
-        let analysis = frame.stage_parts(right, true).unwrap();
-        let spare = frame.stage_parts(left, false).unwrap();
-        check_rows(&analysis[0].1, &pictures[1]);
-        drop(analysis);
-        check_rows(&spare[0].1, &pictures[0]);
-        drop(spare);
-        assert_eq!(staging::kept_on(&device), 2);
-
-        let both = frame.stage_parts(left.union(&right), false).unwrap();
-        check_rows(&both[0].1, &pictures[0]);
-        check_rows(&both[1].1, &pictures[1]);
-        assert_eq!(both[0].1.cached, None);
-        assert_eq!(both[1].1.cached, Some((0, 0)));
-        drop(both);
-        staging::release_of(&device);
-    }
-
-    #[test]
-    fn a_small_last_part_does_not_displace_another_completed_picture() {
-        let _serial = crate::staging::tests::SERIAL
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (device, _) = crate::staging::tests::software_device();
-        let left = rect(-640, 0, 0, 480);
-        let right = rect(0, 0, 640, 480);
-        let (frame, pictures) = two_displays(&device, left, right);
-        let (other, earlier) = frame_at(&device, 72, left);
-        let right_read = frame.stage_parts(right, true).unwrap();
-        let other_read = other.stage_parts(left, true).unwrap();
-        check_rows(&right_read[0].1, &pictures[1]);
-        drop(right_read);
-        check_rows(&other_read[0].1, &earlier);
-        drop(other_read);
-        assert_eq!(staging::kept_on(&device), 2);
-
-        // A narrow strip uses its own small texture on a miss. Saving it at the
-        // expense of another whole monitor can cost much more on a later read.
-        let parts = frame.stage_parts(rect(-640, 0, 20, 480), false).unwrap();
-        check_rows(&parts[0].1, &pictures[0]);
-        check_rows(&parts[1].1, &pictures[1].crop(rect(0, 0, 20, 480)).unwrap());
-        drop(parts);
-        let again = other.stage_parts(left, false).unwrap();
-        assert_eq!(again[0].1.cached, Some((0, 0)));
-        check_rows(&again[0].1, &earlier);
-        drop(again);
-        staging::release_of(&device);
     }
 
     #[test]

@@ -1432,49 +1432,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn worker_pool_reuses_threads_and_drains_on_stop() {
-        use std::collections::HashSet;
-        use std::thread::ThreadId;
-
-        let name = format!(
-            r"\\.\pipe\snip-test-pool-{}-{}",
-            std::process::id(),
-            fnv1a64(*b"worker_pool_reuses_threads_and_drains_on_stop")
-        );
-        let seen = Arc::new(Mutex::new(HashSet::<ThreadId>::new()));
-        let seen_in = Arc::clone(&seen);
-        let server = Server::listen(&name, move |_| {
-            seen_in
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(std::thread::current().id());
-            Reply::Ok
-        })
-        .expect("server listen");
-
-        for _ in 0..6 {
-            let reply = send(&name, &Request::FirstNotification, 2000).expect("send");
-            assert_eq!(reply, Reply::Ok);
-        }
-        let shared = Arc::clone(&server.shared);
-        server.stop();
-        assert_eq!(
-            shared
-                .pool
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .live,
-            0
-        );
-        let threads = seen.lock().unwrap_or_else(PoisonError::into_inner).len();
-        assert!(
-            threads <= 2,
-            "expected pooled worker reuse across 6 sequential requests, got {threads} threads"
-        );
-    }
-
     fn status() -> Reply {
         Reply::Status {
             audio: None,

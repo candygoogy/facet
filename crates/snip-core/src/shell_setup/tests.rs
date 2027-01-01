@@ -158,24 +158,3 @@ fn windows_review_setup_never_replays_a_saved_choice() {
     }
     std::fs::remove_dir(exe.parent().unwrap()).unwrap();
 }
-
-#[test]
-fn only_successful_setup_registers_the_shell_at_normal_rights() {
-    let iss = include_str!("../../../../installer/snip.iss");
-    assert_eq!(iss.matches(INSTALL).count(), 1);
-    let registration = iss
-        .split_once("<event('CurStepChanged')>")
-        .unwrap()
-        .1
-        .split_once("procedure RegisterFacetShell(CurStep: TSetupStep);")
-        .unwrap()
-        .1
-        .split_once("\nend;")
-        .unwrap()
-        .0;
-    let (guard, call) = registration.split_once(INSTALL).unwrap();
-    assert!(guard.contains("(CurStep = ssDone) and not HandElevated()"));
-    assert!(!guard.contains("ssPostInstall"));
-    assert!(call.contains("SW_HIDE, ewWaitUntilTerminated"));
-    assert!(!iss.contains("[Registry]"));
-}

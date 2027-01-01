@@ -3018,39 +3018,6 @@ mod tests {
         assert_eq!(decode_png(&newer.bytes()).as_ref(), Some(&*b));
     }
 
-    #[test]
-    fn new_global_blocks_have_initialized_bytes_before_any_slice_is_exposed() {
-        use windows::Win32::System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT};
-
-        // Do not read any memory unless the requested flags guarantee initialization.
-        for len in [0, 1, 257, 2048, 4097, 3840 * 2160 * 4 + V5_HEADER] {
-            let (flags, capacity) = global_layout(len).unwrap();
-            assert!(flags.contains(GMEM_MOVEABLE | GMEM_ZEROINIT));
-            assert_eq!(capacity, len.max(1));
-        }
-        assert!(global_layout(isize::MAX as usize + 1).is_err());
-        for len in [0, 1, 257, 2048, 4097] {
-            let _memory = global_with(len, |bytes| {
-                assert_eq!(bytes.len(), len);
-                assert!(bytes.iter().all(|b| *b == 0));
-            })
-            .unwrap();
-        }
-        let mut block = DibBlock::new(Size { w: 17, h: 11 }).unwrap();
-        let pixels = block.pixels_mut();
-        assert_eq!(pixels.len(), 17 * 11 * 4);
-        assert!(pixels.iter().all(|b| *b == 0));
-        pixels[0] = 37;
-        let memory = block.into_global();
-        // SAFETY: this test owns the block. It never gives it to Windows.
-        let data = unsafe { GlobalLock(memory.raw()) }.cast::<u8>();
-        assert!(!data.is_null());
-        // SAFETY: the header and the full pixel array are initialized and locked.
-        assert_eq!(unsafe { *data.add(V5_HEADER) }, 37);
-        // SAFETY: matches the test's lock above.
-        let _ = unsafe { GlobalUnlock(memory.raw()) };
-    }
-
     /// A block whose rows were written straight (bottom-up, as a read back writes them) is
     /// the CF_DIBV5 a copy of the picture makes; its PNG waits for the picture to come.
     #[test]

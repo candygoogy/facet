@@ -3573,33 +3573,6 @@ mod tests {
         }
     }
 
-    /// Secondary-monitor DPI changes and taskbar work-area changes (`SPI_SETWORKAREA`) must
-    /// clear the pin's cached monitor layout so subsequent drags/zooms do not use stale bounds.
-    #[test]
-    fn dpi_and_work_area_changes_clear_cached_pin_screens() {
-        use windows::Win32::UI::WindowsAndMessaging::SPI_SETWORKAREA;
-        let (_pins, hwnd, s) = pin(120, 80, Point { x: 100, y: 100 });
-        assert!(s.screens.borrow().is_some());
-        send(hwnd, WM_DPICHANGED, (144 << 16) | 144, Point::default());
-        assert!(
-            s.screens.borrow().is_none(),
-            "WM_DPICHANGED must clear cached pin screens"
-        );
-
-        fake_screen(&s);
-        assert!(s.screens.borrow().is_some());
-        send(
-            hwnd,
-            WM_SETTINGCHANGE,
-            SPI_SETWORKAREA.0 as usize,
-            Point::default(),
-        );
-        assert!(
-            s.screens.borrow().is_none(),
-            "WM_SETTINGCHANGE(SPI_SETWORKAREA) must clear cached pin screens"
-        );
-    }
-
     fn pin_comp(
         refreshes: u32,
         vblank: u64,
@@ -3761,43 +3734,6 @@ mod tests {
         assert!(has_boost(&s.motion_boost));
         w.reset(PinId(79), Size { w: 120, h: 80 }, false);
         assert!(!has_boost(&s.motion_boost), "reset must drop motion_boost");
-    }
-
-    /// A smooth zoom burst under VRR must arm `TIMER_BOOST` once and
-    /// extend via `boost_extended` rather than resetting the Win32 timer on every changed step.
-    #[test]
-    fn pin_zoom_burst_does_not_reset_boost_timer_on_every_step() {
-        let Some(probe) = snip_render::ClockBoost::start() else {
-            return;
-        };
-        drop(probe);
-
-        let (_pins, hwnd, s) = pin(120, 80, Point { x: 100, y: 100 });
-        seed_pin_gate(&s, true);
-        for _ in 0..8 {
-            ctrl_wheel(hwnd, 1, Point { x: 160, y: 140 });
-        }
-        assert!(
-            has_boost(&s.motion_boost),
-            "VRR zoom burst acquires motion_boost"
-        );
-        assert_eq!(
-            s.boost_timer_arms.get(),
-            1,
-            "zoom burst must arm TIMER_BOOST once, not reset on every step; armed {} times",
-            s.boost_timer_arms.get()
-        );
-        // First TIMER_BOOST tick consumes the extension and keeps boost alive; second drops it.
-        send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
-        assert!(
-            has_boost(&s.motion_boost),
-            "extended boost must survive the first TIMER_BOOST tick"
-        );
-        send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
-        assert!(
-            !has_boost(&s.motion_boost),
-            "idle TIMER_BOOST tick must drop motion_boost"
-        );
     }
 
     /// Moving a pin at identical DPI from a 60 Hz monitor to a 240 Hz

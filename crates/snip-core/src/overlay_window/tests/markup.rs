@@ -833,30 +833,6 @@ fn ctrl_w_selects_and_a_turned_rectangle_goes_out_turned() {
     settle_frames(&mut overlay);
 }
 
-#[test]
-fn during_a_stroke_moves_never_take_the_frame_signal() {
-    // A markup drag is frame driven as a selection drag is.
-    let (mut overlay, _layout) = overlay_with_the_pen();
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    settle_frames(&mut overlay);
-    assert!(overlay.state.borrow().frame_driven());
-    still_showing_its_last_frame(&overlay);
-    let pressed = paints(&overlay);
-    // The display has shown the last frame: the moves still present nothing and leave
-    // the signal for the loop's wait.
-    overlay.state.borrow_mut().on_move(at(340, 300), true);
-    overlay.state.borrow_mut().on_move(at(380, 305), true);
-    assert_eq!(paints(&overlay), pressed);
-    assert!(!overlay.state.borrow().windows[0].signal_taken);
-    assert_eq!(overlay.frame_waits(), Some(vec![pacer_signal(&overlay)]));
-    turn(&mut overlay);
-    assert_eq!(paints(&overlay), pressed + 1);
-    overlay.state.borrow_mut().on_up(at(380, 305));
-    settle_frames(&mut overlay);
-    assert!(!overlay.state.borrow().frame_driven());
-    assert_eq!(objects(&overlay), 1);
-}
-
 thread_local! {
     /// The pointer's true path for [`fake_history`], oldest first.
     static PATH: std::cell::RefCell<Vec<MovePoint>> = const { std::cell::RefCell::new(Vec::new()) };

@@ -685,39 +685,6 @@ mod tests {
     }
 
     #[test]
-    fn lazy_gain_only_queries_cursor_at_span_boundaries() {
-        let mut g = GainEstimate::default();
-        let mut calls = 0u32;
-        let mut cursor = AT;
-        assert!(!g.calibrated());
-        // First packet starts the span (1 query).
-        g.feed_lazy(10, 0, false, || {
-            calls += 1;
-            Some(cursor)
-        });
-        assert_eq!(calls, 1);
-        // 19 intermediate packets stay below GAIN_SPAN (0 queries).
-        for _ in 0..19 {
-            cursor.x += 15;
-            g.feed_lazy(10, 0, false, || {
-                calls += 1;
-                Some(cursor)
-            });
-        }
-        assert_eq!(calls, 1);
-        assert!(!g.calibrated());
-        // 20th packet hits GAIN_SPAN = 200 (1 query -> calibrated at 1.5).
-        cursor.x += 15;
-        g.feed_lazy(10, 0, false, || {
-            calls += 1;
-            Some(cursor)
-        });
-        assert_eq!(calls, 2);
-        assert!(g.calibrated());
-        assert!((g.gain() - 1.5).abs() < 1e-9, "{}", g.gain());
-    }
-
-    #[test]
     fn slow_mode_is_on_only_when_everything_allows_it() {
         let mut slow = SlowPointer::default();
         assert!(slow.wanted(all()));

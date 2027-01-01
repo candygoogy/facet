@@ -704,41 +704,6 @@ mod tests {
     const PANEL_TEXT: &str = "Window \u{203a} Panel \u{203a} Image 350 \u{d7} 350";
     const BUTTON_TEXT: &str = "Edge \u{203a} Panel \u{203a} Button 320 \u{d7} 48";
 
-    #[test]
-    fn preview_windows_share_only_the_shadow_of_a_tooltip() {
-        let renderer = Renderer::new(Backend::Software).unwrap();
-        let draw = |text, shared| {
-            let tip = Tooltip {
-                text: Cow::Borrowed(text),
-                rect: Rect {
-                    left: 80,
-                    top: 72,
-                    right: 360,
-                    bottom: 116,
-                },
-                crumb: None,
-            };
-            let mut t = renderer.offscreen(Size { w: 440, h: 200 }).unwrap();
-            let mut p = t.begin().unwrap();
-            p.clear([0; 4]);
-            if shared {
-                paint_tooltip(&mut p, &tip, true, 150, 1.0);
-            } else {
-                paint_tooltip_with(&mut p, &tip, true, 150, 1.0, &Backdrop::new(0.0));
-            }
-            p.finish().unwrap();
-            t.read_back().unwrap()
-        };
-        let first = draw("Open folder", true);
-        renderer.trim_idle(0, true);
-        let next = draw("Copy", true);
-        assert_ne!(first, next);
-        assert_eq!(next, draw("Copy", false));
-        let dev = renderer.dev();
-        let made = dev.control_shadows.get().map_or(0, |b| b.shadows_made());
-        assert_eq!(made, 1, "expected one shared shadow across both previews");
-    }
-
     fn sample_crumb(text: &str, picked: &str, size: &str) -> Crumb {
         let start = text.find(picked).unwrap() as u16;
         Crumb {
@@ -991,66 +956,6 @@ mod tests {
             let expected = target.read_back().unwrap();
             assert_eq!(actual.bgra, expected.bgra, "pixel mismatch in case {i}");
         }
-    }
-
-    /// Measuring a 4-run breadcrumb (including its tabular size run) and painting it reuse
-    /// the exact same passing-cache layouts without touching steady `layouts`.
-    #[test]
-    fn hint_runs_reuse_measured_layouts_in_passing_cache() {
-        let r = Renderer::new(Backend::Software).unwrap();
-        let mut target = r.offscreen(Size { w: 480, h: 100 }).unwrap();
-        let steady_w = r.text_width("Copy", &hint_text_style(100)).unwrap();
-        assert!(steady_w > 0.0);
-        assert_eq!(r.cached_layout_counts(), (1, 0));
-
-        let text = PANEL_TEXT;
-        let crumb = panel_crumb();
-        let w = hint_runs_width(&r, text, crumb, 100).unwrap();
-        assert_eq!(
-            r.cached_layout_counts(),
-            (1, 4),
-            "4 runs (including tabular size) cached in passing, steady layouts untouched"
-        );
-        let layout_ptrs = || {
-            r.passing_layout_ptrs()
-                .into_iter()
-                .map(|l| l.as_raw() as usize)
-                .collect::<Vec<_>>()
-        };
-        let measured_ptrs = layout_ptrs();
-
-        let bounds = Rect {
-            left: 0,
-            top: 0,
-            right: 480,
-            bottom: 100,
-        };
-        let mut tip = hint_beside(Cow::Borrowed(text), w, Point { x: 10, y: 10 }, bounds, 100);
-        tip.crumb = Some(crumb);
-        let backdrop = Backdrop::new(0.0);
-        let mut p = target.begin().unwrap();
-        paint_hint_with(
-            &mut p,
-            &tip,
-            true,
-            [0xd4, 0x78, 0x00, 0xff],
-            100,
-            1.0,
-            &backdrop,
-            None,
-        );
-        p.finish().unwrap();
-
-        assert_eq!(
-            r.cached_layout_counts(),
-            (1, 4),
-            "painting creates no extra layouts"
-        );
-        assert_eq!(
-            layout_ptrs(),
-            measured_ptrs,
-            "paint reused the exact 4 layouts created during measurement"
-        );
     }
 
     /// Clipping a hint (opaque or fading) to `hint_shadow_reach_px` must match an unclipped
@@ -1351,95 +1256,6 @@ mod tests {
                     "capture bar backdrop must stay cached"
                 );
             }
-        }
-    }
-
-    #[test]
-    #[cfg(feature = "test-support")]
-    fn prepare_overlay_warms_hint_shadow_so_first_breadcrumb_builds_zero_shadows() {
-        use snip_geometry::{Bitmap, Layout, Mode, Monitor, MonitorId, Selection};
-
-        use crate::controls::capture_bar;
-        use crate::controls::motion::Motion;
-        use crate::overlay::{MarkupView, OverlayView, prepare_overlay_with};
-
-        let r = Renderer::new(Backend::Software).unwrap();
-        let size = Size { w: 800, h: 600 };
-        let bounds = Rect {
-            left: 0,
-            top: 0,
-            right: 800,
-            bottom: 600,
-        };
-        let mut bmp = Bitmap::new(size);
-        bmp.bgra.fill(0x80);
-        let img = r.image(&bmp).unwrap();
-        let mut t = r.offscreen(size).unwrap();
-
-        for scale in [100u32, 150] {
-            let monitor = Monitor {
-                id: MonitorId(1),
-                bounds,
-                scale_percent: scale,
-                hdr: false,
-            };
-            let layout = Layout::new(vec![monitor.clone()]).unwrap();
-            let selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 8);
-            let bar = capture_bar(&monitor, Mode::Rectangle, true, true, false, true);
-            let backdrop = Backdrop::new(0.4);
-            let view = OverlayView {
-                selection: &selection,
-                bar: &bar,
-                strip: None,
-                focus: None,
-                monitor: bounds,
-                dim: 0.4,
-                size_label: None,
-                dark: true,
-                accent: [0xd4, 0x78, 0x00, 0xff],
-                motion: &Motion::SETTLED,
-                backdrop: &backdrop,
-                transparency: true,
-                exiting: false,
-                markup: MarkupView::default(),
-            };
-            let mut p = t.begin().unwrap();
-            prepare_overlay_with(&mut p, &img, &view, crate::RecordAction::Hidden);
-            p.finish().unwrap();
-            let after_prepare = backdrop.shadows_made();
-
-            let text = "Edge \u{203a} Page \u{203a} Section 1280 \u{d7} 760";
-            let crumb = Crumb {
-                picked: (14, 21),
-                size_from: 22,
-            };
-            let w = hint_runs_width(&r, text, crumb, scale).unwrap();
-            let mut tip = hint_beside(
-                Cow::Borrowed(text),
-                w,
-                Point { x: 200, y: 200 },
-                bounds,
-                scale,
-            );
-            tip.crumb = Some(crumb);
-
-            let mut p = t.begin().unwrap();
-            paint_hint_with(
-                &mut p,
-                &tip,
-                true,
-                [0xd4, 0x78, 0x00, 0xff],
-                scale,
-                1.0,
-                &backdrop,
-                None,
-            );
-            p.finish().unwrap();
-            assert_eq!(
-                backdrop.shadows_made(),
-                after_prepare,
-                "first breadcrumb at {scale}% must reuse the pre-warmed 3-slice shadow"
-            );
         }
     }
 

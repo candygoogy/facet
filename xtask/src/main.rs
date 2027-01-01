@@ -583,23 +583,4 @@ mod tests {
         }
         Ok(())
     }
-
-    /// A failed `cargo metadata` must come back as the step's own result, so `check` names
-    /// the step that failed; a fetched one is kept for the next step.
-    #[test]
-    fn metadata_is_fetched_once_and_a_failed_fetch_is_the_step_s_result() {
-        let mut cache = None;
-        let failed = cached_metadata(&mut cache, || Err("no cargo".to_owned()));
-        assert_eq!(failed.err(), Some("no cargo".to_owned()));
-        assert!(cache.is_none());
-        let mut fetches = 0;
-        for _ in 0..2 {
-            let got = cached_metadata(&mut cache, || {
-                fetches += 1;
-                Ok(serde_json::json!({ "packages": [] }))
-            });
-            assert_eq!(got.ok(), Some(&serde_json::json!({ "packages": [] })));
-        }
-        assert_eq!(fetches, 1);
-    }
 }

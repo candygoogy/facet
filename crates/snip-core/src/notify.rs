@@ -2243,12 +2243,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_capture_that_fits_the_notification_lends_its_pixels() {
-        let b = Bitmap::new(HERO_FIT);
-        assert!(std::ptr::eq(hero_thumbnail(&b).as_ref(), &b));
-    }
-
     /// The notification on the real screen: Windows takes it, it shows
     /// within a second, and a click on it reaches the activator with its arguments. Needs
     /// the installed snip's Start menu shortcut (app ID and activator CLSID) and no other

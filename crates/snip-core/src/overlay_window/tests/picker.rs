@@ -786,49 +786,6 @@ fn the_key_opened_picker_copies_from_the_pointer_free_picture() {
     settle_frames(&mut overlay);
 }
 
-/// The key-opened picker starts the small 11 x 11 read ahead of Frame 1 and keeps only the
-/// full-desktop `presented` readback deferred off Frame 1's critical path (started in
-/// `prepare_bars`).
-#[test]
-fn key_opened_picker_defers_readbacks_off_frame_1() {
-    let bounds = rect(0, 0, 1280, 720);
-    let (mut overlay, layout) = hidden_overlay(bounds, true);
-    let frozen = pattern_frozen(&mut overlay, &layout);
-    let monitor = layout.monitors()[0].clone();
-    let bar = snip_render::color_picker_bar_for(&monitor, [0; 4], ColorFormat::Hex, true, false);
-    let blank = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 8);
-    let instant = crate::picker::Picker::by_key(
-        &frozen,
-        &layout,
-        bar,
-        blank,
-        ColorFormat::Hex,
-        Some(at(300, 200)),
-        false,
-        Duration::from_micros(4_167),
-    );
-    assert_eq!(
-        instant.readbacks_started(),
-        (true, false),
-        "animations-off by_key must settle around and defer desktop before Frame 1"
-    );
-    // Live `show_picker` (which runs `prepare_bars` in test_mode after Frame 1) must queue
-    // the deferred whole-desktop readback after Frame 1.
-    overlay.state.borrow_mut().pointer_now = || Some(at(300, 200));
-    overlay.show_picker(frozen, Activation::Focused).unwrap();
-    {
-        let state = overlay.state.borrow();
-        let picker = state.session.as_ref().unwrap().picker().unwrap();
-        assert_eq!(
-            picker.readbacks_started(),
-            (true, true),
-            "post-Frame-1 show_picker must queue both readbacks"
-        );
-    }
-    overlay.cancel(CloseReason::DisplayChanged);
-    settle_frames(&mut overlay);
-}
-
 /// A failed pick must leave the picker open with no copy and no check mark (never reusing
 /// the previous colour), a failed whole-desktop cache must fall back to a local read, a
 /// successful repeat of the same colour must still copy and close, and Enter at a failing

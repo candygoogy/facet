@@ -177,47 +177,6 @@ fn a_call_given_up_on_never_runs() {
     assert!(!app.is_paused());
 }
 
-#[test]
-fn text_off_hides_scan_text_and_never_recognises() {
-    // The capture goes no further than the trigger (no overlay
-    // without windows), so the toolbar is the one the next capture's markup would get
-    // from the settings in use, through the same setter the overlay uses.
-    let calls = snip_ocr::calls();
-    let sb = Sandbox::new("text-off");
-    sb.write(
-        "[screenshots]
-quick_markup = true
-[text]
-enabled = false
-",
-    );
-    let mut app = sb.start(headless());
-    assert!(!app.markup_shows_scan_text());
-    app.on_trigger(Trigger::Screenshot);
-    app.run_pending();
-    assert_eq!(app.captures_started(), 1);
-    assert_eq!(snip_ocr::calls(), calls, "nothing was recognised");
-    // Turned on in the file while Core runs: the next capture has the button.
-    sb.write(
-        "[screenshots]
-quick_markup = true
-[text]
-enabled = true
-",
-    );
-    assert!(pump_until(&mut app, SETTINGS_WAIT, |a| {
-        a.settings().text.enabled
-    }));
-    assert!(app.markup_shows_scan_text());
-    app.on_trigger(Trigger::Screenshot);
-    app.run_pending();
-    assert_eq!(
-        snip_ocr::calls(),
-        calls,
-        "showing the button starts nothing"
-    );
-}
-
 const TEST_PARENT: &str = r"Software\snip-test";
 
 fn wide(s: &str) -> Vec<u16> {

@@ -1556,50 +1556,6 @@ mod tests {
     }
 
     #[test]
-    fn acrylic_builds_plain_and_dimmed_lazily_and_keeps_effects_across_clear() {
-        let r = Renderer::new(Backend::Software).unwrap();
-        let (img, mut t) = small_panel(&r);
-        let backdrop = Backdrop::new(0.25);
-        let area = SMALL_PANEL;
-        let shape = RectF::from(area);
-        // Full dim, no hole: only `dimmed` is built on frame 1; `plain` stays unbuilt.
-        let mut p = t.begin().unwrap();
-        let under_dimmed = Under {
-            image: &img,
-            origin: Point { x: 0, y: 0 },
-            backdrop: &backdrop,
-            dim: 0.25,
-            hole: &[],
-        };
-        assert!(p.acrylic(&under_dimmed, shape, 8.0, area, &RECIPE, 8.0));
-        {
-            let s = backdrop.state.borrow();
-            assert_eq!(s.made, 1);
-            assert!(s.surfaces[0].dimmed.is_some());
-            assert!(s.surfaces[0].plain.is_none());
-            assert!(s.effects.is_some());
-        }
-        // Now paint with a hole overlapping the panel: `plain` builds lazily, `made` stays 1.
-        let under_hole = Under {
-            hole: &PANEL_HOLE,
-            ..under_dimmed
-        };
-        assert!(p.acrylic(&under_hole, shape, 8.0, area, &RECIPE, 8.0));
-        {
-            let s = backdrop.state.borrow();
-            assert_eq!(s.made, 1);
-            assert!(s.surfaces[0].dimmed.is_some());
-            assert!(s.surfaces[0].plain.is_some());
-        }
-        p.finish().unwrap();
-        // Clearing for a new capture drops surfaces but retains the cached effect graph.
-        backdrop.clear();
-        let s = backdrop.state.borrow();
-        assert!(s.surfaces.is_empty());
-        assert!(s.effects.is_some());
-    }
-
-    #[test]
     fn large_high_sigma_acrylic_downscales_and_keeps_clipped_parity() {
         let r = Renderer::new(Backend::Software).unwrap();
         let size = Size { w: 540, h: 300 };

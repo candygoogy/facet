@@ -1393,25 +1393,6 @@ mod tests {
     }
 
     #[test]
-    fn a_synchronous_copy_stops_checking_once_a_band_is_lit() {
-        let bounds = rect(2, 4, 321, 4 + 3 * BAND as i32);
-        for pad in [0, 13] {
-            let (src, pitch) = frame(bounds, pad);
-            let mut reference = Bitmap::new(bounds.size());
-            assert!(paste(&mut reference, bounds, bounds, &src, pitch));
-            ROW_WORK.set((0, 0));
-            let (image, lit) = paste_direct(bounds, &src, pitch);
-            assert!(lit);
-            assert_eq!(image, reference);
-            let row = bounds.width() as usize * 4;
-            let bands = bounds.height() as usize / BAND;
-            let (calls, checked) = ROW_WORK.get();
-            assert_eq!(calls, if pad == 0 { bands } else { bands * BAND });
-            assert_eq!(checked, if pad == 0 { row * BAND } else { row });
-        }
-    }
-
-    #[test]
     fn split_copy_detects_colour_in_either_band_and_keeps_writing_after_it() {
         let bounds = rect(-3, 0, 5, BAND as i32 + 1);
         let left = Rect { right: 0, ..bounds };

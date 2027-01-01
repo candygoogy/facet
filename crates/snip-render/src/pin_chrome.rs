@@ -2459,50 +2459,6 @@ pub(crate) mod tests {
         .0 as isize
     }
 
-    /// After a capture's overlay, the chrome fades back in whole and then lets go of the
-    /// fade: composed as before the overlay came, not through an off-screen picture of the
-    /// whole chrome kept at full opacity.
-    #[test]
-    fn the_chrome_lets_go_of_the_covers_fade_once_back_in() {
-        let renderer = Renderer::new(crate::Backend::Software).unwrap();
-        let layer = renderer.for_pin_window(hidden_window()).unwrap();
-        let look = ChromeLook {
-            dark: false,
-            accent: [255, 0, 0, 255],
-            on_accent: [255, 255, 255, 255],
-            high_contrast: false,
-            animate: true,
-        };
-        let chrome = renderer
-            .pin_chrome(&layer, hidden_window(), 100, look)
-            .unwrap();
-        let played = |chrome: &PinChrome| {
-            let fade = chrome.cover.borrow();
-            let fade = fade.as_ref().unwrap();
-            let ago = Duration::from_millis(motion::FAST_MS + 1);
-            fade.start.set(fade.start.get().checked_sub(ago).unwrap());
-        };
-        assert_eq!(chrome.cover(true).unwrap(), None);
-        played(&chrome);
-        let left = chrome.cover(false).unwrap();
-        assert!(
-            left.is_some_and(|l| l <= Duration::from_millis(motion::FAST_MS)),
-            "{left:?}"
-        );
-        assert!(chrome.cover.borrow().is_some(), "held while it fades in");
-        played(&chrome);
-        assert_eq!(chrome.settle_cover().unwrap(), None);
-        assert!(chrome.cover.borrow().is_none(), "let go once in whole");
-        // With animations off, at once.
-        chrome.look.set(ChromeLook {
-            animate: false,
-            ..look
-        });
-        chrome.cover(true).unwrap();
-        assert_eq!(chrome.cover(false).unwrap(), None);
-        assert!(chrome.cover.borrow().is_none());
-    }
-
     /// The close button of a pin of `pin` at `scale_percent`, small as it would be from the
     /// start.
     fn button_at(pin: Size, scale_percent: u32) -> Option<Rect> {

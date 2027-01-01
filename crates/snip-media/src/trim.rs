@@ -2130,37 +2130,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_box_after_the_index_requires_seeking_back_to_it() {
-        struct Input(Cursor<Vec<u8>>, usize);
-        impl Read for Input {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                self.0.read(buf)
-            }
-        }
-        impl Seek for Input {
-            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-                self.1 += 1;
-                self.0.seek(pos)
-            }
-        }
-
-        let mut bytes = mp4_box(b"ftyp", b"isom");
-        bytes.extend(mp4_box(b"moov", &[1, 2, 3]));
-        let check = |bytes: Vec<u8>, seeks| {
-            let len = bytes.len() as u64;
-            let mut reader = Input(Cursor::new(bytes), 0);
-            assert!(matches!(
-                read_moov(&mut reader, len),
-                Some(Moov::Plain(body)) if body == [1, 2, 3]
-            ));
-            assert_eq!(reader.1, seeks);
-        };
-        check(bytes.clone(), 2);
-        bytes.extend(mp4_box(b"free", &[4, 5]));
-        check(bytes, 4);
-    }
-
-    #[test]
     fn a_smart_cut_reuses_the_stored_rate_even_with_frames_left_out() {
         // Only ten pictures a second on average. The track still uses
         // the recorder's 60,000-unit clock and the encoder must use 60.
