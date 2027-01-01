@@ -6586,6 +6586,11 @@ impl App {
             self.show_clip_card(id, clip, auto_save);
             return;
         }
+        // Windows shows no banner over a full-screen browser or video.
+        if (self.full_screen_check)().non_game_app {
+            let (kind, title) = clip.toast(auto_save);
+            self.show_toast(self.toast_area(), ToastSays::Say(kind, title));
+        }
         if let Some(notifier) = self.notifier.as_mut() {
             notifier.show(Notice {
                 receipt: None,
@@ -11868,6 +11873,7 @@ fn log_rejected_notification(args: &str) {
 #[cfg(test)]
 mod tests {
     mod administrator_keys;
+    mod full_screen;
     mod recovery;
 
     use super::*;

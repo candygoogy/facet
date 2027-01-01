@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 use snip_geometry::{Bitmap, Size};
 use snip_output::ClipPng;
 use snip_render::{
-    MARKUP_AND_SHARE, PICTURE_DESCRIPTION, PreviewNote, SAVE_ELSEWHERE, preview_lines, thumbnail,
+    MARKUP_AND_SHARE, PICTURE_DESCRIPTION, PreviewNote, SAVE_ELSEWHERE, ToastKind, preview_lines,
+    thumbnail,
 };
 use snip_win::notification::{
     ACCEPTS_NOTIFICATIONS, ClickSink, Shown, ToastText, Toasts, toast_xml, user_notification_state,
@@ -156,6 +157,22 @@ pub enum ClipNotice {
         /// The second.
         line: &'static str,
     },
+}
+
+impl ClipNotice {
+    /// Its title as a toast, for where Windows shows no banner.
+    pub(crate) fn toast(&self, auto_save: bool) -> (ToastKind, &'static str) {
+        match self {
+            ClipNotice::Saved { warning: None, .. } => {
+                (ToastKind::Done, clip_saved_lines(auto_save).0)
+            }
+            ClipNotice::Saved {
+                warning: Some(ClipWarning { title, .. }),
+                ..
+            }
+            | ClipNotice::Message { title, .. } => (ToastKind::Problem, title),
+        }
+    }
 }
 
 /// The arguments a click hands back: `<open|save>:<session>:<capture>`. The session names
