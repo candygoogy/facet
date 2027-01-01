@@ -27,9 +27,8 @@ use snip_geometry::{Rect, Size};
 use snip_ipc::{RecordJob, StopReason};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIResource;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -1273,16 +1272,9 @@ impl WriterOut {
 /// Issues a one-shot `D3D11_QUERY_EVENT` and waits (bounded at 50 ms) so prior GPU writes on
 /// `context` are globally coherent across D3D11 devices on the same adapter.
 fn wait_gpu_fence(device: &ID3D11Device, context: &ID3D11DeviceContext) {
-    let desc = D3D11_QUERY_DESC {
-        Query: D3D11_QUERY_EVENT,
-        MiscFlags: 0,
-    };
-    let mut query = None;
-    // SAFETY: `device` and `context` are live; `desc`/`query` and `done` are valid locals.
+    // SAFETY: the query belongs to the context's device and `done` is a live local.
     unsafe {
-        if device.CreateQuery(&desc, Some(&mut query)).is_ok()
-            && let Some(q) = query
-        {
+        if let Some(q) = snip_win::event_query(device).ok().flatten() {
             context.End(&q);
             context.Flush();
             let mut done = 0i32;
@@ -1426,7 +1418,7 @@ pub(crate) fn open_texture_on(
 }
 
 /// A new texture made from `desc`.
-fn texture_like(
+pub(crate) fn texture_like(
     device: &ID3D11Device,
     desc: &D3D11_TEXTURE2D_DESC,
 ) -> Result<ID3D11Texture2D, MediaError> {
@@ -2508,8 +2500,8 @@ mod tests {
         sound_fails_from: Option<usize>,
         /// Error kind returned when `sound_fails_from` triggers.
         sound_err: SimErr,
-        /// Mirror `VideoWriter` with `FrameTiming::Real`: hold each accepted frame until the
-        /// next frame or `finish()` attempts the real submission.
+        /// Like `VideoWriter`, hold each accepted frame until the next frame or
+        /// `finish()` submits it.
         deferred: bool,
         /// When `deferred` is true, fail the n-th real sample submission (1-indexed).
         fail_deferred_write_at: Option<u64>,

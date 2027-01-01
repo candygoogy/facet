@@ -1310,45 +1310,28 @@ impl VideoIn {
                 Some(b) => b.Unlock2D().map_err(mf("Unlock2D")),
                 None => src.Unlock().map_err(mf("Unlock")),
             };
-            let stride_u = usize::try_from(pitch).ok();
-            let begin = start as usize;
-            let end = begin.checked_add(length as usize);
-            let uv_offset = stride_u.and_then(|s| full_h.checked_mul(s));
-            let valid = !first.is_null()
-                && !start.is_null()
-                && stride_u.is_some_and(|s| s >= w)
-                && (first as usize) >= begin
-                && end.is_some_and(|end| {
-                    let Some(s) = stride_u else {
-                        return false;
-                    };
-                    let Some(uv_off) = uv_offset else {
-                        return false;
-                    };
-                    // Last byte of the luma plane (row `h - 1`, col `w`) and last byte of the
-                    // chroma plane (row `full_h + uv_rows - 1`, col `w`). Because `s >= w` and
-                    // `first >= begin`, every interior row lies within `[begin, end]`.
-                    let y_last_end = h
-                        .checked_sub(1)
-                        .and_then(|r| r.checked_mul(s))
-                        .and_then(|o| o.checked_add(w))
-                        .and_then(|o| (first as usize).checked_add(o));
-                    let uv_last_end = uv_rows
-                        .checked_sub(1)
-                        .and_then(|r| r.checked_mul(s))
-                        .and_then(|o| uv_off.checked_add(o))
-                        .and_then(|o| o.checked_add(w))
-                        .and_then(|o| (first as usize).checked_add(o));
-                    y_last_end.is_some_and(|e| e <= end) && uv_last_end.is_some_and(|e| e <= end)
-                });
-            if !valid {
+            let layout = || {
+                let stride = usize::try_from(pitch).ok()?;
+                let begin = start as usize;
+                if first.is_null() || start.is_null() || (first as usize) < begin || stride < w {
+                    return None;
+                }
+                let end = begin.checked_add(length as usize)?;
+                let uv_off = full_h.checked_mul(stride)?;
+                // Chroma starts after all luma rows, so its end bounds both planes.
+                let last = uv_rows.checked_sub(1)?.checked_mul(stride)?;
+                let uv_end = (first as usize)
+                    .checked_add(uv_off)?
+                    .checked_add(last)?
+                    .checked_add(w)?;
+                (uv_end <= end).then_some((stride, uv_off))
+            };
+            let Some((stride_u, uv_off)) = layout() else {
                 let _ = unlock();
                 return Err(MediaError::Encoder(
                     "trim: the decoded picture's layout is unexpected".into(),
                 ));
-            }
-            let stride_u = stride_u.unwrap_or(0);
-            let uv_off = uv_offset.unwrap_or(0);
+            };
             if stride_u == w
                 && full_h == h
                 && first == start

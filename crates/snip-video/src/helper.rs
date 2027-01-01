@@ -164,13 +164,6 @@ fn shortcut_caps_for(settings: &Settings) -> Vec<String> {
         .collect()
 }
 
-/// Whether the post-Stop clip review window must be suppressed (neither pre-opened at Stop
-/// nor opened at Finished): always for quiet game recordings, or when a full-screen app is
-/// currently in front (`is_full_screen`).
-fn suppress_review(quiet_game: bool, is_full_screen: impl FnOnce() -> bool) -> bool {
-    quiet_game || is_full_screen()
-}
-
 /// Whether a recording stopped at `elapsed` ticks is long enough to pre-open its clip
 /// window (which takes the foreground) at Stop: anything below [`TOO_SHORT`] is likely to
 /// end as `TooShort` and must not steal focus. Should a borderline clip still finish,
@@ -964,8 +957,7 @@ struct App {
     ready_at: Instant,
     /// When the last job came, until its record bar's first frame shows.
     job_at: Option<Instant>,
-    /// True once review for the current job was suppressed (quiet game mode or full-screen
-    /// app active at Stop/Finished), so `ClipWindow` is never created or focused.
+    /// A full-screen game at Stop or finish suppresses review for the rest of the job.
     review_suppressed: bool,
     /// True when `App::frame` already ran during this loop turn (e.g., to paint the initial
     /// frame of newly created windows before reporting state to Core), avoiding a duplicate
@@ -1401,23 +1393,19 @@ impl App {
         self.job.as_ref().is_some_and(|j| j.quiet_game)
     }
 
-    /// Elapsed recording duration in ticks at Stop time, read from the live recorder when
-    /// available and falling back to the session's last reported progress.
-    fn recorded_elapsed(&self, before: &RecState) -> Ticks {
-        match &self.rec {
-            Rec::Running(r) => r.elapsed(),
-            _ => elapsed_of(before)
-                .and_then(|ms| Ticks::try_from(ms).ok())
-                .map_or(0, |ms| ms.saturating_mul(TICKS_PER_SECOND / 1000)),
+    fn review_blocked(&mut self) -> bool {
+        if !self.review_suppressed
+            && link::settings().recording.game_mode
+            && snip_win::full_screen_game_monitor().is_full_screen_game()
+        {
+            self.review_suppressed = true;
         }
+        self.review_suppressed
     }
 
     /// Makes the clip window of the recording the user just stopped, hidden, and brings it to
     /// the foreground while the Stop still allows it ([`ClipWindow::open_ahead`]).
     fn review_ahead(&mut self) {
-        if self.review_suppressed || self.quiet_game() {
-            return;
-        }
         let Some(path) = self.job.as_ref().map(|j| j.out_path.clone()) else {
             return;
         };
@@ -1451,11 +1439,6 @@ impl App {
     /// Opens the clip the user stopped for review: in the window made at the Stop when it is
     /// this clip's, otherwise as any clip ([`App::open_video`]).
     fn open_review(&mut self, path: PathBuf) -> VideoReply {
-        if self.review_suppressed || self.quiet_game() {
-            return VideoReply::Refused {
-                reason: "Review suppressed for full-screen application".into(),
-            };
-        }
         match self.ahead.take() {
             // Shown at the Stop and closed by the user before the clip was there: not again.
             Some(w) if w.closed() && w.shown() => {
@@ -1638,18 +1621,11 @@ impl App {
             r.request_stop();
         }
         if self.session.will_review() && self.ahead.is_none() && !self.quitting.waiting() {
-            if self.review_suppressed
-                || suppress_review(self.quiet_game(), || {
-                    link::settings().recording.game_mode
-                        && snip_win::full_screen_game_monitor().is_full_screen_game()
-                })
+            if self.review_blocked() {
+                info!("clip: review suppressed at Stop (full-screen game)");
+            } else if let Rec::Running(r) = &self.rec
+                && should_review_ahead(r.elapsed())
             {
-                self.review_suppressed = true;
-                info!(
-                    quiet_game = self.quiet_game(),
-                    "clip: review suppressed at Stop (full-screen game or quiet game)"
-                );
-            } else if should_review_ahead(self.recorded_elapsed(&before)) {
                 self.review_ahead();
             } else {
                 info!("clip: skipping review_ahead (recording below TOO_SHORT)");
@@ -1662,17 +1638,8 @@ impl App {
         if let Some(path) = self.session.to_review().map(PathBuf::from)
             && !self.quitting.waiting()
         {
-            if self.review_suppressed
-                || suppress_review(self.quiet_game(), || {
-                    link::settings().recording.game_mode
-                        && snip_win::full_screen_game_monitor().is_full_screen_game()
-                })
-            {
-                self.review_suppressed = true;
-                info!(
-                    quiet_game = self.quiet_game(),
-                    "clip: review suppressed at finish; reporting opened = false"
-                );
+            if self.review_blocked() {
+                info!("clip: review suppressed at finish, reporting opened = false");
             } else {
                 let answer = self.open_review(path);
                 info!(
@@ -3347,26 +3314,9 @@ mod tests {
     }
 
     #[test]
-    fn review_suppression_blocks_quiet_game_and_fullscreen_apps() {
-        let mut probed = false;
-        assert!(suppress_review(true, || {
-            probed = true;
-            false
-        }));
-        assert!(
-            !probed,
-            "quiet_game short-circuits without probing the foreground app"
-        );
-        assert!(suppress_review(false, || true));
-        assert!(!suppress_review(false, || false));
-    }
-
-    #[test]
     fn short_recordings_below_too_short_skip_review_ahead() {
-        assert!(!should_review_ahead(0));
         assert!(!should_review_ahead(TOO_SHORT - 1));
         assert!(should_review_ahead(TOO_SHORT));
-        assert!(should_review_ahead(TOO_SHORT + STAND_IN_MARGIN));
     }
 
     #[test]

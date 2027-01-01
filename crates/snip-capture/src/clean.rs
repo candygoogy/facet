@@ -171,8 +171,6 @@ pub(crate) struct Job {
     pub(crate) monitor_name: [u16; 32],
     pub(crate) bounds: Rect,
     pub(crate) hdr: bool,
-    /// Windows drew a pointer on this monitor when it was frozen.
-    pub(crate) drawn_here: bool,
     /// That pointer, to take only it out; or why it cannot be told.
     pub(crate) pointer: Result<PointerAt, &'static str>,
     pub(crate) methods: Vec<Method>,
@@ -268,15 +266,7 @@ fn run(rx: Receiver<Work>) {
                     handle: HMONITOR(job.monitor as *mut core::ffi::c_void),
                     device: job.monitor_name,
                 };
-                let shot = clean_shot(
-                    &gpu,
-                    &screen,
-                    job.bounds,
-                    job.hdr,
-                    job.drawn_here,
-                    &job.methods,
-                    &mut cache,
-                );
+                let shot = clean_shot(&gpu, &screen, job.bounds, job.hdr, &job.methods, &mut cache);
                 // Off the open's path: the pointer's size takes a few system calls, and the
                 // comparison of the two pictures a small readback.
                 let shot = shot.map(|(method, shot)| {
@@ -397,7 +387,6 @@ mod tests {
                         ..Rect::default()
                     },
                     hdr: false,
-                    drawn_here: true,
                     pointer: Err("test"),
                     methods: vec![],
                 },

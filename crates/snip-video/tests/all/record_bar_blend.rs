@@ -3,12 +3,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use snip_geometry::{Rect, Size};
-use snip_media::{GraphicsDevice, hdr_to_sdr, write_pattern_clip};
+use snip_geometry::Rect;
+use snip_media::{GraphicsDevice, hdr_to_sdr};
 use snip_render::{
     ControlId, Motion, RecMic, RecordBarState, RecordBarView, Renderer, Surface, paint_record_bar,
     record_bar,
@@ -19,24 +15,6 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
-
-struct TempClip(PathBuf);
-
-impl TempClip {
-    fn new(name: &str) -> TempClip {
-        let dir = Path::new(concat!(env!("CARGO_TARGET_TMPDIR"), "/snip-video"));
-        std::fs::create_dir_all(dir).unwrap();
-        let path = dir.join(format!("blend-{name}-{}.mp4", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        TempClip(path)
-    }
-}
-
-impl Drop for TempClip {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 
 fn make_texture(
     device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
@@ -64,10 +42,10 @@ fn make_texture(
     tex.unwrap()
 }
 
-/// Convert HDR on the UI device while encoding on a separate device.
+/// Convert HDR on the UI device between paints.
 /// The bar must retain its alpha across all controls and Stop must stay opaque.
 #[test]
-fn light_mode_record_bar_keeps_blend_alpha_alongside_media_converter_and_encoder() {
+fn light_mode_record_bar_keeps_blend_alpha_alongside_media_converter() {
     let ui_graphics = GraphicsDevice::new().expect("UI GraphicsDevice");
     let renderer = Renderer::with_device(ui_graphics.device()).expect("hardware Renderer");
 
@@ -105,19 +83,6 @@ fn light_mode_record_bar_keeps_blend_alpha_alongside_media_converter_and_encoder
         D3D11_BIND_RENDER_TARGET.0 as u32,
     );
 
-    // Run VideoProcessorBlt + MF hardware H.264 encoder concurrently on an isolated
-    // GraphicsDevice (the fixed `helper.rs` architecture).
-    let clip = TempClip::new("isolated");
-    let clip_path = clip.0.clone();
-    let done = Arc::new(AtomicBool::new(false));
-    let done_bg = Arc::clone(&done);
-    let encoder_thread = std::thread::spawn(move || {
-        let rec_graphics = GraphicsDevice::new().expect("isolated recorder GraphicsDevice");
-        write_pattern_clip(&clip_path, Size { w: 320, h: 180 }, 30, 20, &rec_graphics)
-            .expect("write_pattern_clip on isolated device");
-        done_bg.store(true, Ordering::Release);
-    });
-
     let control_rect = |id: ControlId| {
         bar.controls
             .iter()
@@ -133,8 +98,7 @@ fn light_mode_record_bar_keeps_blend_alpha_alongside_media_converter_and_encoder
     let stop_rect = control_rect(ControlId::RecStop);
 
     let accent = [0xc0, 0x67, 0x00, 0xff]; // Light-mode #0067C0
-    let mut frame = 0u32;
-    while !done.load(Ordering::Acquire) || frame < 8 {
+    for frame in 0u32..8 {
         // Interleave `Converter::draw` directly on the shared UI device to verify
         // `ID3DDeviceContextState` prevents any blend-state leakage into Direct2D.
         hdr_to_sdr(&ui_graphics, &src_fp16, 80.0, &dst_bgra).expect("hdr_to_sdr");
@@ -201,12 +165,5 @@ fn light_mode_record_bar_keeps_blend_alpha_alongside_media_converter_and_encoder
             stop_min_a, 255,
             "frame {frame}: RecStop interior alpha punched through to {stop_min_a} (expected 255)"
         );
-
-        frame += 1;
-        if frame > 60 {
-            break;
-        }
     }
-
-    encoder_thread.join().expect("encoder thread");
 }

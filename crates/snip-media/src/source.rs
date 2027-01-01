@@ -114,32 +114,19 @@ fn rect_at(x: u32, y: u32, s: Size) -> Rect {
 /// Where content of size `content` goes in a frame of size `video`. Content that fits (an odd
 /// extra row or column is left out) stays pixel for pixel, centred; content larger than the
 /// frame is scaled down to the largest size that fits, keeping its shape, centred. Never
-/// scaled up. `None` for empty content.
-pub(crate) fn place(content: Size, video: Size) -> Option<Placement> {
-    if content.w == 0 || content.h == 0 || video.w == 0 || video.h == 0 {
-        return None;
-    }
+/// scaled up.
+pub(crate) fn place(content: Size, video: Size) -> Placement {
     if content.w <= video.w + 1 && content.h <= video.h + 1 {
         let s = Size {
             w: content.w.min(video.w),
             h: content.h.min(video.h),
         };
-        return Some(Placement {
+        return Placement {
             src: rect_at(0, 0, s),
             dst: rect_at((video.w - s.w) / 2, (video.h - s.h) / 2, s),
-        });
+        };
     }
-    let scale =
-        (f64::from(video.w) / f64::from(content.w)).min(f64::from(video.h) / f64::from(content.h));
-    let side = |c: u32, v: u32| ((f64::from(c) * scale).round() as u32).clamp(1, v);
-    let s = Size {
-        w: side(content.w, video.w),
-        h: side(content.h, video.h),
-    };
-    Some(Placement {
-        src: rect_at(0, 0, content),
-        dst: rect_at((video.w - s.w) / 2, (video.h - s.h) / 2, s),
-    })
+    fit_centered(rect_at(0, 0, content), video)
 }
 
 /// Where a zone of `monitor` (`crop`, monitor-relative pixels) goes in a video frame of
@@ -150,27 +137,13 @@ pub(crate) fn place(content: Size, video: Size) -> Option<Placement> {
 /// exclusive full-screen game or an Alt-Tab), the proportional region (or the whole frame
 /// when recording the full monitor) is fitted into `video` while preserving its aspect
 /// ratio (letterboxed or pillarboxed, scaled up or down to fill the constraining side).
-pub(crate) fn zone_placement(
-    monitor: Size,
-    crop: Rect,
-    shown: Size,
-    video: Size,
-) -> Option<Placement> {
-    if monitor.w == 0
-        || monitor.h == 0
-        || shown.w == 0
-        || shown.h == 0
-        || video.w == 0
-        || video.h == 0
-    {
-        return None;
-    }
+pub(crate) fn zone_placement(monitor: Size, crop: Rect, shown: Size, video: Size) -> Placement {
     let whole = rect_at(0, 0, shown);
     if shown == monitor && crop.intersect(&whole) == Some(crop) && crop.size() == video {
-        return Some(Placement {
+        return Placement {
             src: crop,
             dst: rect_at(0, 0, video),
-        });
+        };
     }
     // `even_size` trims at most 1 pixel from an odd monitor edge at open time.
     let full_monitor = crop.left == 0
@@ -198,6 +171,10 @@ pub(crate) fn zone_placement(
             bottom,
         }
     };
+    fit_centered(src, video)
+}
+
+fn fit_centered(src: Rect, video: Size) -> Placement {
     let src_size = src.size();
     let scale = (f64::from(video.w) / f64::from(src_size.w))
         .min(f64::from(video.h) / f64::from(src_size.h));
@@ -206,14 +183,14 @@ pub(crate) fn zone_placement(
         w: side(src_size.w, video.w),
         h: side(src_size.h, video.h),
     };
-    Some(Placement {
+    Placement {
         src,
         dst: rect_at(
             (video.w - dst_size.w) / 2,
             (video.h - dst_size.h) / 2,
             dst_size,
         ),
-    })
+    }
 }
 
 /// The video size a recording of `target` is made at: a zone's, made even, or for a window
@@ -1016,18 +993,15 @@ impl Source {
             w: (content.Width as u32).min(desc.Width),
             h: (content.Height as u32).min(desc.Height),
         };
+        if shown.w == 0 || shown.h == 0 {
+            return Ok(None);
+        }
         let full = rect_at(0, 0, self.video);
         let p = match &self.kind {
             Kind::Zone { monitor, crop, .. } => {
-                match zone_placement(monitor.size(), *crop, shown, self.video) {
-                    Some(p) => p,
-                    None => return Ok(None),
-                }
+                zone_placement(monitor.size(), *crop, shown, self.video)
             }
-            Kind::Window { .. } => match place(shown, self.video) {
-                Some(p) => p,
-                None => return Ok(None),
-            },
+            Kind::Window { .. } => place(shown, self.video),
         };
         // The texture's own format decides: a frame of the old format can arrive just after
         // the pool was remade.
@@ -1243,7 +1217,7 @@ mod tests {
         let frame = sz(800, 600);
         let full = r(0, 0, 800, 600);
         let check = |content, src, dst, scaled| {
-            let p = place(content, frame).unwrap_or_else(|| panic!("no placement for {content:?}"));
+            let p = place(content, frame);
             assert_eq!((p.src, p.dst), (src, dst), "{content:?}");
             assert_eq!(p.scaled(), scaled, "{content:?}");
         };
@@ -1273,7 +1247,7 @@ mod tests {
             (803, 599),
             (802, 602),
         ] {
-            let p = place(sz(w, h), sz(800, 600)).unwrap();
+            let p = place(sz(w, h), sz(800, 600));
             let d = p.dst;
             assert!(d.left >= 0 && d.top >= 0 && d.right <= 800 && d.bottom <= 600);
             assert!(!d.is_empty(), "{w}x{h}");
@@ -1283,8 +1257,6 @@ mod tests {
                 "{w}x{h}"
             );
         }
-        // Empty content is skipped.
-        assert_eq!(place(sz(0, 600), sz(800, 600)), None);
     }
 
     #[test]
@@ -1362,36 +1334,33 @@ mod tests {
         let video = sz(2560, 1440);
 
         // Steady state: 1:1 copy, unscaled.
-        let p = zone_placement(monitor, full_crop, monitor, video).unwrap();
+        let p = zone_placement(monitor, full_crop, monitor, video);
         assert_eq!((p.src, p.dst), (full_crop, full_crop));
         assert!(!p.scaled());
 
         // Stretched 4:3 FSE game (1280x960) on a 16:9 monitor: full frame, pillarboxed to full height.
-        let p = zone_placement(monitor, full_crop, sz(1280, 960), video).unwrap();
+        let p = zone_placement(monitor, full_crop, sz(1280, 960), video);
         assert_eq!(p.src, r(0, 0, 1280, 960));
         assert_eq!(p.dst, r(320, 0, 2240, 1440));
         assert!(p.scaled());
 
         // Same-aspect lower or higher resolution fills the locked video frame.
-        let p = zone_placement(monitor, full_crop, sz(1920, 1080), video).unwrap();
+        let p = zone_placement(monitor, full_crop, sz(1920, 1080), video);
         assert_eq!((p.src, p.dst), (r(0, 0, 1920, 1080), full_crop));
-        let p = zone_placement(monitor, full_crop, sz(3840, 2160), video).unwrap();
+        let p = zone_placement(monitor, full_crop, sz(3840, 2160), video);
         assert_eq!((p.src, p.dst), (r(0, 0, 3840, 2160), full_crop));
 
         // Partial zone: proportional crop across mode switch, letterboxed into locked zone video.
         let partial = r(640, 360, 1920, 1080);
         let partial_video = sz(1280, 720);
-        let p = zone_placement(monitor, partial, monitor, partial_video).unwrap();
+        let p = zone_placement(monitor, partial, monitor, partial_video);
         assert_eq!((p.src, p.dst), (partial, r(0, 0, 1280, 720)));
         assert!(!p.scaled());
 
-        let p = zone_placement(monitor, partial, sz(1280, 960), partial_video).unwrap();
+        let p = zone_placement(monitor, partial, sz(1280, 960), partial_video);
         assert_eq!(p.src, r(320, 240, 960, 720));
         assert_eq!(p.dst, r(160, 0, 1120, 720));
         assert!(p.scaled());
-
-        // Empty shown frame is skipped cleanly.
-        assert_eq!(zone_placement(monitor, full_crop, sz(0, 960), video), None);
     }
 
     #[test]

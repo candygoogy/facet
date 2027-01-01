@@ -9,7 +9,7 @@ default-filter = '''
 not (
     test(/^demo::gif::tests::/)
     | test(=renderer::with_device_recovers_with_video_support)
-    | test(=record_bar_blend::light_mode_record_bar_keeps_blend_alpha_alongside_media_converter_and_encoder)
+    | test(=record_bar_blend::light_mode_record_bar_keeps_blend_alpha_alongside_media_converter)
 )
 '''
 

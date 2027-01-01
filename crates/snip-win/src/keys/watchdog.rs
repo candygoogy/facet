@@ -106,11 +106,10 @@ impl Selftest {
         }
     }
 
-    /// The check 2 s after a key, from the hook's seen-counter and [`last_input`] now, which
-    /// has our own key in it: that is nobody's use.
-    fn check(&mut self, seen: u32, input: Option<u32>) -> Outcome {
+    /// Whether the hook missed our key. Record the input it caused so it does not count as use.
+    fn check(&mut self, seen: u32, input: Option<u32>) -> bool {
         self.input = input;
-        after_check(self.pending.take(), seen)
+        self.pending.take() == Some(seen)
     }
 
     /// The hook was installed just now: a key still out and the keys seen so far (`events`)
@@ -354,24 +353,6 @@ fn selftest_sent(events_sent: u32) -> bool {
     events_sent == 2
 }
 
-/// What the check after a self-test does.
-#[derive(Debug, PartialEq, Eq)]
-enum Outcome {
-    /// The hook saw the key, or none was out.
-    Ok,
-    /// The hook missed it: it is re-installed.
-    Reinstall,
-}
-
-/// The check after a self-test, from the hook's seen-counter before the key was sent
-/// (`seen_before`, `None` when none is out) and now (`seen_now`).
-fn after_check(seen_before: Option<u32>, seen_now: u32) -> Outcome {
-    match seen_before {
-        Some(before) if before == seen_now => Outcome::Reinstall,
-        _ => Outcome::Ok,
-    }
-}
-
 /// When Windows last had input, injected keys included, in its tick count.
 fn last_input() -> Option<u32> {
     let mut info = LASTINPUTINFO {
@@ -409,7 +390,7 @@ fn check_selftest(hwnd: HWND) {
     let _ = unsafe { KillTimer(Some(hwnd), TIMER_CHECK) };
     let missed = with_dog(|d| {
         let seen = d.shared.selftests_seen.load(Ordering::Acquire);
-        let missed = d.selftest.check(seen, last_input()) == Outcome::Reinstall;
+        let missed = d.selftest.check(seen, last_input());
         if missed {
             d.shared.missed.store(true, Ordering::Release);
         }
@@ -543,7 +524,7 @@ mod tests {
                 if due {
                     own = i * 30_000 + 16;
                     test.pending = Some(0);
-                    assert_eq!(test.check(1, Some(own)), Outcome::Ok);
+                    assert!(!test.check(1, Some(own)));
                 }
                 due
             })
@@ -601,11 +582,7 @@ mod tests {
         test.pending = Some(3);
         test.restart(0, Some(70_000));
         assert!(!test.due(0, Some(70_000)));
-        assert_eq!(
-            test.check(3, Some(70_000)),
-            Outcome::Ok,
-            "dropped by the re-install"
-        );
+        assert!(!test.check(3, Some(70_000)), "dropped by the re-install");
     }
 
     #[test]
@@ -618,7 +595,7 @@ mod tests {
         assert!(test.due(0, Some(90_000)), "another use can be tested");
         test.sent(4, 1);
         assert!(!test.due(0, Some(90_100)), "a live check is pending");
-        assert_eq!(test.check(4, Some(90_100)), Outcome::Reinstall);
+        assert!(test.check(4, Some(90_100)));
     }
 
     /// Windows failing to tell when it last had input is nobody's use, going or coming back.
@@ -678,18 +655,14 @@ mod tests {
         assert!(!selftest_sent(0));
         assert!(!selftest_sent(1));
         assert!(selftest_sent(2));
-        // Because `pending` stays `None` when SendInput is blocked, `after_check` does not
-        // ask for a reinstall.
-        assert_eq!(after_check(None, 0), Outcome::Ok);
     }
 
     #[test]
-    fn a_missed_selftest_reinstalls_the_hook_and_a_seen_one_does_not() {
-        assert_eq!(after_check(Some(7), 7), Outcome::Reinstall);
-        assert_eq!(after_check(Some(7), 8), Outcome::Ok);
-        // The counter wrapped around while the key was out: still seen.
-        assert_eq!(after_check(Some(u32::MAX), 0), Outcome::Ok);
-        // None out (a re-install dropped it): nothing to do.
-        assert_eq!(after_check(None, 7), Outcome::Ok);
+    fn a_wrapped_counter_still_means_the_hook_saw_the_key() {
+        let mut test = Selftest::default();
+        test.sent(u32::MAX, 1);
+        assert!(!test.check(0, Some(70_000)));
+        assert_eq!(test.pending, None);
+        assert_eq!(test.input, Some(70_000));
     }
 }

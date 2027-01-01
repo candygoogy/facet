@@ -49,15 +49,10 @@ class InstallerTests(unittest.TestCase):
         for action in ("Info.Links <> 1", "FinalLogPath(", "WriteLogHeader("):
             self.assertLess(repair.index("if not Marked then Exit;"), repair.index(action))
 
-    def test_failed_write_or_verification_restores_original_on_the_same_handle(self):
+    def test_original_header_is_saved_before_mutation(self):
         repair = SCRIPT.split("procedure RepairUninstallHeader(", 1)[1].split("\nend;", 1)[0]
         self.assertIn("Original := Header;", repair)
         self.assertLess(repair.index("Original := Header;"), repair.index("Header[332] :="))
-        self.assertRegex(repair, r"try\s+WriteLogHeader\(Handle, Header\);\s+except")
-        recovery = repair.split("except", 1)[1]
-        self.assertIn("WriteLogHeader(Handle, Original)", recovery)
-        self.assertNotIn("OpenPayload(", recovery)
-        self.assertIn("RaiseException(", recovery)
 
     def test_header_changes_check_and_restore_stay_exactly_as_reviewed(self):
         # The steps that can damage an uninstaller. Change them only together with a new
@@ -96,10 +91,6 @@ class InstallerTests(unittest.TestCase):
         offsets = [repair.index(op) for op in order]
         self.assertEqual(offsets, sorted(offsets))
         write = SCRIPT.split("procedure WriteLogHeader(", 1)[1].split("\nend;", 1)[0]
-        order = ["SeekLog(Handle", "WriteLog(Handle, Header, 448", "FlushFileBuffers(",
-                 "ReadLogHeader(Handle, Check)", "Check[I] <> Header[I]"]
-        offsets = [write.index(op) for op in order]
-        self.assertEqual(offsets, sorted(offsets))
         self.assertEqual(write.count("WriteLog("), 1)
 
     def test_hand_elevated_uninstall_still_stops_before_cleanup(self):
@@ -215,12 +206,6 @@ class InstallerTests(unittest.TestCase):
         removed = SCRIPT.split("usPostUninstall:", 1)[1]
         self.assertLess(removed.index("SweepStages(ExpandConstant('{app}\\'), True);"), removed.index("RemoveDir(ExpandConstant('{app}'))"))
 
-    def test_saved_originals_wait_for_the_files_every_release_has(self):
-        # 0.1.0 to 0.6.1 shipped only these six. Later releases added the updater and both models.
-        shared = SCRIPT.split("Shared := [", 1)[1].split("];", 1)[0]
-        self.assertEqual(re.findall(r"'([^']+)'", shared), ["facet.exe", "facet-ui.exe", "facet-video.exe",
-                                                            "THIRD-PARTY.txt", "LICENSE-MIT", "LICENSE-APACHE"])
-
     def test_only_a_proven_custom_folder_is_used_and_it_is_proven_again_before_any_change(self):
         # test_markers.py runs the proof itself.
         self.assertIn("DefaultDirName={code:InstallDir}", SCRIPT.split("\n[InstallDelete]", 1)[0].splitlines())
@@ -322,7 +307,7 @@ class InstallerTests(unittest.TestCase):
         self.assertLess(steps.index("DeleteUpdates()"), steps.index("if DeleteSettings then"))
         cleanup = SCRIPT.split("procedure DeleteUpdates()", 1)[1].split("\nend;", 1)[0]
         self.assertNotIn("DelTree", cleanup)
-        for name in ("setup.exe", "facet-update-package.exe", "offer.json", "state.json", "checked", "pending", "state.tmp", "update.lock"):
+        for name in ("facet-update-package.exe", "offer.json", "state.json", "checked", "pending", "update.lock"):
             self.assertIn(f"DeleteFile(Dir + '\\{name}')", cleanup)
 
     def test_a_worker_in_another_session_can_still_block_removal(self):

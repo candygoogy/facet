@@ -338,14 +338,7 @@ fn read_region(
             .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
             .map_err(err("Map"))?;
         let pitch = mapped.RowPitch as usize;
-        let row_bytes = size.w as usize * 4;
-        if pitch < row_bytes {
-            context.Unmap(staging, 0);
-            return Err(format!("mapped pitch {pitch} < row bytes {row_bytes}"));
-        }
-        let total = pitch
-            .checked_mul(size.h as usize)
-            .ok_or_else(|| "mapped buffer overflow".to_owned())?;
+        let total = pitch * size.h as usize;
         let src = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total);
         let bgra = copy_pitched_rows(src, size, pitch);
         context.Unmap(staging, 0);

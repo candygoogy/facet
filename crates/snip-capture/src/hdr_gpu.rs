@@ -503,9 +503,8 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    /// A hardware device as the renderer makes it (BGRA support, multithread protected), or
-    /// `None` without a hardware adapter.
-    fn hardware_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+    /// A multithread-protected device, using WARP if hardware creation fails.
+    fn test_device() -> (ID3D11Device, ID3D11DeviceContext) {
         let levels = [
             D3D_FEATURE_LEVEL_11_1,
             D3D_FEATURE_LEVEL_11_0,
@@ -514,7 +513,7 @@ mod tests {
         ];
         let (mut dev, mut ctx) = (None, None);
         // SAFETY: plain device creation; the out pointers are live locals.
-        unsafe {
+        let created = unsafe {
             D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
@@ -527,13 +526,16 @@ mod tests {
                 Some(&mut ctx),
             )
         }
-        .ok()?;
-        let (dev, ctx) = (dev?, ctx?);
+        .is_ok();
+        let (dev, ctx) = match (created, dev, ctx) {
+            (true, Some(dev), Some(ctx)) => (dev, ctx),
+            _ => crate::staging::tests::software_device(),
+        };
         if let Ok(mt) = ctx.cast::<ID3D11Multithread>() {
             // SAFETY: a plain setter on a live context.
             let _ = unsafe { mt.SetMultithreadProtected(true) };
         }
-        Some((dev, ctx))
+        (dev, ctx)
     }
 
     fn f32_to_half_bits(v: f32) -> u16 {
@@ -608,9 +610,7 @@ mod tests {
     #[test]
     fn gpu_hdr_to_sdr_matches_cpu_within_one_lsb() {
         let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some((dev, ctx)) = hardware_device() else {
-            return;
-        };
+        let (dev, ctx) = test_device();
         let gpu = Gpu {
             device: &dev,
             context: &ctx,
@@ -685,7 +685,7 @@ mod tests {
             (readable.as_ref().unwrap(), 400.0),
         ] {
             let out = convert_hdr_to_sdr(&gpu, src, w, h, nits, false, &mut None)
-                .expect("hardware HDR-to-SDR conversion should succeed");
+                .expect("HDR-to-SDR conversion should succeed");
             let got = read_bgra(&gpu, &out, w, h);
 
             let table = HalfToSrgb8::new(nits);
@@ -714,9 +714,7 @@ mod tests {
     #[test]
     fn conversion_keeps_the_callers_context_state() {
         let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some((dev, ctx)) = hardware_device() else {
-            return;
-        };
+        let (dev, ctx) = test_device();
         let gpu = Gpu {
             device: &dev,
             context: &ctx,
@@ -816,9 +814,7 @@ mod tests {
     #[test]
     fn worker_copies_hdr_and_the_owner_converts_it() {
         let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some((dev, ctx)) = hardware_device() else {
-            return;
-        };
+        let (dev, ctx) = test_device();
         let owner = Gpu {
             device: &dev,
             context: &ctx,
@@ -853,9 +849,7 @@ mod tests {
     #[test]
     fn convert_hdr_to_sdr_reuses_warm_target_texture_and_rejects_mismatched_one() {
         let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some((dev, ctx)) = hardware_device() else {
-            return;
-        };
+        let (dev, ctx) = test_device();
         let gpu = Gpu {
             device: &dev,
             context: &ctx,
@@ -912,9 +906,8 @@ mod tests {
     #[test]
     fn warm_makes_the_converter_on_the_device() {
         let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-        let (Some((first, _)), Some((second, _))) = (hardware_device(), hardware_device()) else {
-            return;
-        };
+        let (first, _) = test_device();
+        let (second, _) = test_device();
         let on = |dev: &ID3D11Device| {
             CONVERTER
                 .lock()

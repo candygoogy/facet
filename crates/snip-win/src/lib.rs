@@ -183,6 +183,21 @@ pub use tray::{Tray, TrayCommand, app_icon_bitmap, bgra_header, pale_icon_pixels
 pub use wheel_sink::{WheelMessages, WheelSink, wheel_delta};
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_QUERY_DESC, D3D11_QUERY_EVENT, ID3D11Device, ID3D11Query,
+};
+
+/// Creates an event query on `device`. A successful call can still return no query.
+pub fn event_query(device: &ID3D11Device) -> windows::core::Result<Option<ID3D11Query>> {
+    let desc = D3D11_QUERY_DESC {
+        Query: D3D11_QUERY_EVENT,
+        MiscFlags: 0,
+    };
+    let mut query = None;
+    // SAFETY: a plain call on a live device; `query` receives the new query.
+    unsafe { device.CreateQuery(&desc, Some(&mut query)) }?;
+    Ok(query)
+}
 
 /// Locks `m`, also when a thread panicked while holding it: the data here stays usable.
 pub(crate) fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {

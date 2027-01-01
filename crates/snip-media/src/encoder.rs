@@ -63,20 +63,6 @@ use crate::media_file;
 use crate::timeline::{TICKS_PER_SECOND, Ticks, bitrate_bps, frame_duration, nearest_frame};
 use crate::{GraphicsDevice, MediaError, SourceFrame};
 
-/// How frames are placed in time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrameTiming {
-    /// Each frame at its own media time, at most `fps` frames a second (a still screen costs
-    /// the encoder almost nothing).
-    Real,
-    /// Every frame slot filled, the last frame repeated into empty slots.
-    Fixed,
-}
-
-/// The frame timing every recording uses (whether a player needs
-/// `Fixed` is still open).
-pub const FRAME_TIMING: FrameTiming = FrameTiming::Real;
-
 /// Sound rate of the track and of [`VideoWriter::write_audio`]'s samples.
 pub const AUDIO_RATE: u32 = 48_000;
 /// Channels of the track (interleaved in `write_audio`).
@@ -1017,21 +1003,6 @@ impl Converter {
     }
 }
 
-/// The texture behind a GPU sample's first buffer.
-fn sample_texture(s: &IMFSample) -> Result<ID3D11Texture2D, MediaError> {
-    // SAFETY: the IID and out pointer match; `from_raw` takes the reference it returned.
-    unsafe {
-        let b: IMFDXGIBuffer = s
-            .GetBufferByIndex(0)
-            .and_then(|b| b.cast())
-            .map_err(mf("sample buffer"))?;
-        let mut p = std::ptr::null_mut();
-        b.GetResource(&ID3D11Texture2D::IID, &mut p)
-            .map_err(mf("IMFDXGIBuffer::GetResource"))?;
-        Ok(ID3D11Texture2D::from_raw(p))
-    }
-}
-
 /// A memory buffer of `len` bytes from `pool` that nothing else holds any more (the encoder
 /// let its sample go), or a new one, kept in `pool` while it has fewer than [`CPU_BUFFERS`].
 fn reusable_buffer(
@@ -1132,12 +1103,8 @@ pub struct VideoWriter {
     target: Target,
     converter: Converter,
     last_slot: Option<i64>,
-    /// `Real` timing: the last frame, written when the next one gives its duration.
+    /// The last frame, written when the next one gives its duration.
     pending: Option<(IMFSample, Ticks)>,
-    /// `Fixed` timing: the last frame, repeated into empty slots.
-    last: Option<IMFSample>,
-    /// `Fixed` timing: the slot of the last frame given to the encoder.
-    placed_slot: Option<i64>,
     video_end: Ticks,
     audio_end: Ticks,
     dropped_busy: u64,
@@ -1149,8 +1116,8 @@ pub struct VideoWriter {
     /// ([`reusable_buffer`]), so a 4K frame does not allocate 12 MB.
     cpu_buffers: Vec<IMFMediaBuffer>,
     /// Software encoder: the frame converted into a staging texture and not yet read back
-    /// (its staging index, media time and slot), and the staging texture the next one takes.
-    cpu_queued: Option<(usize, Ticks, i64)>,
+    /// (its staging index and media time), and the staging texture the next one takes.
+    cpu_queued: Option<(usize, Ticks)>,
     cpu_next: usize,
     /// Sound samples, reused once the writer lets them go ([`reusable_audio_sample`]).
     audio_samples: Vec<IMFSample>,
@@ -1213,8 +1180,6 @@ impl VideoWriter {
             converter,
             last_slot: None,
             pending: None,
-            last: None,
-            placed_slot: None,
             video_end: 0,
             audio_end: 0,
             dropped_busy: 0,
@@ -1332,7 +1297,7 @@ impl VideoWriter {
         if self.last_slot.is_some_and(|l| slot <= l) {
             return Ok(());
         }
-        if let Target::Cpu { .. } = self.target {
+        let Target::Gpu(alloc) = &self.target else {
             if in_encoder(&self.writer, self.video) >= CPU_QUEUE {
                 self.dropped_busy += 1;
                 return Ok(());
@@ -1340,45 +1305,30 @@ impl VideoWriter {
             // The previous frame is read back now, without waiting for the card: its
             // conversion was queued a frame ago. This one is read back with the next.
             let previous = self.read_back_queued()?;
-            self.queue_read_back(&frame.texture, media_time, slot)?;
+            self.queue_read_back(&frame.texture, media_time)?;
             self.last_slot = Some(slot);
-            if let Some((sample, t, s)) = previous {
-                self.place(sample, t, s)?;
+            if let Some((sample, t)) = previous {
+                self.place(sample, t)?;
             }
             return Ok(());
-        }
-        let Some(sample) = self.convert(&frame.texture)? else {
+        };
+        let Some((sample, dst)) = Self::gpu_sample_with_texture(alloc, &mut self.gpu_nv12_len)?
+        else {
             self.dropped_busy += 1;
             return Ok(());
         };
-        self.place(sample, media_time, slot)?;
+        self.converter.convert(&frame.texture, &dst)?;
+        drop(dst);
+        self.place(sample, media_time)?;
         self.last_slot = Some(slot);
         Ok(())
     }
 
-    /// Gives the encoder `sample`, the frame at `media_time` in `slot`.
-    fn place(&mut self, sample: IMFSample, media_time: Ticks, slot: i64) -> Result<(), MediaError> {
-        match FRAME_TIMING {
-            FrameTiming::Real => {
-                if let Some((p, pt)) = self.pending.take() {
-                    self.write_video(&p, pt, (media_time - pt).max(1))?;
-                }
-                self.pending = Some((sample, media_time));
-            }
-            FrameTiming::Fixed => {
-                let first = self.placed_slot.map_or(slot, |l| l + 1);
-                if let Some(last) = self.last.clone() {
-                    for s in first..slot {
-                        if let Some(r) = self.repeat(&last)? {
-                            self.write_slot(&r, s)?;
-                        }
-                    }
-                }
-                self.write_slot(&sample, slot)?;
-                self.last = Some(sample);
-            }
+    fn place(&mut self, sample: IMFSample, media_time: Ticks) -> Result<(), MediaError> {
+        if let Some((p, pt)) = self.pending.take() {
+            self.write_video(&p, pt, (media_time - pt).max(1))?;
         }
-        self.placed_slot = Some(slot);
+        self.pending = Some((sample, media_time));
         Ok(())
     }
 
@@ -1438,8 +1388,8 @@ impl VideoWriter {
     }
 
     fn finish_inner(&mut self, through: Ticks) -> Result<(), MediaError> {
-        if let Some((sample, t, s)) = self.read_back_queued()? {
-            self.place(sample, t, s)?;
+        if let Some((sample, t)) = self.read_back_queued()? {
+            self.place(sample, t)?;
         }
         if let Some((p, pt)) = self.pending.take() {
             self.write_video(&p, pt, final_sample_duration(self.fps, pt, through))?;
@@ -1478,13 +1428,6 @@ impl VideoWriter {
         self.video_samples += 1;
         self.video_end = self.video_end.max(time + duration);
         Ok(())
-    }
-
-    /// `Fixed` timing: writes `s` into frame slot `slot`.
-    fn write_slot(&mut self, s: &IMFSample, slot: i64) -> Result<(), MediaError> {
-        let at = |n: i64| n * TICKS_PER_SECOND / i64::from(self.fps);
-        let (t, next) = (at(slot), at(slot + 1));
-        self.write_video(s, t, next - t)
     }
 
     /// A fresh sample and its backing NV12 texture from the GPU pool; `None` at once if every
@@ -1526,30 +1469,12 @@ impl VideoWriter {
         Ok(Some((s, tex)))
     }
 
-    /// `src` as an NV12 sample for the encoder; `None` when the encoder has no room.
-    fn convert(&mut self, src: &ID3D11Texture2D) -> Result<Option<IMFSample>, MediaError> {
-        match &self.target {
-            Target::Gpu(alloc) => {
-                let Some((s, dst)) =
-                    VideoWriter::gpu_sample_with_texture(alloc, &mut self.gpu_nv12_len)?
-                else {
-                    return Ok(None);
-                };
-                self.converter.convert(src, &dst)?;
-                Ok(Some(s))
-            }
-            // The software path reads frames back a frame late ([`VideoWriter::write_frame`]).
-            Target::Cpu { .. } => Ok(None),
-        }
-    }
-
     /// Software encoder: converts `src` into the next staging texture, to be read back with
     /// the next frame (or at the finish).
     fn queue_read_back(
         &mut self,
         src: &ID3D11Texture2D,
         media_time: Ticks,
-        slot: i64,
     ) -> Result<(), MediaError> {
         let Target::Cpu { nv12, staging } = &self.target else {
             return Ok(());
@@ -1563,14 +1488,14 @@ impl VideoWriter {
             // Starts the card on it now rather than at the read-back.
             self.converter.ctx.Flush();
         }
-        self.cpu_queued = Some((i, media_time, slot));
+        self.cpu_queued = Some((i, media_time));
         self.cpu_next = 1 - i;
         Ok(())
     }
 
-    /// Software encoder: the queued frame read back as a sample, with its media time and slot.
-    fn read_back_queued(&mut self) -> Result<Option<(IMFSample, Ticks, i64)>, MediaError> {
-        let Some((i, media_time, slot)) = self.cpu_queued.take() else {
+    /// Software encoder: the queued frame read back as a sample, with its media time.
+    fn read_back_queued(&mut self) -> Result<Option<(IMFSample, Ticks)>, MediaError> {
+        let Some((i, media_time)) = self.cpu_queued.take() else {
             return Ok(None);
         };
         let Target::Cpu { staging, .. } = &self.target else {
@@ -1613,37 +1538,7 @@ impl VideoWriter {
             let buf = copied.map_err(mf("NV12 read-back"))?;
             let s = MFCreateSample().map_err(mf("MFCreateSample"))?;
             s.AddBuffer(&buf).map_err(mf("AddBuffer"))?;
-            Ok(Some((s, media_time, slot)))
-        }
-    }
-
-    /// `Fixed` timing: a copy of `last` for another slot; `None` when the encoder has no room.
-    fn repeat(&mut self, last: &IMFSample) -> Result<Option<IMFSample>, MediaError> {
-        match &self.target {
-            Target::Gpu(alloc) => {
-                let Some((s, dst)) =
-                    VideoWriter::gpu_sample_with_texture(alloc, &mut self.gpu_nv12_len)?
-                else {
-                    return Ok(None);
-                };
-                // SAFETY: both textures are NV12 at the video size.
-                unsafe {
-                    self.converter
-                        .ctx
-                        .CopyResource(&dst, &sample_texture(last)?);
-                }
-                Ok(Some(s))
-            }
-            Target::Cpu { .. } => {
-                // A memory buffer is never written again, so the repeat shares it.
-                // SAFETY: plain calls on live samples.
-                unsafe {
-                    let s = MFCreateSample().map_err(mf("MFCreateSample"))?;
-                    let b = last.GetBufferByIndex(0).map_err(mf("sample buffer"))?;
-                    s.AddBuffer(&b).map_err(mf("AddBuffer"))?;
-                    Ok(Some(s))
-                }
-            }
+            Ok(Some((s, media_time)))
         }
     }
 }

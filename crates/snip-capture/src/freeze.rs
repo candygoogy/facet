@@ -31,9 +31,9 @@ use windows::Win32::Devices::Display::{
 use windows::Win32::Foundation::{E_ACCESSDENIED, E_NOINTERFACE, POINT};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
-    D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC,
-    D3D11_QUERY_EVENT, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+    D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SUBRESOURCE_DATA,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION,
@@ -1032,7 +1032,6 @@ fn freeze_methods(
             monitor_name: screen.device,
             bounds,
             hdr,
-            drawn_here: true,
             pointer,
             methods: rest.to_vec(),
         };
@@ -1267,7 +1266,7 @@ fn freeze_methods(
             {
                 m.clean = pending;
             } else if let Ok((method, shot)) =
-                clean_shot(&gpu, &screen, m.bounds, m.hdr, true, rest, &mut cache)
+                clean_shot(&gpu, &screen, m.bounds, m.hdr, rest, &mut cache)
             {
                 m.texture = shot.texture;
                 m.method = method;
@@ -1899,14 +1898,12 @@ fn wait_for_capture_frame<T>(
     }
 }
 
-/// On the worker: the first of `methods` to deliver a picture of the monitor without the
-/// pointer (`drawn_here`: Windows drew a pointer on it when it was frozen).
+/// The first of `methods` to deliver a picture of the monitor without the pointer.
 pub(crate) fn clean_shot(
     gpu: &Gpu<'_>,
     screen: &Screen,
     bounds: Rect,
     hdr: bool,
-    drawn_here: bool,
     methods: &[Method],
     cache: &mut WgcCache,
 ) -> Result<(Method, Shot), CaptureError> {
@@ -1918,7 +1915,7 @@ pub(crate) fn clean_shot(
             Method::Duplication => Err(CaptureError::Unsupported),
         };
         match shot {
-            Ok(shot) if !holds_pointer(None, shot.cursor_drawn, drawn_here) => {
+            Ok(shot) if !shot.cursor_drawn => {
                 return Ok((method, shot));
             }
             Ok(_) => {}
@@ -2449,15 +2446,9 @@ impl Gpu<'_> {
 
     /// Waits until the graphics card has finished the work submitted so far.
     pub(crate) fn wait(&self) -> Result<(), CaptureError> {
-        let desc = D3D11_QUERY_DESC {
-            Query: D3D11_QUERY_EVENT,
-            MiscFlags: 0,
-        };
-        let mut query = None;
-        // SAFETY: `desc` is complete; `query` receives the new query.
-        unsafe { self.device.CreateQuery(&desc, Some(&mut query)) }
-            .map_err(|e| capture_error("CreateQuery", &e))?;
-        let query = query.ok_or(CaptureError::Unsupported)?;
+        let query = snip_win::event_query(self.device)
+            .map_err(|e| capture_error("CreateQuery", &e))?
+            .ok_or(CaptureError::Unsupported)?;
         // SAFETY: the query is on the same device as the context.
         unsafe {
             self.context.End(&query);

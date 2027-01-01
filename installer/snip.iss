@@ -1277,13 +1277,11 @@ begin
   Dir := UpdatesDir();
   if Dir = '' then
     Exit;
-  DeleteFile(Dir + '\setup.exe');
   DeleteFile(Dir + '\facet-update-package.exe');
   DeleteFile(Dir + '\offer.json');
   DeleteFile(Dir + '\state.json');
   DeleteFile(Dir + '\checked');
   DeleteFile(Dir + '\pending');
-  DeleteFile(Dir + '\state.tmp');
   DeleteFile(Dir + '\update.lock');
   RemoveDir(Dir);
 end;

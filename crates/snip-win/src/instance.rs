@@ -141,11 +141,7 @@ thread_local! {
 /// the old window closes.
 pub fn single_instance(name: &str, args: &[String]) -> Result<Launch, WinError> {
     let names = Names::of(name);
-    let data = encode(args);
-    let size = u32::try_from(data.len())
-        .ok()
-        .filter(|n| *n <= MAX_BYTES)
-        .ok_or(WinError::failed("single instance: arguments too long"))?;
+    let (data, size) = checked_args(args)?;
     let deadline = Instant::now() + FIND_TIMEOUT;
     loop {
         if let Some(mutex) = try_claim_mutex(names.claim())? {
@@ -284,10 +280,12 @@ pub fn forward_to_running(name: &str, args: &[String]) -> Result<bool, WinError>
         }
         names.class
     };
-    if instance_window(&class).is_none() {
+    let Some(hwnd) = instance_window(&class) else {
         return Ok(false);
-    }
-    forward(&class, args, Duration::ZERO).map(|()| true)
+    };
+    let (data, size) = checked_args(args)?;
+    send_to_window(hwnd, &data, size)?;
+    Ok(true)
 }
 
 /// How many message windows of one class are looked at before giving up.
@@ -545,26 +543,13 @@ fn receive(lp: LPARAM) -> bool {
     })
 }
 
-/// Sends `args` to the first copy's message window, looking for it for up to `find`.
-fn forward(class: &[u16], args: &[String], find: Duration) -> Result<(), WinError> {
+fn checked_args(args: &[String]) -> Result<(Vec<u8>, u32), WinError> {
     let data = encode(args);
     let size = u32::try_from(data.len())
         .ok()
         .filter(|n| *n <= MAX_BYTES)
         .ok_or(WinError::failed("single instance: arguments too long"))?;
-    let deadline = Instant::now() + find;
-    let hwnd = loop {
-        match instance_window(class) {
-            Some(h) => break h,
-            None if Instant::now() >= deadline => {
-                return Err(WinError::failed(
-                    "single instance: timed out waiting for the running copy",
-                ));
-            }
-            None => std::thread::sleep(Duration::from_millis(20)),
-        }
-    };
-    send_to_window(hwnd, &data, size)
+    Ok((data, size))
 }
 
 /// Delivers encoded `data` (`size` bytes) to `hwnd` via `WM_COPYDATA`.

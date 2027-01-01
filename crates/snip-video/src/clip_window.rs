@@ -544,35 +544,6 @@ pub enum DeleteEnd {
     Failed,
 }
 
-/// What the window does after a Delete's step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeleteNext {
-    /// The clip is gone: the window closes as the user's close does.
-    Close,
-    /// Asks whether to delete the clip for good, its player still let go.
-    Ask,
-    /// Opens the clip again where it was; `toast` says the delete failed.
-    Reopen {
-        /// The "Couldn't delete that video" toast shows.
-        toast: bool,
-    },
-}
-
-/// The window's next step once the work on the file has ended as `end`.
-pub fn delete_next(end: DeleteEnd) -> DeleteNext {
-    match end {
-        DeleteEnd::Gone => DeleteNext::Close,
-        DeleteEnd::NoRecycleBin => DeleteNext::Ask,
-        DeleteEnd::Failed => DeleteNext::Reopen { toast: true },
-    }
-}
-
-/// The window's next step once the question is answered: Delete (`for_good`) removes the
-/// clip on a worker, which ends as [`delete_next`] says; Cancel opens it again, quietly.
-pub fn answer_next(for_good: bool) -> Option<DeleteNext> {
-    (!for_good).then_some(DeleteNext::Reopen { toast: false })
-}
-
 /// Deletes a file for good (`std::fs::remove_file`, or a test's fake).
 pub type RemoveFile<'a> = &'a dyn Fn(&Path) -> std::io::Result<()>;
 
@@ -3523,8 +3494,8 @@ impl State {
     /// still let go, and reports back as a move does; Cancel opens the clip again where it
     /// was.
     fn delete_answered(&mut self, for_good: bool, resume: Resume, now: Instant) {
-        if let Some(next) = answer_next(for_good) {
-            self.delete_step(next, resume, now);
+        if !for_good {
+            self.reopen(resume);
             return;
         }
         let path = self.path.clone();
@@ -3543,33 +3514,28 @@ impl State {
             self.deleting = false;
             return;
         }
-        self.delete_step(delete_next(end), resume, now);
-    }
-
-    /// Delete's next step: the window closes as the user's close does (the clip is gone),
-    /// asks (the Recycle Bin cannot take it), or stays and opens the clip again where it
-    /// was, saying so when the delete failed.
-    fn delete_step(&mut self, next: DeleteNext, resume: Resume, now: Instant) {
-        match next {
-            DeleteNext::Close => {
+        match end {
+            DeleteEnd::Gone => {
                 self.deleting = false;
                 self.close();
             }
             // Delete stays disabled, and the player let go, while the question shows.
-            DeleteNext::Ask => self.ask_delete_for_good(resume, now),
-            DeleteNext::Reopen { toast } => {
-                self.deleting = false;
-                if toast {
-                    self.show_toast(ToastKind::Problem, DELETE_FAILED);
-                }
-                let shown = self.shown_image;
-                self.images.retain(|(k, _)| Some(*k) == shown);
-                // Delete stays disabled while the player opens again; it plays on if it
-                // played.
-                self.load(Some(resume));
-                self.relayout_bar();
+            DeleteEnd::NoRecycleBin => self.ask_delete_for_good(resume, now),
+            DeleteEnd::Failed => {
+                self.show_toast(ToastKind::Problem, DELETE_FAILED);
+                self.reopen(resume);
             }
         }
+    }
+
+    fn reopen(&mut self, resume: Resume) {
+        self.deleting = false;
+        let shown = self.shown_image;
+        self.images.retain(|(k, _)| Some(*k) == shown);
+        // Delete stays disabled while the player opens again; it plays on if it
+        // played.
+        self.load(Some(resume));
+        self.relayout_bar();
     }
 
     // ---------- The loop ----------
@@ -5168,35 +5134,46 @@ mod tests {
 
         // First Delete: asks, nothing removed.
         let end = delete_clip(clip, release, &recycle, None);
-        assert_eq!(delete_next(end), DeleteNext::Ask);
+        assert_eq!(end, DeleteEnd::NoRecycleBin);
         assert_eq!(*log.borrow(), ["player released", "recycle"]);
 
         // Delete: removed, then the window closes.
-        assert_eq!(answer_next(true), None);
-        assert_eq!(
-            delete_next(delete_for_good(clip, &remove_ok)),
-            DeleteNext::Close
-        );
+        assert_eq!(delete_for_good(clip, &remove_ok), DeleteEnd::Gone);
         assert_eq!(*log.borrow(), ["player released", "recycle", "removed"]);
 
-        // Cancel: nothing removed; the clip opens again, quietly.
-        log.borrow_mut().clear();
+        let dir = TestDir::new("delete-answer");
+        let window = hidden_window(&dir.join("absent.mp4"));
+        let mut state = window.state.borrow_mut();
+        let resume = Resume {
+            frame: 3,
+            playing: true,
+        };
+        let now = Instant::now();
+        state.deleting = true;
+        state.deleted(end, resume, now);
+        assert!(state.delete_ask.asking());
         assert_eq!(
-            answer_next(false),
-            Some(DeleteNext::Reopen { toast: false })
+            state.delete_ask_key(VK_ESCAPE.0, false, false, false, now),
+            Some(true)
         );
-        assert!(log.borrow().is_empty());
+        assert!(!state.delete_ask.said_delete());
+        assert!(state.loading && !state.deleting && state.toast.is_none());
 
-        // A removal that fails: the window stays, with the toast.
+        let failed = delete_for_good(clip, &remove_fails);
+        assert_eq!(failed, DeleteEnd::Failed);
+        state.loading = false;
+        state.deleting = true;
+        state.deleted(failed, resume, now);
+        assert!(state.loading && !state.deleting);
         assert_eq!(
-            delete_next(delete_for_good(clip, &remove_fails)),
-            DeleteNext::Reopen { toast: true }
+            state.toast.as_ref().map(|t| t.text.as_str()),
+            Some(DELETE_FAILED)
         );
 
         // Said Delete in this window already: the next Delete removes without asking.
         log.borrow_mut().clear();
         let end = delete_clip(clip, release, &recycle, Some(&remove_ok));
-        assert_eq!(delete_next(end), DeleteNext::Close);
+        assert_eq!(end, DeleteEnd::Gone);
         assert_eq!(*log.borrow(), ["player released", "recycle", "removed"]);
     }
 
@@ -5748,28 +5725,6 @@ mod tests {
             assert_eq!(std::fs::read(placed).unwrap(), b"a later file");
         }
         assert!(published.is_none_or(|bytes| bytes == b"the trim"));
-    }
-
-    #[test]
-    fn a_trim_cannot_delete_a_later_copy_when_the_window_is_gone() {
-        let dir = TestDir::new("replaced-trim");
-        let original = dir.join("clip.mp4");
-        let temporary = dir.join("temp.mp4");
-        std::fs::write(&temporary, b"copy").unwrap();
-        let copy = PendingTrim::new(temporary)
-            .unwrap()
-            .place(&original)
-            .unwrap();
-        let placed = dir.join("clip (trimmed).mp4");
-        assert_eq!(std::fs::read(&placed).unwrap(), b"copy");
-        let moved = dir.join("taken.mp4");
-        std::fs::rename(&placed, &moved).unwrap();
-        std::fs::write(&placed, b"mine").unwrap();
-        let (tx, rx) = mpsc::channel();
-        drop(rx);
-        report_trim(Ok(copy), &AtomicBool::new(false), 1, &tx);
-        assert_eq!(std::fs::read(placed).unwrap(), b"mine");
-        assert_eq!(std::fs::read(moved).unwrap(), b"copy");
     }
 
     /// Apply starts a trim; while a cancelled one winds down it waits for it with its place

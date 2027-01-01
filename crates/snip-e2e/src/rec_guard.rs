@@ -5,7 +5,7 @@
 //! every path, an error or a panic included.
 //!
 //! - [`Recording`] owns the pattern from just before a recording is asked for. Dropped while
-//!   still armed (an error return, a panic unwinding), it asks the helper to throw the
+//!   still holding the pattern (on error or panic), it asks the helper to throw the
 //!   recording away, ends the test's own helper process and only then lets the pattern go.
 //!   When the helper cannot be confirmed ended, the pattern stays on the screen.
 //! - [`watch`] stands in for every wait while a recording runs: it looks at the pattern every
@@ -83,7 +83,6 @@ pub const HALTED: &str = "a test pattern was left on the screen because the test
 pub struct Recording<H: Helper, P> {
     helper: H,
     pattern: Option<P>,
-    armed: bool,
     halt: Halt,
 }
 
@@ -94,7 +93,6 @@ impl<H: Helper, P> Recording<H, P> {
         Recording {
             helper,
             pattern: Some(pattern),
-            armed: true,
             halt,
         }
     }
@@ -104,7 +102,6 @@ impl<H: Helper, P> Recording<H, P> {
     /// too, and the pattern handed back. Errs, leaving the pattern on the screen, when the helper cannot be confirmed
     /// ended.
     pub fn finish(mut self) -> Result<P, String> {
-        self.armed = false;
         self.helper.settle();
         if self.helper.end() {
             self.pattern
@@ -120,7 +117,6 @@ impl<H: Helper, P> Recording<H, P> {
     /// for the next step (`cargo xtask demo`'s clip take): the pattern is handed back and
     /// the helper left running. Only once the clip is saved: nothing records then.
     pub fn saved(mut self) -> P {
-        self.armed = false;
         match self.pattern.take() {
             Some(p) => p,
             // `new` always holds a pattern and only `finish`, `saved` and `drop` take it,
@@ -144,13 +140,12 @@ impl<H: Helper, P> Recording<H, P> {
 const NOT_ENDED: &str = "the test's facet-video.exe could not be confirmed ended";
 
 impl<H: Helper, P> Drop for Recording<H, P> {
-    /// Still armed: `Discard`, then the helper ended, then the pattern dropped; the pattern
-    /// stays when the helper is not confirmed ended.
+    /// While holding the pattern, send `Discard` and end the helper. Drop the pattern
+    /// only once the helper has stopped.
     fn drop(&mut self) {
-        if !self.armed {
+        if self.pattern.is_none() {
             return;
         }
-        self.armed = false;
         self.helper.discard();
         if self.helper.end() {
             drop(self.pattern.take());

@@ -23,7 +23,7 @@ use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use snip_geometry::{Point, Rect};
 use tracing::{info, warn};
@@ -55,9 +55,6 @@ const MAX_CANDIDATES: usize = 64;
 /// Posted by the hook thread to itself: the mouse hook is installed or removed as the
 /// banner now is (from the hook's callback, which must not remove its own hook).
 const WM_SYNC: u32 = WM_APP + 1;
-/// Timings kept per event kind for the median; past them only the count and the maximum.
-const MOVE_SAMPLES: usize = 16_384;
-const BUTTON_SAMPLES: usize = 512;
 
 /// Another program's notification banner on screen, as [`find_banner`] found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,8 +205,6 @@ impl BannerClick {
             shared: Arc::clone(&shared),
             mouse: None,
             thread_id: 0,
-            moves: Timings::new(MOVE_SAMPLES),
-            buttons: Timings::new(BUTTON_SAMPLES),
             fed_presses: 0,
             installed_at: None,
         };
@@ -243,53 +238,6 @@ impl Drop for BannerClick {
     }
 }
 
-/// How long the hook's callback took, per event.
-struct Timings {
-    count: u64,
-    max: Duration,
-    /// Nanoseconds, up to the capacity reserved at the start (the callback never allocates).
-    samples: Vec<u32>,
-}
-
-impl Timings {
-    fn new(capacity: usize) -> Self {
-        Timings {
-            count: 0,
-            max: Duration::ZERO,
-            samples: Vec::with_capacity(capacity),
-        }
-    }
-
-    fn add(&mut self, d: Duration) {
-        self.count += 1;
-        self.max = self.max.max(d);
-        if self.samples.len() < self.samples.capacity() {
-            self.samples
-                .push(u32::try_from(d.as_nanos()).unwrap_or(u32::MAX));
-        }
-    }
-
-    /// The median, in microseconds; 0 with no event.
-    fn p50_us(&mut self) -> f64 {
-        if self.samples.is_empty() {
-            return 0.0;
-        }
-        let mid = self.samples.len() / 2;
-        let (_, m, _) = self.samples.select_nth_unstable(mid);
-        f64::from(*m) / 1000.0
-    }
-
-    fn max_us(&self) -> f64 {
-        self.max.as_secs_f64() * 1e6
-    }
-
-    fn clear(&mut self) {
-        self.count = 0;
-        self.max = Duration::ZERO;
-        self.samples.clear();
-    }
-}
-
 /// The hook thread's state.
 struct Run {
     gate: Gate,
@@ -302,8 +250,6 @@ struct Run {
     /// The mouse hook's handle, while it is in.
     mouse: Option<isize>,
     thread_id: u32,
-    moves: Timings,
-    buttons: Timings,
     fed_presses: u32,
     installed_at: Option<Instant>,
 }
@@ -338,28 +284,17 @@ impl Run {
         }
     }
 
-    /// One line per installed hook: how long it was in and what its callback cost.
     fn log_removed(&mut self, why: &str) {
         let secs = self
             .installed_at
             .take()
             .map_or(0.0, |t| t.elapsed().as_secs_f64());
-        let move_p50 = self.moves.p50_us();
-        let button_p50 = self.buttons.p50_us();
         info!(
             why,
             secs = format!("{secs:.2}"),
             presses_fed = self.fed_presses,
-            moves = self.moves.count,
-            move_p50_us = format!("{move_p50:.2}"),
-            move_max_us = format!("{:.2}", self.moves.max_us()),
-            buttons = self.buttons.count,
-            button_p50_us = format!("{button_p50:.2}"),
-            button_max_us = format!("{:.2}", self.buttons.max_us()),
             "banner click: mouse hook removed"
         );
-        self.moves.clear();
-        self.buttons.clear();
         self.fed_presses = 0;
     }
 
@@ -554,10 +489,8 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
     unsafe { CallNextHookEx(None, code, wp, lp) }
 }
 
-/// One mouse event through the gate; true to swallow it. A move with no fed press reads
-/// the clock twice and returns: no call into Windows.
+/// One mouse event through the gate. Returns true to swallow it.
 fn decide(msg: u32, m: &MSLLHOOKSTRUCT) -> bool {
-    let started = Instant::now();
     RUN.with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else {
             return false;
@@ -571,7 +504,7 @@ fn decide(msg: u32, m: &MSLLHOOKSTRUCT) -> bool {
             WM_LBUTTONUP => MouseEv::LeftUp,
             _ => MouseEv::Other,
         };
-        let swallow = if ev == MouseEv::Move && !run.gate.fed() {
+        if ev == MouseEv::Move && !run.gate.fed() {
             false
         } else {
             run.on_mouse(
@@ -581,14 +514,7 @@ fn decide(msg: u32, m: &MSLLHOOKSTRUCT) -> bool {
                     y: m.pt.y,
                 },
             )
-        };
-        let took = started.elapsed();
-        if ev == MouseEv::Move {
-            run.moves.add(took);
-        } else {
-            run.buttons.add(took);
         }
-        swallow
     })
 }
 

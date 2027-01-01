@@ -664,7 +664,6 @@ impl ControlBar {
     /// [`BAR`], with Pause disabled until the count ends ([`ControlBar::show`] at time 0
     /// starts the clock).
     pub fn enter_counting(&mut self, now: Instant) {
-        self.cancel_morph_reveal(false);
         self.since = now;
         self.changed = false;
         self.counting = true;
@@ -692,16 +691,6 @@ impl ControlBar {
     }
 
     fn enter_primed(&mut self, counting: bool, delay: Duration, fade: bool, now: Instant) {
-        if self.away {
-            self.cancel_morph_reveal(true);
-            self.since = now;
-            self.changed = false;
-            self.counting = counting;
-            self.presence = Presence::shown_at_once(BAR, self.animate);
-            self.layout(now);
-            self.stale = true;
-            return;
-        }
         self.since = now;
         self.changed = false;
         self.counting = counting;
@@ -715,14 +704,13 @@ impl ControlBar {
         self.stale = true;
     }
 
-    /// Clears any pending morph reveal, restoring click-through and optionally hiding a
-    /// pre-warmed window that has not become visible yet.
-    fn cancel_morph_reveal(&mut self, hide_if_unrevealed: bool) {
+    /// Restores click handling and hides the pre-warmed window if it has yet to appear.
+    fn cancel_morph_reveal(&mut self) {
         if let Some(state) = self.morph_reveal.take()
             && matches!(state, MorphReveal::Waiting { .. })
         {
             transient::set_click_through(self.hwnd(), false);
-            if hide_if_unrevealed && self.shown && !self.presence.shown() {
+            if self.shown && !self.presence.shown() {
                 self.front().host.hide();
                 self.shown = false;
                 self.placed.alpha = 0;
@@ -816,7 +804,7 @@ impl ControlBar {
     }
 
     fn leave_with_focus(&mut self, now: Instant, give_focus_back: bool) {
-        self.cancel_morph_reveal(true);
+        self.cancel_morph_reveal();
         self.presence.set(false, now);
         self.tip_presence.set(false, now);
         self.pressed = None;
@@ -850,7 +838,7 @@ impl ControlBar {
             let was_waiting =
                 away && matches!(self.morph_reveal, Some(MorphReveal::Waiting { .. }));
             if away {
-                self.cancel_morph_reveal(true);
+                self.cancel_morph_reveal();
             }
             self.stale = true;
             if was_waiting {
@@ -1639,9 +1627,10 @@ impl ControlBar {
     /// visible swap chain is still busy, preventing blocking `Present(1, 0)` stalls on
     /// multi-window ticks. Returns `Ok(false)` when deferred (with `self.stale = true`).
     fn paint(&mut self, now: Instant, since_ms: u64) -> Result<bool, WinError> {
-        let front = self.swap.front();
-        let hwnd = self.wins[front].host.hwnd();
-        let Some(target) = self.wins[front].host.target_mut() else {
+        let front = &mut self.wins[self.swap.front()];
+        let hwnd = front.host.hwnd();
+        let surface = front.surface;
+        let Some(target) = front.host.target_mut() else {
             self.broken = true;
             return Ok(true);
         };
@@ -1664,17 +1653,13 @@ impl ControlBar {
             word_from: self.word_from,
             dark: self.dark,
             accent: self.accent,
-            surface: self.front().surface,
+            surface,
             focus: self.focus,
             motion: &motion,
             // Nothing pulses before the recording begins.
             animate: self.animate && !self.counting,
             mic_level: self.meter.reach(now, self.animate),
             dot_layer: false,
-        };
-        let Some(target) = self.wins[front].host.target_mut() else {
-            self.broken = true;
-            return Ok(true);
         };
         if self.dot_layer {
             // The dot in its layer first: shown from this commit, at worst a compositor frame

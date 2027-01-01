@@ -31,9 +31,9 @@ use crate::audio::WinEvent;
 use snip_geometry::Size;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
-    D3D11_RESOURCE_MISC_SHARED, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Query, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11Query,
+    ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
@@ -638,7 +638,6 @@ struct Worker {
     engine: Engine,
     ex: IMFMediaEngineEx,
     context: ID3D11DeviceContext,
-    shared_textures: bool,
     fence: Option<ID3D11Query>,
     rx: Receiver<Msg>,
     wake: Arc<WinEvent>,
@@ -726,15 +725,11 @@ impl Worker {
         let context = unsafe { job.device.GetImmediateContext() }
             .map_err(|e| dev_err("GetImmediateContext(player)", &e))?;
         let fence = if job.shared_textures {
-            let desc = D3D11_QUERY_DESC {
-                Query: D3D11_QUERY_EVENT,
-                MiscFlags: 0,
-            };
-            let mut q = None;
-            // SAFETY: `job.device` is live and `desc`/`q` are valid for the call.
-            unsafe { job.device.CreateQuery(&desc, Some(&mut q)) }
-                .ok()
-                .and(q)
+            Some(
+                snip_win::event_query(&job.device)
+                    .map_err(|e| dev_err("CreateQuery(player)", &e))?
+                    .ok_or(MediaError::Unsupported("no event query"))?,
+            )
         } else {
             None
         };
@@ -761,7 +756,6 @@ impl Worker {
             engine,
             ex,
             context,
-            shared_textures: job.shared_textures,
             fence,
             rx: job.rx,
             wake,
@@ -1376,52 +1370,47 @@ impl Worker {
             self.fail(format!("IMFMediaEngine::TransferVideoFrame: {e}"));
             return;
         }
-        if self.shared_textures {
-            // Wait on a GPU event query on the worker thread so `TransferVideoFrame`'s
-            // writes to the shared surface have retired before the UI device samples it.
-            // Spin briefly first for instant transfers, then back off onto the high-res
-            // waitable timer (250 us) instead of busy-spinning a CPU core.
-            if let Some(fence) = &self.fence {
-                // SAFETY: `fence` is a live `D3D11_QUERY_EVENT` on `self.context`'s device,
-                // `done` is a valid 4-byte `BOOL` out buffer for `GetData`, and `self.timer.0`
-                // is a live waitable timer handle.
-                unsafe {
-                    self.context.End(fence);
-                    self.context.Flush();
-                    let mut done = 0i32;
-                    let mut spins = 0u32;
-                    let mut deadline: Option<Instant> = None;
-                    while self
-                        .context
-                        .GetData(
-                            fence,
-                            Some((&raw mut done).cast()),
-                            std::mem::size_of::<i32>() as u32,
-                            0,
-                        )
-                        .is_ok()
-                        && done == 0
-                    {
-                        spins += 1;
-                        if spins <= 16 {
-                            std::hint::spin_loop();
-                            continue;
-                        }
-                        let limit = *deadline.get_or_insert_with(|| Instant::now() + COPY_LIMIT);
-                        if Instant::now() >= limit {
-                            break;
-                        }
-                        let due = -2_500i64; // 250 us in 100 ns units
-                        if SetWaitableTimer(self.timer.0, &due, 0, None, None, false).is_ok() {
-                            let _ = WaitForSingleObject(self.timer.0, 1);
-                        } else {
-                            std::thread::yield_now();
-                        }
+        // Wait on a GPU event query on the worker thread so `TransferVideoFrame`'s
+        // writes to the shared surface have retired before the UI device samples it.
+        // Spin briefly first for instant transfers, then back off onto the high-res
+        // waitable timer (250 us) instead of busy-spinning a CPU core.
+        if let Some(fence) = &self.fence {
+            // SAFETY: `fence` is a live `D3D11_QUERY_EVENT` on `self.context`'s device,
+            // `done` is a valid 4-byte `BOOL` out buffer for `GetData`, and `self.timer.0`
+            // is a live waitable timer handle.
+            unsafe {
+                self.context.End(fence);
+                self.context.Flush();
+                let mut done = 0i32;
+                let mut spins = 0u32;
+                let mut deadline: Option<Instant> = None;
+                while self
+                    .context
+                    .GetData(
+                        fence,
+                        Some((&raw mut done).cast()),
+                        std::mem::size_of::<i32>() as u32,
+                        0,
+                    )
+                    .is_ok()
+                    && done == 0
+                {
+                    spins += 1;
+                    if spins <= 16 {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    let limit = *deadline.get_or_insert_with(|| Instant::now() + COPY_LIMIT);
+                    if Instant::now() >= limit {
+                        break;
+                    }
+                    let due = -2_500i64; // 250 us in 100 ns units
+                    if SetWaitableTimer(self.timer.0, &due, 0, None, None, false).is_ok() {
+                        let _ = WaitForSingleObject(self.timer.0, 1);
+                    } else {
+                        std::thread::yield_now();
                     }
                 }
-            } else {
-                // SAFETY: plain call on the worker's live immediate context.
-                unsafe { self.context.Flush() };
             }
         }
         self.shown = frame;
@@ -1514,7 +1503,7 @@ fn textures(
     size: Size,
     shared: bool,
 ) -> Result<[ID3D11Texture2D; SLOTS], MediaError> {
-    let mut desc = D3D11_TEXTURE2D_DESC {
+    let desc = D3D11_TEXTURE2D_DESC {
         Width: size.w,
         Height: size.h,
         MipLevels: 1,
@@ -1533,20 +1522,7 @@ fn textures(
             0
         },
     };
-    let mut make = || {
-        let mut t = None;
-        // SAFETY: `desc` is a valid description; the out pointer is valid for the call.
-        let r = unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) };
-        if r.is_err() && desc.MiscFlags != 0 {
-            desc.MiscFlags = 0;
-            // SAFETY: same live device and valid description without shared flag.
-            unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }
-                .map_err(|e| dev_err("CreateTexture2D(player)", &e))?;
-        } else {
-            r.map_err(|e| dev_err("CreateTexture2D(player)", &e))?;
-        }
-        t.ok_or(MediaError::Unsupported("no texture"))
-    };
+    let make = || crate::recorder::texture_like(device, &desc);
     Ok([make()?, make()?, make()?])
 }
 

@@ -33,10 +33,7 @@ pub use device::{
     GraphicsDevice, MediaDevice, MediaError, SourceFrame, give_back_idle_media_memory,
     media_device, warm_encoder, warm_encoder_for,
 };
-pub use encoder::{
-    AUDIO_CHANNELS, AUDIO_RATE, EncoderKind, FRAME_TIMING, FrameTiming, VideoWriter,
-    release_warm_encoder,
-};
+pub use encoder::{AUDIO_CHANNELS, AUDIO_RATE, EncoderKind, VideoWriter, release_warm_encoder};
 #[doc(hidden)]
 pub use finish::{FinishStep, TableSample, TableTrack, finish_in_place_until, plain_tables};
 pub use gif_export::{
