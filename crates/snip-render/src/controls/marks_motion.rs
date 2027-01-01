@@ -1466,77 +1466,74 @@ mod tests {
     }
 
     #[test]
-    fn the_spring_moves_monotonically_never_overshoots_and_seats() {
+    fn retargeted_spring_turns_immediately_and_seats_without_overshooting() {
+        use proptest::prelude::*;
         let now = Instant::now();
-        let mut s = Spring::new(table::SPRING_PER_S, r(0.0, 0.0, 400.0, 300.0), now);
-        let to = r(900.0, 500.0, 1300.0, 700.0);
-        s.retarget(to, now);
-        let mut last = s.at(now);
-        let mut seated_at = None;
-        for n in 1..240u32 {
-            let at = s.at(now + FRAME * n);
-            // Every edge moves towards its target, never past it.
-            for (a, b, goal) in [
-                (last.left, at.left, to.left),
-                (last.top, at.top, to.top),
-                (last.right, at.right, to.right),
-                (last.bottom, at.bottom, to.bottom),
-            ] {
-                assert!(b >= a && b <= goal, "frame {n}: {a} to {b}, target {goal}");
-            }
-            if seated_at.is_none() && s.seated(now + FRAME * n) {
-                seated_at = Some(n);
-                assert_eq!(at, to);
-            }
-            last = at;
-        }
-        // Seated within 12 / ω (100 ms at 120, 200 ms at 60), and it stays there.
-        let n = seated_at.unwrap_or(u32::MAX);
-        let most = Duration::from_secs_f32(12.0 / table::SPRING_PER_S);
-        assert!(FRAME * n <= most, "seated after {n} refreshes");
-        assert_eq!(s.at(now + Duration::from_secs(1)), to);
-    }
-
-    #[test]
-    fn a_turn_in_flight_keeps_its_speed_and_still_never_overshoots() {
-        let now = Instant::now();
-        let mut s = Spring::new(table::SPRING_PER_S, r(0.0, 0.0, 100.0, 100.0), now);
-        s.retarget(r(500.0, 0.0, 600.0, 100.0), now);
-        // 1.5 / ω in, the left edge is past 200 at any ω (about 305): the turn is back.
         let w = table::SPRING_PER_S;
-        let turn = now + Duration::from_secs_f32(1.5 / w);
-        let before = s.edges_at(turn)[0];
-        assert!(before.0 > 200.0 && before.1 > 0.0, "{before:?}");
-        // Back the other way: from where it is, with the speed it had capped.
-        s.retarget(r(200.0, 0.0, 300.0, 100.0), turn);
-        assert_eq!(s.edges_at(turn)[0].0, before.0);
-        let mut last = before.0;
-        for n in 1..400u32 {
-            let t = FRAME * n;
-            let x = s.at(turn + t).left;
-            assert!(x >= 200.0 - 1e-3, "passed its target: {x}");
-            // It carries on its way for a moment, then only comes back.
-            if t.as_secs_f32() * w > 1.0 {
-                assert!(x <= last + 1e-3, "frame {n}: went back up to {x}");
+        let limit = Duration::from_secs_f32(12. / w);
+        let check = |s: &mut Spring, to: RectF, at: Instant| {
+            s.retarget(to, at);
+            let mut last = edges(s.at(at));
+            let side = (s.edges_at(at)[0].0 - to.left).signum();
+            for n in 1..400u32 {
+                let t = at + FRAME * n;
+                let next = edges(s.at(t));
+                let raw = s.edges_at(t)[0].0;
+                let goal = to.left;
+                assert!((raw - goal) * side >= -1e-3, "frame {n}: {raw} past {goal}");
+                for ((a, b), goal) in last.into_iter().zip(next).zip(edges(to)) {
+                    assert!(
+                        (a.min(goal)..=a.max(goal)).contains(&b),
+                        "frame {n}: {a} to {b}, target {goal}"
+                    );
+                }
+                if FRAME * n >= limit {
+                    assert!(s.seated(t), "{to:?} frame {n}");
+                    assert_eq!(next, edges(to));
+                }
+                last = next;
             }
-            last = x;
+        };
+        let mut s = Spring::new(w, r(0., 0., 400., 300.), now);
+        let to = r(900., 500., 1300., 700.);
+        check(&mut s, to, now);
+        assert!(s.seated(now + FRAME * (limit.as_nanos() / FRAME.as_nanos()) as u32));
+        assert_eq!(s.at(now + Duration::from_secs(1)), to);
+        let card = |x| r(x, 0., x + 100., 100.);
+        for (x, delay, min) in [
+            (500., Duration::from_secs_f32(1.5 / w), 200.),
+            (1000., Duration::from_millis(25), 300.),
+        ] {
+            let mut s = Spring::new(w, card(0.), now);
+            s.retarget(card(x), now);
+            let turn = now + delay;
+            let (before, speed) = s.edges_at(turn)[0];
+            assert!(before > min && speed > 0., "{x}: {before} {speed}");
+            check(&mut s, card(200.), turn);
+            assert_eq!(s.edges_at(turn)[0].0, before, "turn from {x}");
+            let next = s.at(turn + FRAME).left;
+            assert!(next >= 200. && next < before, "turn from {x}: {next}");
+            if x == 1000. {
+                assert!(next < before - 10., "{before} to {next}");
+            }
         }
-        // Whenever it turns, from any place and speed, no edge crosses its target.
-        let mut s = Spring::new(w, r(0.0, 0.0, 100.0, 100.0), now);
-        let targets = [700.0, 50.0, 400.0, 380.0, -200.0, 0.0];
+        let mut s = Spring::new(w, card(0.), now);
         let mut at = now;
-        for (k, goal) in targets.into_iter().enumerate() {
-            s.retarget(r(goal, 0.0, goal + 100.0, 100.0), at);
-            let side = (s.edges_at(at)[0].0 - goal).signum();
-            for n in 1..200u32 {
-                let x = s.edges_at(at + FRAME * n)[0].0;
-                assert!(
-                    (x - goal) * side >= -1e-3,
-                    "turn {k}, frame {n}: {x} past {goal}"
-                );
-            }
+        for (k, x) in [700., 50., 400., 380., -200., 0.].into_iter().enumerate() {
+            check(&mut s, card(x), at);
             at += FRAME * (2 + 3 * k as u32);
         }
+        proptest!(ProptestConfig::with_cases(48), |(
+            turns in prop::collection::vec((-1000i32..1000, -600i32..600, 1u32..40), 1..7)
+        )| {
+            let mut s = Spring::new(w, card(0.), now);
+            let mut at = now;
+            for (x, y, frames) in turns {
+                let (x, y) = (x as f32, y as f32);
+                check(&mut s, r(x, y, x + 100., y + 100.), at);
+                at += FRAME * frames;
+            }
+        });
     }
 
     /// The crop's marks grow and fade in as a selected rectangle's handles, the dim on
@@ -1759,22 +1756,6 @@ mod tests {
                 assert!(!a.running(at), "{d} px, phase {phase}: still running");
             }
         }
-    }
-
-    #[test]
-    fn a_mid_flight_reversal_turns_towards_the_new_target_immediately() {
-        let now = Instant::now();
-        let mut s = Spring::new(table::SPRING_PER_S, r(0.0, 0.0, 100.0, 100.0), now);
-        s.retarget(r(1000.0, 0.0, 1100.0, 100.0), now);
-        let turn = now + Duration::from_millis(25);
-        let at_turn = s.edges_at(turn)[0].0;
-        assert!(at_turn > 300.0, "moving right before reversal: {at_turn}");
-        s.retarget(r(200.0, 0.0, 300.0, 100.0), turn);
-        let next = s.at(turn + FRAME).left;
-        assert!(
-            next < at_turn - 10.0 && next >= 200.0,
-            "first frame after reversal must move immediately toward 200 (at_turn={at_turn}, next={next})"
-        );
     }
 
     #[test]

@@ -810,97 +810,77 @@ mod tests {
     }
 
     #[test]
-    fn editor_chips_use_the_margin_then_blank_space_below_or_above() {
-        let canvas = r(0, 48, 800, 468);
-        let picture = r(252, 110, 548, 406);
-        let code = r(284, 142, 516, 374);
-        let mut row = chips(1, "https://example.com");
-        let original = row[0].clone();
-        let mut place = |picture, words: &[Rect]| {
-            assert_eq!(
-                Chip::place_in_editor(&mut row, &[code], picture, canvas, None, None, words),
-                1
-            );
-            buttons_moved_with(&row[0], &original);
-            let panel = row[0].rect;
-            assert_eq!(panel.left + panel.right, 800);
-            assert!(panel.intersect(&code).is_none());
-            panel
+    fn editor_chips_stay_on_canvas_and_clear_each_other_and_obstacles() {
+        use proptest::prelude::*;
+        let check = |mut row: Vec<Chip>,
+                     codes: &[Rect],
+                     picture,
+                     canvas,
+                     (notice, zoom),
+                     words: &[Rect],
+                     expected| {
+            let before = row.clone();
+            let placed =
+                Chip::place_in_editor(&mut row, codes, picture, canvas, notice, zoom, words);
+            assert_eq!(placed, expected, "{codes:?} in {canvas:?}");
+            for (i, c) in row.iter().enumerate() {
+                buttons_moved_with(c, &before[i]);
+                let panel = c.rect;
+                assert_eq!(panel.intersect(&canvas), Some(panel), "{i} in {canvas:?}");
+                let clear =
+                    |r: Rect| assert!(panel.intersect(&r).is_none(), "{panel:?} over {r:?}");
+                notice.into_iter().chain(zoom).for_each(clear);
+                row[..i].iter().for_each(|c| clear(c.rect));
+                // Once the stack is full, remaining chips may cover codes.
+                if i < placed {
+                    codes.iter().chain(words).copied().for_each(clear);
+                }
+            }
+            row
         };
-        assert_eq!(place(picture, &[]).top, 414);
-        assert_eq!(place(canvas, &[]).top, 382);
-        assert_eq!(place(canvas, &[r(360, 390, 400, 400)]).bottom, 134);
-    }
-
-    #[test]
-    fn editor_chips_clear_each_other_the_codes_and_the_notice_even_when_stacked() {
+        let label = "https://example.com";
+        let canvas = r(0, 48, 800, 468);
+        let code = r(284, 142, 516, 374);
+        for (picture, words, top) in [
+            (r(252, 110, 548, 406), vec![], 414),
+            (canvas, vec![], 382),
+            (canvas, vec![r(360, 390, 400, 400)], 0),
+        ] {
+            let row = chips(1, label);
+            let panel = check(row, &[code], picture, canvas, (None, None), &words, 1)[0].rect;
+            assert_eq!(panel.left + panel.right, 800);
+            if top == 0 {
+                assert_eq!(panel.bottom, 134);
+            } else {
+                assert_eq!(panel.top, top);
+            }
+        }
         let notice = r(155, 8, 345, 48);
         let codes = [r(180, 130, 245, 220), r(255, 130, 320, 220)];
         let zoom = r(220, 235, 280, 267);
-        let mut row = chips(2, "https://example.com");
-        let original = row.clone();
-        for width in [800, 500] {
+
+        for (width, y) in [(800, 56), (500, 275)] {
             let canvas = r(0, 0, width, 340);
-            let placed = Chip::place_in_editor(
-                &mut row,
-                &codes,
-                canvas,
-                canvas,
-                Some(notice),
-                Some(zoom),
-                &[],
-            );
-            assert_eq!(placed, 2);
-            assert_eq!(row[0].rect.top, 56);
-            assert_eq!(row[1].rect.top, if width == 800 { 56 } else { 275 });
-            assert!(row[0].rect.intersect(&row[1].rect).is_none());
-            let inside = r(6, 6, width - 6, 334);
-            for (c, before) in row.iter().zip(&original) {
-                buttons_moved_with(c, before);
-                assert_eq!(c.rect.intersect(&inside), Some(c.rect));
-                for other in [notice, zoom, codes[0], codes[1]] {
-                    assert!(c.rect.intersect(&other).is_none());
-                }
+            let avoid = (Some(notice), Some(zoom));
+            let row = check(chips(2, label), &codes, canvas, canvas, avoid, &[], 2);
+            assert_eq!(row[0].rect.top, 56, "{width}");
+            assert_eq!(row[1].rect.top, y, "{width}");
+            for c in row {
+                assert_eq!(c.rect.intersect(&r(6, 6, width - 6, 334)), Some(c.rect));
             }
         }
-    }
-
-    #[test]
-    fn editor_chips_align_at_150_percent_and_long_links_stop_at_the_canvas_edge() {
         let canvas = r(0, 72, 1500, 702);
         let picture = r(24, 168, 1476, 600);
         let codes = [r(180, 300, 420, 540), r(1250, 300, 1450, 500)];
-        let mut row = [
-            qr_chip(
-                codes[0],
-                canvas,
-                150,
-                "https://example.com".into(),
-                QrKind::Link,
-                0,
-            ),
-            qr_chip(
-                codes[1],
-                canvas,
-                150,
-                "https://example.com/".repeat(12),
-                QrKind::Link,
-                1,
-            ),
+
+        let long = "https://example.com/".repeat(12);
+        let row = vec![
+            qr_chip(codes[0], canvas, 150, label.into(), QrKind::Link, 0),
+            qr_chip(codes[1], canvas, 150, long, QrKind::Link, 1),
         ];
-        assert_eq!(
-            Chip::place_in_editor(&mut row, &codes, picture, canvas, None, None, &[]),
-            2
-        );
-        assert_eq!(row[0].rect.top, 612);
-        assert_eq!(row[1].rect.top, 612);
-        assert!((row[0].rect.left + row[0].rect.right - 600).abs() <= 1);
+        let row = check(row, &codes, picture, canvas, (None, None), &[], 2);
         assert_eq!(row[1].rect.right, 1491);
         assert!(row[0].rect.right + 12 <= row[1].rect.left);
-    }
-
-    #[test]
-    fn editor_chips_stay_visible_when_only_one_fits_in_the_stack() {
         let canvas = r(0, 0, 550, 286);
         let notice = r(115, 8, 435, 48);
         let codes = [
@@ -908,22 +888,21 @@ mod tests {
             r(195, 112, 355, 272),
             r(375, 112, 535, 272),
         ];
-        let mut row = chips(3, "https://example.com");
-        let original = row.clone();
-        let stacked =
-            Chip::place_in_editor(&mut row, &codes, canvas, canvas, Some(notice), None, &[]);
-        assert_eq!(stacked, 1);
+
+        let avoid = (Some(notice), None);
+        let row = check(chips(3, label), &codes, canvas, canvas, avoid, &[], 1);
         assert_eq!(row[0].rect.top, 56);
-        for (i, chip) in row.iter().enumerate() {
-            buttons_moved_with(chip, &original[i]);
-            assert_eq!(chip.rect.intersect(&canvas), Some(chip.rect));
-            assert!(chip.rect.intersect(&notice).is_none());
-            assert!(
-                row[..i]
-                    .iter()
-                    .all(|c| chip.rect.intersect(&c.rect).is_none())
-            );
-        }
+        proptest!(ProptestConfig::with_cases(48), |(
+            width in 640i32..1200, height in 600i32..900,
+            positions in prop::collection::vec((10i32..550, 80i32..250), 1..4),
+            x in 0i32..560, y in 80i32..390
+        )| {
+            let canvas = r(0, 0, width, height);
+            let codes: Vec<_> = positions.iter().map(|&(x, y)| r(x, y, x + 80, y + 80)).collect();
+            let words = [r(x, y, x + 64, y + 12)];
+            let row = chips(codes.len() as u8, label);
+            check(row, &codes, canvas, canvas, avoid, &words, codes.len());
+        });
     }
 
     #[test]

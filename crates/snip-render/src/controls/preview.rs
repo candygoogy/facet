@@ -2022,7 +2022,15 @@ mod tests {
     }
 
     #[test]
-    fn thumbnail_of_a_part_reads_it_in_place_with_the_same_pixels() {
+    fn thumbnail_matches_box_means_across_crops_scales_and_rounding_boundaries() {
+        use proptest::prelude::*;
+        let check = |src: &Bitmap, part: Rect, max: Size| {
+            assert_eq!(
+                thumbnail_with_strip(src, part, None, max),
+                reference_thumbnail(src, part, max),
+                "{part:?} into {max:?}"
+            );
+        };
         let src = noise(Size { w: 517, h: 233 });
         let max = Size { w: 61, h: 40 };
         for part in [
@@ -2031,21 +2039,12 @@ mod tests {
             rect(100, 0, 333, 233),
             rect(5, 5, 9, 200),
         ] {
-            assert_eq!(
-                thumbnail_with_strip(&src, part, None, max),
-                reference_thumbnail(&src, part, max),
-                "{part:?}"
-            );
+            check(&src, part, max);
         }
-        // A part outside the source gives nothing.
         assert_eq!(
             thumbnail_with_strip(&src, rect(500, 0, 600, 10), None, max).size,
             Size { w: 0, h: 0 }
         );
-    }
-
-    #[test]
-    fn small_boxes_match_the_reference_across_the_half_size_cutoff() {
         let mut src = noise(Size { w: 47, h: 31 });
         // Cover maximum sums and ties, including the alpha channel.
         src.bgra[..47 * 12 * 4].fill(255);
@@ -2058,37 +2057,30 @@ mod tests {
         ] {
             for w in 1..=47 {
                 for h in [1, 14, 15, 16, 29, 31] {
-                    let max = Size { w, h };
-                    assert_eq!(
-                        thumbnail_with_strip(&src, part, None, max),
-                        reference_thumbnail(&src, part, max),
-                        "{part:?} into {max:?}"
-                    );
+                    check(&src, part, Size { w, h });
                 }
             }
         }
-    }
-
-    #[test]
-    fn large_near_size_crops_match_the_reference_at_the_right_edge() {
         let mut src = noise(Size { w: 747, h: 721 });
         let part = rect(5, 3, 746, 718);
         // Long runs of ties, alpha included. Keep a sentinel outside the crop.
         src.bgra[747 * 6 * 4..747 * 9 * 4].fill(254);
         src.bgra[747 * 9 * 4..747 * 11 * 4].fill(255);
         for w in 736..=739 {
-            let max = Size { w, h: 715 };
+            check(&src, part, Size { w, h: 715 });
+        }
+        // More than 255 rows per output row exercises wide accumulation.
+        for (w, h, max) in [
+            (37, 600, Size { w: 7, h: 2 }),
+            (1201, 701, Size { w: 364, h: 180 }),
+        ] {
+            let src = noise(Size { w, h });
             assert_eq!(
-                thumbnail_with_strip(&src, part, None, max),
-                reference_thumbnail(&src, part, max),
-                "{w}"
+                thumbnail(&src, max),
+                reference_thumbnail(&src, rect(0, 0, w as i32, h as i32), max),
+                "{w}x{h}"
             );
         }
-    }
-
-    #[test]
-    fn thumbnail_recip_and_simd_paths_match_reference_exactly() {
-        // Sweep critical rounding boundaries for counts across small, medium and large ranges.
         for count in (1u64..=2048).chain([
             4095,
             4096,
@@ -2117,18 +2109,12 @@ mod tests {
             }
         }
 
-        // Exercises >255 rows per output row (u32 accumulation path) and odd widths.
-        let tall = noise(Size { w: 37, h: 600 });
-        assert_eq!(
-            thumbnail(&tall, Size { w: 7, h: 2 }),
-            reference_thumbnail(&tall, rect(0, 0, 37, 600), Size { w: 7, h: 2 })
-        );
-
-        // Exercises parallel split path (>= THUMB_SPLIT_MIN_PIXELS) with odd source/dest sizes.
-        let big = noise(Size { w: 1201, h: 701 });
-        assert_eq!(
-            thumbnail(&big, Size { w: 364, h: 180 }),
-            reference_thumbnail(&big, rect(0, 0, 1201, 701), Size { w: 364, h: 180 })
-        );
+        proptest!(ProptestConfig::with_cases(48), |(
+            x in 0i32..16, y in 0i32..16, w in 1i32..180, h in 1i32..140,
+            mw in 1u32..160, mh in 1u32..120
+        )| {
+            let src = noise(Size { w: (x + w + 1) as u32, h: (y + h) as u32 });
+            check(&src, rect(x, y, x + w, y + h), Size { w: mw, h: mh });
+        });
     }
 }
