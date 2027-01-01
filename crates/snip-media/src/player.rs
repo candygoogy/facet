@@ -1894,6 +1894,15 @@ mod tests {
             }
         );
         assert_eq!(ticks.assumed(24, 60, true), (24, time_of(24, 60)));
+        // Asked again, the new picture still lands and the old one doesn't.
+        let mut ticks = SeekTicks::default();
+        ticks.ticked(24, time_of(24, 60));
+        ticks.begin();
+        let got = run_settle(&mut ticks, 25, &[(510, 24), (530, 25)], 2000);
+        assert_eq!(
+            (got.rule, got.ms, got.retried),
+            (Settle::Land(25), 530, true)
+        );
         // Playing goes on without asking again.
         assert_eq!(
             settle(None, false, SETTLE_LIMIT, true, true, false),

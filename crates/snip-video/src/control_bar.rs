@@ -2266,6 +2266,7 @@ mod tests {
         let mut bar = hidden_bar(&renderer, ZONE, state, REDUCED_MOTION);
         bar.enter_counting_after(Duration::from_millis(195), t0);
         assert!(bar.frame(&renderer, t0, 0, 0.0).is_ok());
+        assert_eq!(bar.placed.alpha, 0, "its first picture stays unseen");
         assert!(bar.frame(&renderer, at(4), 0, 0.0).is_ok());
         assert!(bar.settled);
         assert!(bar.on_screen());
@@ -2292,7 +2293,9 @@ mod tests {
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         bar.enter_counting_after(Duration::from_millis(195), t0);
+        assert!(bar.needs_frame(t0), "shows unseen");
         assert!(bar.frame(&renderer, t0, 0, 0.0).is_ok());
+        assert!(bar.needs_frame(at(4)), "paints its second picture");
         assert!(bar.frame(&renderer, at(4), 0, 0.0).is_ok());
         assert_eq!(bar.placed.alpha, 0);
         assert!(!bar.stale);
@@ -2300,8 +2303,9 @@ mod tests {
         assert!(bar.needs_frame(at(195)), "wakes at reveal time");
         assert!(bar.frame(&renderer, at(195), 0, 0.0).is_ok());
         assert_eq!(bar.placed.alpha, 0);
+        assert!(bar.needs_frame(at(210)), "goes on fading in");
         assert!(bar.frame(&renderer, at(210), 0, 0.0).is_ok());
-        assert!(bar.placed.alpha > 0);
+        assert!((1..255).contains(&bar.placed.alpha), "fades in");
         assert!(
             bar.stale,
             "first non-zero alpha frame after MorphReveal must trigger a whole paint"

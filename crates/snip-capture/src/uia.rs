@@ -1063,6 +1063,7 @@ mod tests {
             (9, part(4, 50_005, last.rect)),
             (9, part(5, 50_020, last.rect)),
             (9, part(5, 50_005, rect(660, 42, 740, 60))),
+            (9, part(5, 50_005, rect(660, 0, 740, 20))),
         ] {
             let mut parts = menu;
             parts[index] = replacement;

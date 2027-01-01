@@ -1829,7 +1829,7 @@ mod tests {
 
     #[test]
     fn exact_palette_keeps_first_seen_order_across_solid_and_mixed_blocks() {
-        for n in [4095, 4111] {
+        for n in [4095, 4106, 4111, 4112] {
             let mut bgra = Vec::new();
             let mut expected = Vec::new();
             let mut palette = Vec::new();
