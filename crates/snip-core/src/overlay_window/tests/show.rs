@@ -4423,6 +4423,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
         current_fg: isize,
         fallback_fg: isize,
         allow_set: bool,
+        saw_foreign: bool,
         stole_foreign: bool,
         set_landed: bool,
     }
@@ -4430,6 +4431,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
         fn get_foreground(&mut self) -> isize {
             let fg = self.reads.pop_front().unwrap_or(self.fallback_fg);
             self.current_fg = fg;
+            self.saw_foreign |= fg == FOREIGN;
             fg
         }
         fn is_window_visible(&mut self, _hwnd: isize) -> bool {
@@ -5082,6 +5084,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                             current_fg: GAME,
                             fallback_fg: GAME,
                             allow_set: true,
+                            saw_foreign: false,
                             stole_foreign: false,
                             set_landed: false,
                         };
@@ -5111,6 +5114,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                             current_fg: GAME,
                             fallback_fg: GAME,
                             allow_set: true,
+                            saw_foreign: false,
                             stole_foreign: false,
                             set_landed: false,
                         };
@@ -5769,6 +5773,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                                     current_fg: FG.get(),
                                     fallback_fg: FG.get(),
                                     allow_set: true,
+                                    saw_foreign: false,
                                     stole_foreign: false,
                                     set_landed: false,
                                 },
@@ -5777,6 +5782,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                                     current_fg: bound_app,
                                     fallback_fg: FOREIGN,
                                     allow_set: false,
+                                    saw_foreign: false,
                                     stole_foreign: false,
                                     set_landed: false,
                                 },
@@ -5785,6 +5791,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                                     current_fg: FG.get(),
                                     fallback_fg: FG.get(),
                                     allow_set: false,
+                                    saw_foreign: false,
                                     stole_foreign: false,
                                     set_landed: false,
                                 },
@@ -5793,6 +5800,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                                     current_fg: FG.get(),
                                     fallback_fg: FG.get(),
                                     allow_set: true,
+                                    saw_foreign: false,
                                     stole_foreign: false,
                                     set_landed: false,
                                 },
@@ -5818,10 +5826,11 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                                 FG.set(next);
                                 LAST_FG_READ.set(next);
                             }
-                            let saw_foreign = req
-                                .reply
-                                .load()
-                                .is_some_and(|r| r.observed.contains(&FOREIGN));
+                            let saw_foreign = ops.saw_foreign
+                                || req
+                                    .reply
+                                    .load()
+                                    .is_some_and(|r| r.observed.contains(&FOREIGN));
                             let active_or_cancelled_same_session = {
                                 let st = overlay.state.borrow();
                                 let sid = st
@@ -8324,6 +8333,11 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
             set: false,
             observed: [GAME].into(),
         });
+        st.on_move(Point { x: 300, y: 300 }, true);
+        assert!(
+            st.foreground_pending.is_some() && st.pending_game_pointer.is_some(),
+            "pointer input must wait for the cancelled job, not take the answer early"
+        );
         st.on_foreground_done(p.generation, false);
         assert!(
             st.pending_game_pointer.is_none(),

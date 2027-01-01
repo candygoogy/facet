@@ -6895,14 +6895,9 @@ impl State {
 
     /// Inspects every HWND in a worker's `observed` log against `bound_hwnd`, returning
     /// `true` if ANY observed window classifies as `BoundForeground::Foreign(_)`.
-    /// On non-game desktop opens (`!over_game`), compares HWNDs directly before falling back
-    /// to `bound_check_with` so desktop replies perform zero extra `owns_window` lookups.
-    fn reply_has_foreign(&self, bound_hwnd: isize, over_game: bool, observed: &[isize]) -> bool {
+    fn reply_has_foreign(&self, bound_hwnd: isize, observed: &[isize]) -> bool {
         for &obs in observed {
             if obs == 0 || self.is_overlay_hwnd(obs) {
-                continue;
-            }
-            if !over_game && bound_hwnd != 0 && obs == bound_hwnd {
                 continue;
             }
             if matches!(
@@ -6925,7 +6920,7 @@ impl State {
         let pending_foreign = self.foreground_pending.as_ref().is_some_and(|p| {
             (p.over_game || p.purpose == ForegroundPurpose::Promote)
                 && p.reply
-                    .inspect(|r| self.reply_has_foreign(p.shown_over, true, &r.observed))
+                    .inspect(|r| self.reply_has_foreign(p.shown_over, &r.observed))
                     .unwrap_or(false)
         });
         if pending_foreign {
@@ -6936,7 +6931,7 @@ impl State {
         let cancelled_foreign = self.cancelled_foreground.iter().any(|c| {
             c.session_id == current_sid
                 && c.reply
-                    .inspect(|r| self.reply_has_foreign(c.shown_over, true, &r.observed))
+                    .inspect(|r| self.reply_has_foreign(c.shown_over, &r.observed))
                     .unwrap_or(false)
         });
         if cancelled_foreign {
@@ -6946,7 +6941,7 @@ impl State {
         if let Some((saw_foreign, restored)) = self.exit_restore_pending.as_ref().and_then(|r| {
             r.reply.inspect(|rep| {
                 (
-                    self.reply_has_foreign(r.target, true, &rep.observed),
+                    self.reply_has_foreign(r.target, &rep.observed),
                     rep.restored,
                 )
             })
@@ -7561,7 +7556,7 @@ impl State {
         let worker_saw_foreign = self.session_restore_revoke.is_revoked()
             || worker_reply
                 .as_ref()
-                .is_some_and(|rep| self.reply_has_foreign(pending.target, true, &rep.observed));
+                .is_some_and(|rep| self.reply_has_foreign(pending.target, &rep.observed));
         if worker_saw_foreign {
             info!(
                 generation,
@@ -7626,7 +7621,7 @@ impl State {
             return;
         }
         if let Some(reply) = reply
-            && self.reply_has_foreign(cancelled.shown_over, true, &reply.observed)
+            && self.reply_has_foreign(cancelled.shown_over, &reply.observed)
         {
             self.foreign_loss();
             return;
@@ -7803,7 +7798,7 @@ impl State {
         // during the job. ANY foreign observation cancels immediately with no result and
         // permanently revokes restore permission.
         if let Some(reply) = &worker_reply
-            && self.reply_has_foreign(p.shown_over, true, &reply.observed)
+            && self.reply_has_foreign(p.shown_over, &reply.observed)
         {
             self.pending_game_pointer = None;
             if p.purpose == ForegroundPurpose::Promote {
@@ -7949,8 +7944,7 @@ impl State {
                 // still discard the buffer.
                 let clean_show_refusal = matches!(status, BoundForeground::Game(_))
                     && worker_reply.as_ref().is_some_and(|r| {
-                        !r.observed.is_empty()
-                            && !self.reply_has_foreign(p.shown_over, true, &r.observed)
+                        !r.observed.is_empty() && !self.reply_has_foreign(p.shown_over, &r.observed)
                     });
                 // Keep the original game HWND (`shown_over`), never adopting another app.
                 if clean_show_refusal {

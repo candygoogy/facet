@@ -2226,7 +2226,7 @@ fn run_restore_foreground_job(req: &RestoreForegroundRequest, ops: &mut impl Res
 pub use {ForegroundOps as TestForegroundOps, RestoreOps as TestRestoreOps};
 
 /// Runs the real production foreground helper job (`run_foreground_helper_job`) against `ops`,
-/// populating `req.reply` and returning `(set, post)`.
+/// returning `(set, post)`; over a game it also fills `req.reply`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn run_foreground_helper_for_test(
     req: &ForegroundRequest,
