@@ -1,7 +1,9 @@
 use super::*;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use windows::Win32::Media::MediaFoundation::IMFSinkWriter_Impl;
+use windows::core::{Ref, implement};
 
 const KEY: WarmKey = WarmKey {
     size: Size { w: 3840, h: 2160 },
@@ -52,6 +54,85 @@ fn a_writer_held_buffer_cannot_back_another_sound_block() {
     let (_, other, made) = reusable_audio_sample(&mut pool, 7680).unwrap();
     assert!(made);
     assert_ne!(retained.as_raw(), other.as_raw());
+}
+
+/// A file that only notes what it is given: each sound block's time and length.
+#[implement(IMFSinkWriter)]
+struct Notes(Arc<Mutex<Vec<(Ticks, Ticks)>>>);
+
+impl IMFSinkWriter_Impl for Notes_Impl {
+    fn WriteSample(&self, _: u32, sample: Ref<IMFSample>) -> windows::core::Result<()> {
+        let sample = sample.ok()?;
+        // SAFETY: plain getters on a live sample.
+        let block = unsafe { (sample.GetSampleTime()?, sample.GetSampleDuration()?) };
+        self.0.lock().unwrap().push(block);
+        Ok(())
+    }
+
+    fn AddStream(&self, _: Ref<IMFMediaType>) -> windows::core::Result<u32> {
+        unreachable!()
+    }
+    fn SetInputMediaType(
+        &self,
+        _: u32,
+        _: Ref<IMFMediaType>,
+        _: Ref<IMFAttributes>,
+    ) -> windows::core::Result<()> {
+        unreachable!()
+    }
+    fn BeginWriting(&self) -> windows::core::Result<()> {
+        unreachable!()
+    }
+    fn SendStreamTick(&self, _: u32, _: i64) -> windows::core::Result<()> {
+        unreachable!()
+    }
+    fn PlaceMarker(&self, _: u32, _: *const core::ffi::c_void) -> windows::core::Result<()> {
+        unreachable!()
+    }
+    fn NotifyEndOfSegment(&self, _: u32) -> windows::core::Result<()> {
+        unreachable!()
+    }
+    fn Flush(&self, _: u32) -> windows::core::Result<()> {
+        unreachable!()
+    }
+    fn Finalize(&self) -> windows::core::Result<()> {
+        unreachable!()
+    }
+    fn GetServiceForStream(
+        &self,
+        _: u32,
+        _: *const GUID,
+        _: *const GUID,
+        _: *mut *mut core::ffi::c_void,
+    ) -> windows::core::Result<()> {
+        unreachable!()
+    }
+    fn GetStatistics(
+        &self,
+        _: u32,
+        _: *mut MF_SINK_WRITER_STATISTICS,
+    ) -> windows::core::Result<()> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn silence_at_the_end_starts_where_the_sound_stopped() {
+    const S: Ticks = TICKS_PER_SECOND;
+    let _mf = MfRuntime::start().unwrap();
+    let blocks = Arc::new(Mutex::new(Vec::new()));
+    let writer: IMFSinkWriter = Notes(Arc::clone(&blocks)).into();
+    let mut sound = SoundTrack::new(1);
+    let second = vec![0.5; (AUDIO_RATE * AUDIO_CHANNELS) as usize];
+    sound.write(&writer, &second, 0).unwrap();
+    sound.write(&writer, &second, S).unwrap();
+    sound.fill(&writer, 7 * S / 2).unwrap();
+    // Sound that is long enough already gets no more.
+    sound.fill(&writer, 3 * S).unwrap();
+    assert_eq!(
+        *blocks.lock().unwrap(),
+        [(0, S), (S, S), (2 * S, S), (3 * S, S / 2)]
+    );
 }
 
 #[test]

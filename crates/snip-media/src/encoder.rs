@@ -1103,6 +1103,84 @@ fn references_left(obj: &impl Interface, n: u32) -> bool {
     }
 }
 
+/// The sound track of a [`VideoWriter`]'s file.
+struct SoundTrack {
+    stream: u32,
+    end: Ticks,
+    /// Reused once the writer lets them go ([`reusable_audio_sample`]).
+    samples: Vec<IMFSample>,
+}
+
+impl SoundTrack {
+    fn new(stream: u32) -> SoundTrack {
+        SoundTrack {
+            stream,
+            end: 0,
+            samples: Vec::new(),
+        }
+    }
+
+    fn write(
+        &mut self,
+        writer: &IMFSinkWriter,
+        samples: &[f32],
+        media_time: Ticks,
+    ) -> Result<(), MediaError> {
+        let frames = samples.len() / AUDIO_CHANNELS as usize;
+        if frames == 0 {
+            return Ok(());
+        }
+        let bytes = frames * AUDIO_CHANNELS as usize * 2;
+        let len =
+            u32::try_from(bytes).map_err(|_| MediaError::Audio("sound block too long".into()))?;
+        let (sample, buf, _) =
+            reusable_audio_sample(&mut self.samples, len).map_err(mf("sound sample"))?;
+        // SAFETY: the buffer holds at least `len` bytes and is locked for `bytes` of them
+        // while the slice is written, then unlocked.
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            buf.Lock(&mut p, None, None).map_err(mf("Lock"))?;
+            if p.is_null() {
+                let _ = buf.Unlock();
+                return Err(MediaError::Audio("sound buffer pointer was null".into()));
+            }
+            let out = std::slice::from_raw_parts_mut(p, bytes);
+            write_pcm(samples, out);
+            buf.Unlock().map_err(mf("Unlock"))?;
+            buf.SetCurrentLength(len).map_err(mf("SetCurrentLength"))?;
+        }
+        let duration = frames as i64 * TICKS_PER_SECOND / i64::from(AUDIO_RATE);
+        // SAFETY: plain calls on a live sample and writer.
+        unsafe {
+            sample
+                .SetSampleTime(media_time)
+                .map_err(mf("SetSampleTime"))?;
+            sample
+                .SetSampleDuration(duration)
+                .map_err(mf("SetSampleDuration"))?;
+            writer
+                .WriteSample(self.stream, &sample)
+                .map_err(mf_write("WriteSample audio"))?;
+        }
+        self.end = self.end.max(media_time + duration);
+        Ok(())
+    }
+
+    /// Silence from the end of the sound so far up to `through`.
+    fn fill(&mut self, writer: &IMFSinkWriter, through: Ticks) -> Result<(), MediaError> {
+        let gap = (through - self.end).max(0);
+        let mut left =
+            ((gap * i64::from(AUDIO_RATE) + TICKS_PER_SECOND - 1) / TICKS_PER_SECOND) as usize;
+        let block = vec![0.0; left.min(SILENCE_BLOCK) * AUDIO_CHANNELS as usize];
+        while left > 0 {
+            let n = left.min(SILENCE_BLOCK);
+            self.write(writer, &block[..n * AUDIO_CHANNELS as usize], self.end)?;
+            left -= n;
+        }
+        Ok(())
+    }
+}
+
 /// Writes one recording: H.264 video and an AAC sound track into a fragmented MP4.
 ///
 /// The sound track is always there: write sound (silence when both sources are off) as the
@@ -1112,7 +1190,7 @@ fn references_left(obj: &impl Interface, n: u32) -> bool {
 pub struct VideoWriter {
     writer: IMFSinkWriter,
     video: u32,
-    audio: u32,
+    sound: SoundTrack,
     kind: EncoderKind,
     fps: u8,
     target: Target,
@@ -1121,7 +1199,6 @@ pub struct VideoWriter {
     /// The last frame, written when the next one gives its duration.
     pending: Option<(IMFSample, Ticks)>,
     video_end: Ticks,
-    audio_end: Ticks,
     dropped_busy: u64,
     /// Video samples successfully submitted to `IMFSinkWriter::WriteSample`.
     video_samples: u64,
@@ -1134,8 +1211,6 @@ pub struct VideoWriter {
     /// (its staging index and media time), and the staging texture the next one takes.
     cpu_queued: Option<(usize, Ticks)>,
     cpu_next: usize,
-    /// Sound samples, reused once the writer lets them go ([`reusable_audio_sample`]).
-    audio_samples: Vec<IMFSample>,
     /// The writer is the one made ahead ([`warm_writer`] with `keep`).
     reused: bool,
     // Last: Media Foundation shuts down after every object above is released.
@@ -1188,7 +1263,7 @@ impl VideoWriter {
         let make = |writer: (IMFSinkWriter, u32, u32), kind, target| VideoWriter {
             writer: writer.0,
             video: writer.1,
-            audio: writer.2,
+            sound: SoundTrack::new(writer.2),
             kind,
             fps,
             target,
@@ -1196,14 +1271,12 @@ impl VideoWriter {
             last_slot: None,
             pending: None,
             video_end: 0,
-            audio_end: 0,
             dropped_busy: 0,
             video_samples: 0,
             gpu_nv12_len: None,
             cpu_buffers: Vec::new(),
             cpu_queued: None,
             cpu_next: 0,
-            audio_samples: Vec::new(),
             reused: false,
             _mf: mf,
         };
@@ -1349,44 +1422,7 @@ impl VideoWriter {
 
     /// Adds sound: 48 kHz stereo, interleaved, starting at `media_time`.
     pub fn write_audio(&mut self, samples: &[f32], media_time: Ticks) -> Result<(), MediaError> {
-        let frames = samples.len() / AUDIO_CHANNELS as usize;
-        if frames == 0 {
-            return Ok(());
-        }
-        let bytes = frames * AUDIO_CHANNELS as usize * 2;
-        let len =
-            u32::try_from(bytes).map_err(|_| MediaError::Audio("sound block too long".into()))?;
-        let (sample, buf, _) =
-            reusable_audio_sample(&mut self.audio_samples, len).map_err(mf("sound sample"))?;
-        // SAFETY: the buffer holds at least `len` bytes and is locked for `bytes` of them
-        // while the slice is written, then unlocked.
-        unsafe {
-            let mut p = std::ptr::null_mut();
-            buf.Lock(&mut p, None, None).map_err(mf("Lock"))?;
-            if p.is_null() {
-                let _ = buf.Unlock();
-                return Err(MediaError::Audio("sound buffer pointer was null".into()));
-            }
-            let out = std::slice::from_raw_parts_mut(p, bytes);
-            write_pcm(samples, out);
-            buf.Unlock().map_err(mf("Unlock"))?;
-            buf.SetCurrentLength(len).map_err(mf("SetCurrentLength"))?;
-        }
-        let duration = frames as i64 * TICKS_PER_SECOND / i64::from(AUDIO_RATE);
-        // SAFETY: plain calls on a live sample and writer.
-        unsafe {
-            sample
-                .SetSampleTime(media_time)
-                .map_err(mf("SetSampleTime"))?;
-            sample
-                .SetSampleDuration(duration)
-                .map_err(mf("SetSampleDuration"))?;
-            self.writer
-                .WriteSample(self.audio, &sample)
-                .map_err(mf_write("WriteSample audio"))?;
-        }
-        self.audio_end = self.audio_end.max(media_time + duration);
-        Ok(())
+        self.sound.write(&self.writer, samples, media_time)
     }
 
     /// Writes the last frame, fills missing sound at the end with silence and closes the file.
@@ -1409,18 +1445,7 @@ impl VideoWriter {
         if let Some((p, pt)) = self.pending.take() {
             self.write_video(&p, pt, final_sample_duration(self.fps, pt, through))?;
         }
-        if self.audio_end < self.video_end {
-            let gap = self.video_end - self.audio_end;
-            let frames =
-                ((gap * i64::from(AUDIO_RATE) + TICKS_PER_SECOND - 1) / TICKS_PER_SECOND) as usize;
-            let block = vec![0.0; frames.min(SILENCE_BLOCK) * AUDIO_CHANNELS as usize];
-            let mut left = frames;
-            while left > 0 {
-                let n = left.min(SILENCE_BLOCK);
-                self.write_audio(&block[..n * AUDIO_CHANNELS as usize], self.audio_end)?;
-                left -= n;
-            }
-        }
+        self.sound.fill(&self.writer, self.video_end)?;
         // SAFETY: plain call on a live writer.
         unsafe { self.writer.Finalize() }.map_err(mf_write("Finalize"))
     }
