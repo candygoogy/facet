@@ -141,7 +141,7 @@ Click **Frame** to add a background around the picture. Click **Frame** again to
 
 Use **Space** to set the margin, **Corners** to round the picture and **Shadow** to change the strength of the shadow. Leave the shape on **Auto** for equal margins, or choose **16:9**, **4:3** or **1:1** for the finished picture.
 
-Click **Reset** to restore the default look. To remove the frame, turn off the **Frame** switch in the options, or press Ctrl+Z if you just added it. Facet remembers your choices, but each new picture starts with **Frame** off.
+Click **Reset** to restore the default settings. Your chosen background type stays. To remove the frame, turn off the **Frame** switch in the options, or press Ctrl+Z if you just added it. Facet remembers your choices, but each new picture starts with **Frame** off.
 
 The first time you save a framed picture, Facet opens **Save as**. Choose a new name to keep the original.
 
