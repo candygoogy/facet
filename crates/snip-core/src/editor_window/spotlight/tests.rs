@@ -1108,7 +1108,7 @@ fn scan_text_keeps_its_source_and_cancels_the_light() {
     let e = editor();
     let mut s = e.state.borrow_mut();
     s.markup.set_text_tools(text_tools_for(true));
-    s.text = TextActions::with_submit(true, |job, _| {
+    s.text = TextActions::with_submit(true, |job, _, _, _| {
         assert_eq!(job.picture.bgra[2], 255);
         assert!(job.crop.is_none());
         true

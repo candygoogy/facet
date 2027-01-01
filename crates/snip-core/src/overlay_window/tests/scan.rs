@@ -387,7 +387,12 @@ fn a_resize_of_the_selection_cancels_a_running_scan_and_its_late_result_is_dropp
 
 #[test]
 fn a_freeform_scan_reads_white_outside_the_shape_and_drops_words_outside_it() {
-    fn recognise(job: snip_ocr::Job, deliver: snip_ocr::Deliver) -> bool {
+    fn recognise(
+        job: snip_ocr::Job,
+        _: bool,
+        _: std::sync::Weak<()>,
+        deliver: snip_ocr::Deliver,
+    ) -> bool {
         let token = job.token;
         // The overlay hands off the original mask. Only the worker sees white paper.
         assert_eq!(job.picture.pixel(0, 0).unwrap()[3], 0);

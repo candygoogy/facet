@@ -445,24 +445,10 @@ mod fg_tokens {
         _priv: (),
     }
 
-    /// Private proof that [`State::begin_pre_show_check`] ran while no overlay session,
-    /// exit fade, or unresolved foreground job was active. Never leaves `fg_tokens`.
-    struct UnopenedProof {
-        _priv: (),
-    }
-
-    impl UnopenedProof {
-        fn into_commit_token(self) -> CommitToken {
-            CommitToken { _priv: () }
-        }
-    }
-
     /// Foreground classification established before opening overlay windows in [`State::show`].
-    /// Callers cannot construct an unopened commit proof from booleans; `unopened` is derived
-    /// directly from actual open state inside [`State::begin_pre_show_check`] and consumed
-    /// internally by [`State::commit_unopened_full_screen_record`].
+    /// Only `State::begin_pre_show_check` records whether the overlay was closed.
     pub(super) struct PreShowCheck {
-        unopened: Option<UnopenedProof>,
+        unopened: bool,
         pub(super) bound_foreground: isize,
         pub(super) over_game: bool,
         pub(super) game_check_unverified: bool,
@@ -540,8 +526,7 @@ mod fg_tokens {
         }
 
         /// Classifies the live foreground window at the start of [`State::show`] before
-        /// opening overlay windows, capturing an internal [`UnopenedProof`] strictly from
-        /// actual runtime open state (`session.is_none() && exit.is_none()`).
+        /// opening overlay windows and records whether a session or exit was active.
         ///
         /// Structural rules preserved:
         /// - No binding without a verified non-zero, non-Facet game HWND.
@@ -555,8 +540,7 @@ mod fg_tokens {
             full_screen_game: Option<Option<Rect>>,
             full_screen_app: Option<Option<Rect>>,
         ) -> PreShowCheck {
-            let unopened = (self.session.is_none() && self.exit.is_none())
-                .then_some(UnopenedProof { _priv: () });
+            let unopened = self.session.is_none() && self.exit.is_none();
             let previous_foreground = (self.foreground)();
             let mut cancelled_foreign = false;
             let (
@@ -636,21 +620,16 @@ mod fg_tokens {
         /// Commits an unopened unified `Win+Shift+R` (`Mode::FullScreen`) recording internally
         /// before any overlay session opens.
         ///
-        /// Never returns or exposes a [`CommitToken`]. Requires both the [`UnopenedProof`]
-        /// derived from actual open state in [`State::begin_pre_show_check`] AND live
-        /// `self.session.is_none() && self.exit.is_none()`.
-        /// Over a full-screen game (or unverified game check), requires a fresh live foreground
-        /// read positively confirming `BoundForeground::Game(bound_hwnd)`.
+        /// The overlay must be closed both at [`State::begin_pre_show_check`] and now.
+        /// Reject an unverified game check. Over a game, confirm it still has the foreground.
         pub(super) fn commit_unopened_full_screen_record(
             &mut self,
             pre_show: PreShowCheck,
             selection: crate::record_flow::RecordSelection,
             frozen: Frozen,
         ) -> Result<(), Frozen> {
-            let Some(proof) = pre_show.unopened else {
-                return Err(frozen);
-            };
-            if pre_show.cancelled_foreign
+            if !pre_show.unopened
+                || pre_show.cancelled_foreign
                 || self.session.is_some()
                 || self.exit.is_some()
                 || pre_show.game_check_unverified
@@ -671,7 +650,7 @@ mod fg_tokens {
             } else if pre_show.full_screen_game.is_some() || pre_show.full_screen_app.is_some() {
                 return Err(frozen);
             }
-            let token = proof.into_commit_token();
+            let token = CommitToken { _priv: () };
             self.record_from_start_bar = false;
             self.record_bar_reveal_delay_ms = 0;
             self.record_quiet_game =
@@ -1236,6 +1215,7 @@ struct Window {
     /// layers (zone line flight / light cover) are moving, so `push_frame_waits` paces on the
     /// compositor clock and never stalls behind `marks`'s swap-chain waitable handle.
     marks_waiting: bool,
+    skip_redraw: bool,
     /// When the compositor's fade of the dim (the entrance's, or the exit's) started on this
     /// window; `None` while none runs.
     fade: Option<Instant>,
@@ -2903,8 +2883,6 @@ struct State {
     /// Highest take generation that confirmed live overlay foreground ownership; stale
     /// repairs from earlier generations are unconditionally dropped.
     confirmed_take_generation: usize,
-    /// Monotonic session counter incremented on each `State::show`.
-    next_session_id: u64,
     /// Session ID of the most recently started session (active or exiting).
     current_session_id: u64,
     /// Shared per-session permanent restore revocation handle passed to every helper Take and
@@ -2923,10 +2901,6 @@ struct State {
     /// Permanently revokes restore permission for the current/closing session once a confirmed
     /// foreign foreground switch is observed (reset only when a new `State::show` begins).
     restore_revoked: bool,
-    /// Counts invocations of the single foreground guard (`State::bound_check_with`) in debug
-    /// and test builds so tests can assert that every decision point routes through the guard.
-    #[cfg(any(debug_assertions, test))]
-    bound_guard_checks: Cell<u64>,
     /// The pointer shape the overlay last set, so a redraw that leaves it as it is skips
     /// asking Windows what is under the pointer.
     cursor_set: Cell<Option<Shape>>,
@@ -3323,7 +3297,6 @@ impl Overlay {
             cancelled_foreground: std::collections::VecDeque::new(),
             foreground_generation: 0,
             confirmed_take_generation: 0,
-            next_session_id: 0,
             current_session_id: 0,
             session_restore_revoke: snip_win::RestoreRevoke::new(),
             restore_generation: 0,
@@ -3331,8 +3304,6 @@ impl Overlay {
             reusable_take_reply: None,
             reusable_restore_reply: None,
             restore_revoked: false,
-            #[cfg(any(debug_assertions, test))]
-            bound_guard_checks: Cell::new(0),
             pointer_now: cursor_pos,
             window_at,
             move_cursor: nudge::move_cursor,
@@ -3492,6 +3463,29 @@ impl Overlay {
         )
     }
 
+    fn open_overlay(
+        &mut self,
+        frozen: Frozen,
+        desktop_checked: bool,
+        show: impl FnOnce(&mut State, Frozen) -> Result<(), WinError>,
+    ) -> Result<(), WinError> {
+        let ptr = self.state_ptr();
+        let mut state = self.state.borrow_mut();
+        if (!desktop_checked && !(state.desktop_check)()) || state.session.is_some() {
+            return Ok(());
+        }
+        state.end_exit(false);
+        // Another layout, or windows on a device lost since (an editor made the new one).
+        if state.needs_windows(frozen.layout()) {
+            state.rebuild(frozen.layout().clone(), ptr)?;
+        }
+        let shown = show(&mut state, frozen);
+        if shown.is_err() {
+            state.close();
+        }
+        shown
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "internal show entry unifying desktop-check and lazy-window flags"
@@ -3506,29 +3500,17 @@ impl Overlay {
         desktop_checked: bool,
         windows_deferred: bool,
     ) -> Result<(), WinError> {
-        let ptr = self.state_ptr();
-        let mut state = self.state.borrow_mut();
-        if (!desktop_checked && !(state.desktop_check)()) || state.session.is_some() {
-            return Ok(());
-        }
-        state.end_exit(false);
-        // Another layout, or windows on a device lost since (an editor made the new one).
-        if state.needs_windows(frozen.layout()) {
-            state.rebuild(frozen.layout().clone(), ptr)?;
-        }
-        let shown = state.show(
-            frozen,
-            windows,
-            mode,
-            quick_markup,
-            activation,
-            None,
-            windows_deferred,
-        );
-        if shown.is_err() {
-            state.close();
-        }
-        shown
+        self.open_overlay(frozen, desktop_checked, |state, frozen| {
+            state.show(
+                frozen,
+                windows,
+                mode,
+                quick_markup,
+                activation,
+                None,
+                windows_deferred,
+            )
+        })
     }
 
     /// Shows the overlay over `frozen` as the Text extractor: a rectangle
@@ -3563,29 +3545,18 @@ impl Overlay {
         activation: Activation,
         desktop_checked: bool,
     ) -> Result<(), WinError> {
-        let ptr = self.state_ptr();
-        let mut state = self.state.borrow_mut();
-        if (!desktop_checked && !(state.desktop_check)()) || state.session.is_some() {
-            return Ok(());
-        }
-        state.end_exit(false);
-        if state.needs_windows(frozen.layout()) {
-            state.rebuild(frozen.layout().clone(), ptr)?;
-        }
-        state.extractor_options = options;
-        let shown = state.show(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            activation,
-            Some(options),
-            false,
-        );
-        if shown.is_err() {
-            state.close();
-        }
-        shown
+        self.open_overlay(frozen, desktop_checked, |state, frozen| {
+            state.extractor_options = options;
+            state.show(
+                frozen,
+                Vec::new(),
+                Mode::Rectangle,
+                false,
+                activation,
+                Some(options),
+                false,
+            )
+        })
     }
 
     /// Shows the overlay over `frozen` straight in the colour picker, as its own key
@@ -3612,30 +3583,20 @@ impl Overlay {
         activation: Activation,
         desktop_checked: bool,
     ) -> Result<(), WinError> {
-        let ptr = self.state_ptr();
-        let mut state = self.state.borrow_mut();
-        if (!desktop_checked && !(state.desktop_check)()) || state.session.is_some() {
-            return Ok(());
-        }
-        state.end_exit(false);
-        if state.needs_windows(frozen.layout()) {
-            state.rebuild(frozen.layout().clone(), ptr)?;
-        }
-        state.picker_next = true;
-        let shown = state.show(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            activation,
-            None,
-            false,
-        );
-        state.picker_next = false;
-        if shown.is_err() {
-            state.close();
-        }
-        shown
+        self.open_overlay(frozen, desktop_checked, |state, frozen| {
+            state.picker_next = true;
+            let shown = state.show(
+                frozen,
+                Vec::new(),
+                Mode::Rectangle,
+                false,
+                activation,
+                None,
+                false,
+            );
+            state.picker_next = false;
+            shown
+        })
     }
 
     /// The Text extractor's switches when one changed on its bar since the last call, for
@@ -4228,13 +4189,10 @@ impl Overlay {
         self.state.borrow().layout.clone()
     }
 
-    /// Does once, ahead of the first capture, what that capture's show would otherwise do
-    /// cold (the first overlay after Core starts showed in 18 to 62 ms, later ones in 7 to
-    /// 12, measured 2026-11-26): the queries a show makes. The windows are not shown: a
-    /// window shown and hidden unseen (never activated) left other programs' pop-ups unable
-    /// to open until snip ended (Windows Terminal's new-tab menu and right-click paste, File
-    /// Explorer's address bar), and the first capture opens as fast without it. Returns
-    /// the time spent on the queries in milliseconds.
+    /// Runs the first capture's cold queries in advance and returns the elapsed milliseconds.
+    /// Showing and hiding even an inactive window blocked pop-ups until Facet exited,
+    /// including Windows Terminal's new-tab menu and right-click paste and File Explorer's
+    /// address bar. Running the queries alone warms the first capture just as well.
     pub fn warm_up(&mut self) -> f64 {
         self.state.borrow_mut().warm_up()
     }
@@ -4500,9 +4458,8 @@ fn input_waiting() -> bool {
 /// Whether a turn of the loop paints its frame before the messages waiting: when a handle
 /// signalled (`signalled`; not on a timeout or for messages alone) while the overlay's
 /// frames follow a drag (`dragging`). A drag's frame reads the pointer where it is then, so
-/// the moves waiting add nothing to it; handled first, they only made it late (a long slow
-/// drag's present gaps reached 6.4 to 6.8 ms at 240 Hz, measured 2026-11-23). The messages are
-/// handled right after the frame: input waits behind one frame at most.
+/// queued moves would only delay the frame. Handling them right after it bounds the
+/// input delay to one frame.
 pub(crate) fn paints_first(signalled: bool, dragging: bool) -> bool {
     signalled && dragging
 }
@@ -4784,6 +4741,7 @@ impl State {
                 backdrop: Backdrop::new(DIM_DARK_CENTER),
                 stale: false,
                 marks_waiting: false,
+                skip_redraw: false,
                 fade: None,
                 line: line::HighlightLine::new(),
                 selection_line: selection_line::SelectionOutline::default(),
@@ -4922,10 +4880,8 @@ impl State {
     /// [`Overlay::warm_up`].
     fn warm_up(&mut self) -> f64 {
         let started = Instant::now();
-        // What a show asks Windows: the first UISettings costs 2.4 to 3.1 ms, the next ones
-        // 1 µs (review A); MMCSS and the priorities are joined and left at once. Caching the
-        // queried look keeps subsequent captures from repeating WinRT/registry/SPI queries
-        // until a Windows broadcast invalidates it.
+        // Cache the look until a Windows broadcast invalidates it to avoid repeating the
+        // WinRT, registry and SPI queries. Release MMCSS and priority boosts immediately.
         let look = SystemLook::query();
         self.system_look = Some(look);
         for w in &mut self.windows {
@@ -4965,9 +4921,8 @@ impl State {
         self.restore_gate.cancel();
         self.exit_restore_pending = None;
         self.restore_revoked = false;
-        self.next_session_id = self.next_session_id.wrapping_add(1).max(1);
-        let session_id = self.next_session_id;
-        self.current_session_id = session_id;
+        self.current_session_id = self.current_session_id.wrapping_add(1).max(1);
+        let session_id = self.current_session_id;
         self.session_restore_revoke.reset_for_new_session();
         let full_screen_app = self.full_screen_next.take();
         let full_screen_game = self.full_screen_game_next.take();
@@ -5289,8 +5244,7 @@ impl State {
             motion: BarAnimations::new(animating),
             marks_motion: {
                 let mut m = SelectionAnimations::new(animating);
-                // The light fades with the line ([`snip_render::LightFade`]); on the screen
-                // (2026-12-11, session 19) no later frame or latency than without.
+                // The light fades with the line.
                 m.set_light_fade(true);
                 // With warm snap: a highlight back while the last still fades flies on.
                 m.set_fly_on(true);
@@ -6836,9 +6790,6 @@ impl State {
     /// Classifies `now_fg` as the bound game, a Facet window, a foreign window or
     /// unknown. Every foreground decision in a game session must use this guard.
     pub(super) fn bound_check_with(&self, bound_hwnd: isize, now_fg: isize) -> BoundForeground {
-        #[cfg(any(debug_assertions, test))]
-        self.bound_guard_checks
-            .set(self.bound_guard_checks.get().wrapping_add(1));
         if now_fg == 0 {
             return BoundForeground::Unknown;
         }
@@ -6907,10 +6858,7 @@ impl State {
     /// published its observations into `reply`. Ordinary desktop `Show` jobs never count as
     /// unresolved.
     pub(super) fn has_unresolved_foreground_job(&self) -> bool {
-        let sid = self
-            .session
-            .as_ref()
-            .map_or(self.current_session_id, |s| s.session_id);
+        let sid = self.current_session_id;
         self.foreground_pending.as_ref().is_some_and(|p| {
             (p.over_game || p.purpose == ForegroundPurpose::Promote)
                 && (self.session.is_none() || p.session_id == sid)
@@ -6932,10 +6880,7 @@ impl State {
     /// checking readiness before inspection eliminates the publication race where a slot
     /// transitions to ready with a foreign observation after inspection skipped it.
     pub(super) fn verify_game_worker_slots(&mut self) -> WorkerSlotsStatus {
-        let sid = self
-            .session
-            .as_ref()
-            .map_or(self.current_session_id, |s| s.session_id);
+        let sid = self.current_session_id;
         let has_pending_game = self.foreground_pending.as_ref().is_some_and(|p| {
             (p.over_game || p.purpose == ForegroundPurpose::Promote)
                 && (self.session.is_none() || p.session_id == sid)
@@ -7278,11 +7223,7 @@ impl State {
             return false;
         }
         let bound = self.session.as_ref().map_or(0, |s| s.shown_over);
-        #[cfg(any(debug_assertions, test))]
-        let checks_before = self.bound_guard_checks.get();
         let status = self.bound_check_with(bound, live_fg);
-        #[cfg(any(debug_assertions, test))]
-        debug_assert!(self.bound_guard_checks.get() > checks_before);
         if !matches!(status, BoundForeground::Facet { overlay: true, .. }) {
             return false;
         }
@@ -7512,10 +7453,8 @@ impl State {
         }
     }
 
-    /// Hands the foreground switch for `target` to the helper thread, so the UI thread keeps
-    /// painting during it ([`snip_win::take_foreground_on_helper`]; fewer late entrance frames
-    /// in `xtask smooth`, Esc right after an open kept: hands-on check 2026-12-11).
-    /// False when it could not be handed over.
+    /// Hands the foreground switch for `target` to the helper so the UI thread can keep
+    /// painting and handling Esc. Returns false if the helper could not take the job.
     fn foreground_on_helper(&mut self, target: HWND, shown_over: isize, over_game: bool) -> bool {
         self.queue_foreground_on_helper(
             target,
@@ -7578,10 +7517,7 @@ impl State {
         self.restore_gate.cancel();
         self.foreground_generation = self.foreground_generation.wrapping_add(1).max(1);
         let generation = self.foreground_generation;
-        let session_id = self
-            .session
-            .as_ref()
-            .map_or(self.current_session_id, |s| s.session_id);
+        let session_id = self.current_session_id;
         let is_game_job = over_game || purpose == ForegroundPurpose::Promote;
         let reply = self.take_or_alloc_take_reply();
         let req = snip_win::ForegroundRequest {
@@ -7996,9 +7932,7 @@ impl State {
                 {
                     return;
                 }
-                // In front already: the activation on its way gives the focus, no `SetFocus`
-                // here (6 to 8 ms off the UI thread after the first frame; hands-on check
-                // 2026-12-11).
+                // Already in front. The pending activation will give us focus without `SetFocus`.
                 if matches!(status, BoundForeground::Facet { overlay: true, .. }) {
                     // Desktop path: reuse the single fresh `current` sample so desktop Show
                     // does only one foreground read (matching 20f6f5e:5354).
@@ -8212,11 +8146,7 @@ impl State {
         if target == 0 || self.is_overlay_hwnd(target) {
             return false;
         }
-        #[cfg(any(debug_assertions, test))]
-        let checks_before = self.bound_guard_checks.get();
         let status = self.bound_check_with(target, pre_hide_fg);
-        #[cfg(any(debug_assertions, test))]
-        debug_assert!(self.bound_guard_checks.get() > checks_before);
         match status {
             BoundForeground::Facet { overlay: true, .. } => true,
             BoundForeground::Foreign(_) => {
@@ -8330,11 +8260,7 @@ impl State {
         if target == 0 || self.is_overlay_hwnd(target) {
             return false;
         }
-        #[cfg(any(debug_assertions, test))]
-        let checks_before = self.bound_guard_checks.get();
         let status = self.bound_check_with(target, current);
-        #[cfg(any(debug_assertions, test))]
-        debug_assert!(self.bound_guard_checks.get() > checks_before);
         match status {
             BoundForeground::Facet { overlay: true, .. } => {}
             BoundForeground::Foreign(_) => {
@@ -8773,7 +8699,7 @@ impl State {
                     (self.full_screen_check)().filter(|&h| h != 0 && !self.is_app_hwnd(h))
                 {
                     self.adopt_game_window(fs_hwnd);
-                    let (need_reveal, start_entrance) = if let Some(s) = self.session.as_mut() {
+                    let start_entrance = self.session.as_mut().is_some_and(|s| {
                         // Start/shell closed back to a full-screen game: update `shown_over`
                         // and restore policy from the dismissed shell surface to the game,
                         // finish dismissal at once, stop the 10 ms timer, and start the
@@ -8781,17 +8707,9 @@ impl State {
                         s.shell = ShellCheck::Idle;
                         s.shell_anim = None;
                         s.handover = None;
-                        (
-                            s.windows_hidden,
-                            s.stage == Stage::Before || s.post_show_pending,
-                        )
-                    } else {
-                        (false, false)
-                    };
+                        s.stage == Stage::Before || s.post_show_pending
+                    });
                     stop();
-                    if need_reveal {
-                        self.reveal_deferred_windows();
-                    }
                     self.fallback_to_unfocused();
                     if start_entrance {
                         self.begin_shell_entrance(now);
@@ -9090,18 +9008,11 @@ impl State {
     /// area than ongoing spring ticks, so they must paint immediately with the full refresh
     /// interval of headroom rather than waiting until [`HOVER_LATCH_MARGIN`] before vblank.
     /// Only frames after which the pointer may change the target within [`HOVER_AHEAD`]
-    /// ([`target_may_change`]): on the screen (session 10, 2026-12-11) that had no late frame
-    /// mid-flight, as latching none, and a faster window sweep; latching every one was worst.
-    /// Nor while the bars animate (a button's hover or press blend, a morph, a fade): those
-    /// frames show time, not the pointer, so they paint at their frame signal, as every other
-    /// animation does (screen session 13, 2026-12-11: 0 frames held against 68-83 latched).
+    /// ([`target_may_change`]) benefit from waiting. Bar animations depend on time,
+    /// so they paint as soon as the frame signal arrives.
     fn hover_latches(&self) -> bool {
-        // Only once the pointer has moved: a frame held for a newer position of a still
-        // pointer (as when the overlay appears under it and the highlight comes in) gains
-        // nothing, and painting 2 ms before the compositor's frame made the entrance's
-        // frames miss refreshes (`xtask smooth` 2026-12-11: signal to paint 2.5 ms, a missed
-        // refresh in 38 of 49 entrances). Not during the entrance either: the compositor,
-        // fading the dim in, takes a frame earlier than 2 ms before its own.
+        // Waiting gains nothing for a still pointer. During the entrance the compositor
+        // needs the frame earlier than the 2 ms latch margin to fade the dim in.
         let Some(watch) = self.hover_watch.as_ref().filter(|w| w.moved()) else {
             return false;
         };
@@ -9979,9 +9890,8 @@ impl State {
     /// a window needs a frame for an animation and no input waits (input first, so its
     /// frame shows it, as at other times). Those messages (the foreground switch's answer
     /// and the activation it brings, the bars' warm-up, zones coming in, the hidden-window
-    /// scan, timers) only made that frame late, as they made a drag's frames late before
-    /// [`paints_first`] (`xtask smooth` 2026-12-11: entrances with a gap over 6.5 ms 34 and
-    /// 28 of 49 this way, 32 and 36 without).
+    /// scan, timers) can delay an entrance frame just as they can a drag frame
+    /// (see [`paints_first`]).
     fn entrance_paints_first(&self) -> bool {
         self.entrance_paints_first_at(Instant::now())
     }

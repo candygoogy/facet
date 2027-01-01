@@ -1733,10 +1733,6 @@ impl State {
         // Decide waiting per output so an idle second monitor never defeats coalescing on the
         // active drawing monitor, and skip `Motion` / `dim_bands` / `frame_key()` work
         // altogether when every output waits.
-        const STACK_SKIP: usize = 16;
-        let mut skip_stack = [windows::Win32::Foundation::HWND::default(); STACK_SKIP];
-        let mut skip_len = 0usize;
-        let mut skip_extra = Vec::new();
         if frame_driven && !self.windows.is_empty() {
             let now = Instant::now();
             let game_ctx = self
@@ -1747,13 +1743,8 @@ impl State {
             let mut all_wait = true;
             let mut armed_cooldown = false;
             for w in &mut self.windows {
-                if window_waits_frame_driven(w, now, taker, game_ctx, pointer) {
-                    if skip_len < STACK_SKIP {
-                        skip_stack[skip_len] = w.hwnd;
-                        skip_len += 1;
-                    } else {
-                        skip_extra.push(w.hwnd);
-                    }
+                w.skip_redraw = window_waits_frame_driven(w, now, taker, game_ctx, pointer);
+                if w.skip_redraw {
                     if !w.signal_taken {
                         w.marks_waiting = true;
                     }
@@ -1783,10 +1774,7 @@ impl State {
         }
         let painted = self.paint_windows(
             taker,
-            |w| {
-                !skip_stack[..skip_len].contains(&w.hwnd)
-                    && (skip_extra.is_empty() || !skip_extra.contains(&w.hwnd))
-            },
+            |w| !frame_driven || !w.skip_redraw,
             |t, shown, taken, input_due| {
                 let paced = t.frame_waitable().is_some();
                 let waits_for_signal = frame_driven && !input_due;

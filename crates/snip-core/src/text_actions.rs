@@ -133,11 +133,8 @@ impl fmt::Debug for TextSink {
     }
 }
 
-/// Queues a job on the recognition thread; `snip_ocr::submit`, which tests replace.
-pub(crate) type Submit = fn(Job, Deliver) -> bool;
-
 /// Queues a job with its opacity hint and per-scan lifetime.
-type SubmitOpaque = fn(Job, bool, Weak<()>, Deliver) -> bool;
+pub(crate) type Submit = fn(Job, bool, Weak<()>, Deliver) -> bool;
 
 /// What the worker needs to do with pixels and words outside the selection.
 pub(crate) enum ScanMask {
@@ -166,7 +163,6 @@ pub struct TextActions {
     /// the scan state leaves a queued recognition valid.
     interest: Option<Arc<()>>,
     submit: Submit,
-    submit_opaque: Option<SubmitOpaque>,
 }
 
 impl Drop for TextActions {
@@ -178,9 +174,7 @@ impl Drop for TextActions {
 impl TextActions {
     /// No scan yet. With `enabled` false (`[text] enabled = false`), none ever starts.
     pub fn new(enabled: bool) -> TextActions {
-        let mut actions = TextActions::with_submit(enabled, snip_ocr::submit);
-        actions.submit_opaque = Some(Job::submit_while_wanted);
-        actions
+        Self::with_submit(enabled, Job::submit_while_wanted)
     }
 
     /// As [`TextActions::new`], queueing jobs with `submit`.
@@ -195,7 +189,6 @@ impl TextActions {
             reads_qr: true,
             interest: None,
             submit,
-            submit_opaque: None,
         }
     }
 
@@ -308,10 +301,7 @@ impl TextActions {
         } else {
             Box::new(move |done| (sink.0)(done))
         };
-        let sent = match self.submit_opaque {
-            Some(submit) => submit(job, opaque, Arc::downgrade(&interest), deliver),
-            None => (self.submit)(job, deliver),
-        };
+        let sent = (self.submit)(job, opaque, Arc::downgrade(&interest), deliver);
         if sent {
             self.interest = Some(interest);
             self.state = TextState::Running { token };
@@ -724,7 +714,7 @@ mod tests {
     }
 
     /// Takes the job and never answers: each test hands `finish` the result it wants.
-    fn fake_submit(job: Job, _done: Deliver) -> bool {
+    fn fake_submit(job: Job, _: bool, _: Weak<()>, _done: Deliver) -> bool {
         JOBS.with(|j| j.borrow_mut().push(job));
         true
     }
@@ -1633,8 +1623,7 @@ mod tests {
         let path = shape.close().unwrap();
         let (send, received) = std::sync::mpsc::channel();
         let sink = TextSink::new(move |done| send.send(done).unwrap());
-        let mut t = actions();
-        t.submit_opaque = Some(recognise);
+        let mut t = TextActions::with_submit(true, recognise);
         let mut picture = Bitmap::new(path.bounds().size());
         picture.bgra.fill(255);
         path.clear_outside(&mut picture.bgra);
@@ -1660,8 +1649,7 @@ mod tests {
             true
         }
 
-        let mut t = TextActions::with_submit(true, fake_submit);
-        t.submit_opaque = Some(record);
+        let mut t = TextActions::with_submit(true, record);
         assert!(t.start(picture(), &sink()).is_some());
         assert!(
             t.start_selection(picture(), ScanMask::CheckAlpha, false, &sink())

@@ -9959,7 +9959,7 @@ mod tests {
         static IMAGES: Cell<usize> = const { Cell::new(0) };
     }
 
-    fn keep_job(job: snip_ocr::Job, done: Reply) -> bool {
+    fn keep_job(job: snip_ocr::Job, _: bool, _: std::sync::Weak<()>, done: Reply) -> bool {
         JOBS.with(|j| j.borrow_mut().push((job, done)));
         true
     }

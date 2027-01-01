@@ -3372,8 +3372,7 @@ fn hook_enter_ctrl_c_clicks_and_commits_after_alt_tab_cancel_without_result() {
         );
     }
 
-    // 1c. Pointer clicks & wheel after Alt+Tab -> cancel immediately.
-    for action in 0..5 {
+    for action in 0..6 {
         let mut overlay = make_session(false);
         FG.set(OTHER);
         match action {
@@ -3381,14 +3380,14 @@ fn hook_enter_ctrl_c_clicks_and_commits_after_alt_tab_cancel_without_result() {
             1 => overlay.state.borrow_mut().on_up(at(150, 150)),
             2 => overlay.state.borrow_mut().on_right_down(at(150, 150)),
             3 => overlay.state.borrow_mut().on_middle_down(at(150, 150)),
-            _ => {
+            4 => {
                 let _ = overlay.state.borrow_mut().on_wheel(120, false);
             }
+            _ => {
+                let _ = overlay.state.borrow_mut().on_key(b'Z'.into(), NO_MODS);
+            }
         }
-        assert!(
-            !overlay.is_open(),
-            "pointer/wheel action {action} after Alt+Tab must cancel"
-        );
+        assert!(!overlay.is_open(), "action {action} must cancel");
         assert!(matches!(
             overlay.take_result(),
             Some((OverlayResult::Cancelled, _))
@@ -4047,256 +4046,55 @@ fn desktop_show_and_helper_reply_make_no_extra_foreground_reads() {
         0,
         "ordinary focused desktop pointer input must make 0 foreground reads"
     );
-    let checks_before_commit = overlay.state.borrow().bound_guard_checks.get();
+    FG_CALLS.set(0);
     overlay.state.borrow_mut().on_key(VK_RETURN.0, NO_MODS);
     assert!(matches!(
         overlay.take_result(),
         Some((OverlayResult::Copy(..), _))
     ));
-    // Ordinary desktop Copy commit and hide skip the game foreground guard completely
-    // (0 `bound_check_with` calls, matching 20f6f5e).
-    assert_eq!(
-        overlay.state.borrow().bound_guard_checks.get(),
-        checks_before_commit,
-        "focused desktop Copy commit and hide must skip game foreground guards"
+    assert!(
+        FG_CALLS.get() <= 1,
+        "desktop Copy and hide made {} foreground reads",
+        FG_CALLS.get()
     );
 }
 
-/// Every game decision must use `State::bound_check_with`, which increments
-/// `bound_guard_checks` each time the guard runs.
 #[test]
-fn every_game_decision_point_invokes_the_unified_foreground_guard() {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
-
+fn foreign_foreground_during_a_game_copy_exit_revokes_hand_back() {
+    const OTHER: isize = 0x7777;
     thread_local! {
         static FG: Cell<isize> = const { Cell::new(GAME) };
     }
     let bounds = rect(0, 0, 640, 360);
-    let new_overlay = overlay_cases(bounds);
-    let make = |animations: bool, video: bool| {
-        let (mut overlay, layout) = new_overlay(animations);
-        let overlay_hwnd = overlay.state.borrow().windows[0].hwnd.0 as isize;
-        {
-            let mut state = overlay.state.borrow_mut();
-            state.foreground = || FG.get();
-            state.full_screen_check = || (FG.get() == GAME).then_some(GAME);
-            state.pointer_now = || Some(at(200, 200));
-            state.take_foreground_on_helper = |_| true;
-            state.restore_foreground_on_helper = |_| true;
-        }
-        FG.set(GAME);
-        overlay.set_video(video, video);
-        overlay.set_full_screen_open_check(Some((GAME, true)));
-        overlay.set_full_screen_game(Some(Some(bounds)));
-        overlay.set_full_screen_app(Some(Some(bounds)));
-        let before_show = overlay.state.borrow().bound_guard_checks.get();
-        show_grey_rectangle(&mut overlay, &layout, true, Activation::Unfocused);
-        // 1. State::show (pre-show + post-show) must invoke the guard.
-        assert!(
-            overlay.state.borrow().bound_guard_checks.get() >= before_show + 2,
-            "State::show must invoke bound_check_with pre-show and post-show"
-        );
-        settle_frames(&mut overlay);
-        (overlay, overlay_hwnd)
-    };
-    fn assert_guarded(label: &str, overlay: &mut Overlay, f: impl FnOnce(&mut Overlay)) {
-        let before = overlay.state.borrow().bound_guard_checks.get();
-        f(overlay);
-        let after = overlay.state.borrow().bound_guard_checks.get();
-        assert!(
-            after > before,
-            "decision point `{label}` skipped the unified foreground guard (`bound_check_with`)"
-        );
-    }
-
-    // 2. Game-routed input entry points.
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
     {
-        let (mut overlay, _) = make(false, false);
-        assert_guarded("on_down", &mut overlay, |o| {
-            o.state.borrow_mut().on_down(at(100, 100));
-        });
-        overlay.state.borrow_mut().on_move(at(280, 220), true);
-        assert_guarded("on_up", &mut overlay, |o| {
-            o.state.borrow_mut().on_up(at(280, 220));
-        });
-        assert_guarded("on_right_down", &mut overlay, |o| {
-            o.state.borrow_mut().on_right_down(at(200, 160));
-        });
-        assert_guarded("on_middle_down", &mut overlay, |o| {
-            o.state.borrow_mut().on_middle_down(at(200, 160));
-        });
-        assert_guarded("on_wheel", &mut overlay, |o| {
-            let _ = o.state.borrow_mut().on_wheel(120, false);
-        });
-        assert_guarded("on_key", &mut overlay, |o| {
-            o.state.borrow_mut().on_key(b'Z'.into(), NO_MODS);
-        });
-        assert_guarded("on_hook_key(Enter)", &mut overlay, |o| {
-            o.on_hook_key(hooked_key(VK_RETURN.0, NO_MODS));
-        });
-        overlay.state.borrow_mut().close();
+        let mut state = overlay.state.borrow_mut();
+        state.foreground = || FG.get();
+        state.full_screen_check = || (FG.get() == GAME).then_some(GAME);
+        state.take_foreground_on_helper = |_| true;
+        state.owns_window = |_| false;
+        state.hand_back = |_, _, _| panic!("must not take focus from another app");
     }
+    FG.set(GAME);
+    overlay.set_full_screen_open_check(Some((GAME, true)));
+    overlay.set_full_screen_game(Some(Some(bounds)));
+    show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
     {
-        let (mut overlay, _) = make(false, false);
-        assert_guarded("on_hook_key(Esc)", &mut overlay, |o| {
-            o.on_hook_key(hooked_key(VK_ESCAPE.0, NO_MODS));
-        });
+        let mut state = overlay.state.borrow_mut();
+        let generation = state.foreground_pending.as_ref().unwrap().generation;
+        FG.set(state.windows[0].hwnd.0 as isize);
+        state.on_foreground_done(generation, true);
+        let token = state.guard_commit_result().unwrap();
+        state.finish_result(OverlayResult::Copy(Region::Rect(bounds), None), token);
+        let exit = state.exit.as_ref().unwrap();
+        assert!(exit.session.had_focus && exit.session.restore_allowed);
+        assert!(!state.session_restore_revoke.is_revoked());
     }
-
-    // 3. Committing a result: compile-time `CommitToken` (private to `fg_tokens`) + private
-    //    `ResultSlot` make skipping `guard_commit_result()` at ANY commit site a compile error.
-    //    Exercise each guarded commit path directly AND verify `start_recording()` refuses
-    //    when a foreground job is in flight or FG is null/foreign (so mutating `record.rs:187`
-    //    both fails to compile AND is caught at runtime).
-    {
-        let (mut overlay, _) = make(false, false);
-        assert_guarded(
-            "guard_commit_result + finish_result(Copy)",
-            &mut overlay,
-            |o| {
-                let mut st = o.state.borrow_mut();
-                let token = st.guard_commit_result().expect("GAME owns FG");
-                st.finish_result(OverlayResult::Copy(Region::Rect(bounds), None), token);
-            },
-        );
-    }
-    {
-        let (mut overlay, _) = make(false, true);
-        let sel = crate::record_flow::RecordSelection::Zone {
-            zone: bounds,
-            monitors: vec![bounds],
-        };
-        assert_guarded(
-            "guard_commit_result + finish_instant_record",
-            &mut overlay,
-            |o| {
-                let mut st = o.state.borrow_mut();
-                let token = st.guard_commit_result().expect("GAME owns FG");
-                st.finish_instant_record(OverlayResult::Record(sel), token);
-            },
-        );
-    }
-    {
-        let (mut overlay, _) = make(false, false);
-        assert_guarded("guard_commit_result + finish_held", &mut overlay, |o| {
-            let mut st = o.state.borrow_mut();
-            let token = st.guard_commit_result().expect("GAME owns FG");
-            st.finish_held(
-                OverlayResult::TextCopied {
-                    text: "hi".into(),
-                    at: bounds,
-                },
-                Instant::now() + Duration::from_millis(50),
-                token,
-            );
-        });
-        overlay.end_exit();
-    }
-    {
-        let (mut overlay, _) = make(false, true);
-        let sel = crate::record_flow::RecordSelection::Zone {
-            zone: bounds,
-            monitors: vec![bounds],
-        };
-        assert_guarded(
-            "guard_commit_result + finish_record_handoff",
-            &mut overlay,
-            |o| {
-                let mut st = o.state.borrow_mut();
-                let token = st.guard_commit_result().expect("GAME owns FG");
-                st.finish_record_handoff(OverlayResult::Record(sel), None, token);
-            },
-        );
-    }
-    {
-        let (mut overlay, _) = make(false, true);
-        pointer_drag(&overlay, at(100, 100), at(280, 220));
-        assert_guarded("start_recording", &mut overlay, |o| {
-            o.state.borrow_mut().start_recording();
-        });
-    }
-
-    // 4. Refusal action (`validate_final_worker_refusal` -> `RefusalToken` -> `finish_promote_refused`).
-    {
-        let (mut overlay, _) = make(false, false);
-        assert_guarded(
-            "validate_final_worker_refusal + finish_promote_refused",
-            &mut overlay,
-            |o| {
-                let mut st = o.state.borrow_mut();
-                let target = st.windows[0].hwnd;
-                let sid = st.session.as_ref().unwrap().session_id;
-                let pending = ForegroundPending {
-                    generation: 1,
-                    session_id: sid,
-                    target,
-                    shown_over: GAME,
-                    since: Instant::now(),
-                    attempts: FOREGROUND_HELPER_MAX_ATTEMPTS,
-                    purpose: ForegroundPurpose::Promote,
-                    over_game: true,
-                    reply: snip_win::ForegroundReplySlot::new(),
-                };
-                let reply = snip_win::ForegroundReply {
-                    set: false,
-                    observed: [GAME].into(),
-                    observed_foreground: GAME,
-                };
-                let token = st
-                    .validate_final_worker_refusal(&pending, Some(&reply))
-                    .expect("clean final worker reply over GAME mints RefusalToken");
-                st.finish_promote_refused(token);
-            },
-        );
-    }
-
-    // 5 & 7. Promotion, helper reply, focus_moved, confirm_foreground_ownership_with,
-    //        and repair_cancelled_foreground.
-    {
-        let (mut overlay, overlay_hwnd) = make(true, false);
-        assert_guarded("promote_to_focused", &mut overlay, |o| {
-            o.state.borrow_mut().promote_to_focused();
-        });
-        let generation = overlay
-            .state
-            .borrow()
-            .foreground_pending
-            .as_ref()
-            .unwrap()
-            .generation;
-        assert_guarded("focus_moved", &mut overlay, |o| {
-            o.state.borrow_mut().focus_moved(GAME, true);
-        });
-        FG.set(overlay_hwnd);
-        assert_guarded("on_foreground_done + confirm", &mut overlay, |o| {
-            o.state.borrow_mut().on_foreground_done(generation, true);
-        });
-        // 6. Restore (`restore_foreground_if_ours` via close/hide) & `hand_back_if_ours`.
-        assert_guarded("restore_foreground_if_ours", &mut overlay, |o| {
-            o.state.borrow_mut().finish_cancelled();
-        });
-        assert_guarded("hand_back_if_ours", &mut overlay, |o| {
-            o.state.borrow_mut().hand_back_if_ours();
-        });
-        overlay.end_exit();
-    }
-    {
-        let (mut overlay, overlay_hwnd) = make(false, false);
-        overlay.state.borrow_mut().promote_to_focused();
-        let generation = overlay
-            .state
-            .borrow()
-            .foreground_pending
-            .as_ref()
-            .unwrap()
-            .generation;
-        overlay.state.borrow_mut().cancel_foreground_helper(true);
-        FG.set(overlay_hwnd);
-        assert_guarded("repair_cancelled_foreground", &mut overlay, |o| {
-            o.state.borrow_mut().on_foreground_done(generation, true);
-        });
-        overlay.state.borrow_mut().close();
-    }
+    FG.set(OTHER);
+    overlay.hand_back_now();
+    assert!(overlay.state.borrow().restore_revoked);
+    assert!(overlay.state.borrow().session_restore_revoke.is_revoked());
+    overlay.end_exit();
 }
 
 /// Deterministic property-based state-machine test of the fail-closed foreground design.

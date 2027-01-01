@@ -882,12 +882,7 @@ impl PinWindow {
 
 impl Drop for PinWindow {
     fn drop(&mut self) {
-        self.state.drag_boost.take();
-        self.state.motion_boost.take();
-        self.state.boost_extended.set(false);
-        let mut gate = self.state.boost_gate.get();
-        gate.invalidate_display();
-        self.state.boost_gate.set(gate);
+        self.state.invalidate_display();
         self.state.dropping.set(true);
         if self.state.destroyed.get() {
             // Its handle may name another window by now.

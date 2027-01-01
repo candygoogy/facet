@@ -2448,7 +2448,7 @@ mod tests {
             FixedCase {
                 // 7/9 prefix then alternating 5.5/11.0: 5.5 ms hits the fast-wake early exit
                 // (<= 1.35x nominal = 5.625 ms) while 11.0 ms crosses +20% of 9 ms; retaining
-                // recent_jump across 1 fast wake widens to [7, 11.0] within the jitter budget.
+                // the jump across one fast wake widens the band to [7, 11.0] within the jitter budget.
                 name: "7/9 prefix then alternating 5.5/11.0 (120 wakes)",
                 confirm_us: [7_000, 9_000, 7_000],
                 wakes: 120,
@@ -2468,7 +2468,7 @@ mod tests {
             },
             FixedCase {
                 // Asymmetric opposite-side jumps: 5.9 ms crosses -20% of 7.5 ms (6.0 ms) and
-                // 8.8 ms crosses the upper band margin while last_jump_side is latched.
+                // 8.8 ms crosses the upper band margin after the downward jump.
                 name: "steady 7.5 ms prefix then alternating 5.9/8.8 (120 wakes) + 11 ms switch",
                 confirm_us: [7_500; 3],
                 wakes: 120,
@@ -3497,8 +3497,8 @@ mod tests {
     ///    snapshots, display invalidations, idle gaps, and multiple switches per sequence (asserts
     ///    `<= 330 ms` from `switch_start` everywhere, stricter than from first wake).
     /// 3. Campaign C maximizes post-settle `11 ms` VRR switch latency after an arbitrary noisy
-    ///    prefix + 110 steady `8 ms` wakes (asserts wake-2 confirmation `<= 22 ms`, catching
-    ///    monotonic range widening).
+    ///    prefix and 220 steady `8 ms` wakes. Check the range at wake 80 and require
+    ///    confirmation within two wakes (`<= 22 ms`) after the switch.
     #[test]
     fn fixed_rate_backoff_adversarial_search_respects_rate_and_confirm_bounds() {
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4180,81 +4180,36 @@ mod tests {
         let mut total_false_alarms = 0u32;
         let mut total_resets = 0u32;
 
-        // Campaign A: 64 random restarts x 48 hill-climbing steps maximizing 1 s request count.
-        for restart in 0..64usize {
-            let mut cur = make_genome(&mut rng, restart, 0);
-            let mut cur_eval = evaluate(&cur, false);
-            best_in_1s = best_in_1s.max(cur_eval.max_in_1s);
-            best_confirm_us = best_confirm_us.max(cur_eval.max_confirm_us);
-            total_switches += cur_eval.switches_tested;
-            total_false_alarms += cur_eval.false_alarms_triggered;
-            total_resets += cur_eval.resets_applied;
-
-            for _ in 0..48usize {
-                let mut cand = cur.clone();
-                mutate_genome(&mut rng, &mut cand, 0);
-                let cand_eval = evaluate(&cand, false);
-                best_in_1s = best_in_1s.max(cand_eval.max_in_1s);
-                best_confirm_us = best_confirm_us.max(cand_eval.max_confirm_us);
-                total_switches += cand_eval.switches_tested;
-                total_false_alarms += cand_eval.false_alarms_triggered;
-                total_resets += cand_eval.resets_applied;
-                if (cand_eval.max_in_1s, cand_eval.total_reqs)
-                    >= (cur_eval.max_in_1s, cur_eval.total_reqs)
-                {
-                    cur = cand;
-                    cur_eval = cand_eval;
+        for (campaign, steps) in [(0, 48), (1, 48), (2, 12)] {
+            let settle = campaign == 2;
+            let mut score = |genome: &[AdvStep]| {
+                let summary = evaluate(genome, settle);
+                best_in_1s = best_in_1s.max(summary.max_in_1s);
+                if !settle {
+                    best_confirm_us = best_confirm_us.max(summary.max_confirm_us);
                 }
-            }
-        }
-
-        // Campaign B: 64 random restarts x 48 hill-climbing steps maximizing VRR confirm latency.
-        for restart in 0..64usize {
-            let mut cur = make_genome(&mut rng, restart, 1);
-            let mut cur_eval = evaluate(&cur, false);
-            best_in_1s = best_in_1s.max(cur_eval.max_in_1s);
-            best_confirm_us = best_confirm_us.max(cur_eval.max_confirm_us);
-            total_switches += cur_eval.switches_tested;
-            total_false_alarms += cur_eval.false_alarms_triggered;
-            total_resets += cur_eval.resets_applied;
-
-            for _ in 0..48usize {
-                let mut cand = cur.clone();
-                mutate_genome(&mut rng, &mut cand, 1);
-                let cand_eval = evaluate(&cand, false);
-                best_in_1s = best_in_1s.max(cand_eval.max_in_1s);
-                best_confirm_us = best_confirm_us.max(cand_eval.max_confirm_us);
-                total_switches += cand_eval.switches_tested;
-                total_false_alarms += cand_eval.false_alarms_triggered;
-                total_resets += cand_eval.resets_applied;
-                if cand_eval.max_confirm_us >= cur_eval.max_confirm_us {
-                    cur = cand;
-                    cur_eval = cand_eval;
-                }
-            }
-        }
-
-        // Campaign C: 64 random restarts x 12 hill-climbing steps maximizing post-settle 11 ms
-        // VRR confirmation latency after steady 8 ms wakes (catches monotonic widening).
-        for restart in 0..64usize {
-            let mut cur = make_genome(&mut rng, restart, 2);
-            let mut cur_eval = evaluate(&cur, true);
-            best_in_1s = best_in_1s.max(cur_eval.max_in_1s);
-            total_switches += cur_eval.switches_tested;
-            total_false_alarms += cur_eval.false_alarms_triggered;
-            total_resets += cur_eval.resets_applied;
-
-            for _ in 0..12usize {
-                let mut cand = cur.clone();
-                mutate_genome(&mut rng, &mut cand, 2);
-                let cand_eval = evaluate(&cand, true);
-                best_in_1s = best_in_1s.max(cand_eval.max_in_1s);
-                total_switches += cand_eval.switches_tested;
-                total_false_alarms += cand_eval.false_alarms_triggered;
-                total_resets += cand_eval.resets_applied;
-                if cand_eval.max_confirm_us >= cur_eval.max_confirm_us {
-                    cur = cand;
-                    cur_eval = cand_eval;
+                total_switches += summary.switches_tested;
+                total_false_alarms += summary.false_alarms_triggered;
+                total_resets += summary.resets_applied;
+                summary
+            };
+            for restart in 0..64 {
+                let mut cur = make_genome(&mut rng, restart, campaign);
+                let mut cur_eval = score(&cur);
+                for _ in 0..steps {
+                    let mut cand = cur.clone();
+                    mutate_genome(&mut rng, &mut cand, campaign);
+                    let cand_eval = score(&cand);
+                    let accept = if campaign == 0 {
+                        (cand_eval.max_in_1s, cand_eval.total_reqs)
+                            >= (cur_eval.max_in_1s, cur_eval.total_reqs)
+                    } else {
+                        cand_eval.max_confirm_us >= cur_eval.max_confirm_us
+                    };
+                    if accept {
+                        cur = cand;
+                        cur_eval = cand_eval;
+                    }
                 }
             }
         }

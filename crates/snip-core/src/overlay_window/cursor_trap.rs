@@ -52,7 +52,6 @@ struct SnapState {
     prev_delta: (i64, i64),
     away: bool,
     returns: [Option<Instant>; SNAP_RETURN_COUNT],
-    return_len: usize,
 }
 
 #[derive(Debug)]
@@ -74,39 +73,17 @@ impl SnapState {
             prev_delta: (0, 0),
             away: false,
             returns: [None; SNAP_RETURN_COUNT],
-            return_len: 0,
         }
     }
 
-    /// Prunes return timestamps older than [`WINDOW`], appends `now`, and returns the new
-    /// count within the window (keeping the newest timestamps if already at capacity).
     fn record_return(&mut self, now: Instant) -> usize {
-        let valid = self
-            .returns
+        self.returns.rotate_right(1);
+        self.returns[0] = Some(now);
+        self.returns
             .iter()
-            .take(self.return_len)
             .flatten()
             .filter(|ts| now.saturating_duration_since(**ts) <= WINDOW)
-            .count();
-        let skip = valid.saturating_sub(SNAP_RETURN_COUNT - 1);
-        let mut kept = [None; SNAP_RETURN_COUNT];
-        let mut len = 0;
-        for ts in self
-            .returns
-            .iter()
-            .take(self.return_len)
-            .flatten()
-            .filter(|ts| now.saturating_duration_since(**ts) <= WINDOW)
-            .skip(skip)
-        {
-            kept[len] = Some(*ts);
-            len += 1;
-        }
-        kept[len] = Some(now);
-        len += 1;
-        self.returns = kept;
-        self.return_len = len;
-        len
+            .count()
     }
 }
 
@@ -147,7 +124,7 @@ impl CursorTrap {
 
         if dist_sq(pos, s.anchor) >= SNAP_EXCURSION_SQ {
             let dot = s.prev_delta.0 * delta.0 + s.prev_delta.1 * delta.1;
-            if s.return_len == 0 && s.away && dot < 0 {
+            if s.returns[0].is_none() && s.away && dot < 0 {
                 // Direction reversed away from an unconfirmed anchor (e.g. the first move
                 // arrived mid-excursion): adopt the turnaround pixel as the new anchor.
                 s.anchor = s.prev_pos;
