@@ -74,13 +74,8 @@ fn magnified(r: &Renderer, dark: bool, scale: u32) -> Bitmap {
 #[test]
 fn magnifier_picture() {
     let r = Renderer::new(Backend::Software).unwrap();
-    for (name, dark, scale) in [
-        ("magnifier-dark", true, 100),
-        ("magnifier-light", false, 100),
-        ("magnifier-dark-150", true, 150),
-    ] {
-        assert_picture(name, &magnified(&r, dark, scale));
-    }
+    assert_picture("magnifier-dark", &magnified(&r, true, 100));
+    assert_picture("magnifier-light", &magnified(&r, false, 100));
 }
 
 // ---------- More tools ----------

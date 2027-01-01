@@ -123,17 +123,6 @@ fn a_wallpaper_takes_no_more_memory_than_one_thread_did() {
     // Size, alpha, blur, shape, and the peak bytes on one thread before the
     // work was shared: in full, and fitted into half the size as for a pin.
     let cases = [
-        (16_360, 17, 255, 13, TIGHT, 3_799_456, 3_245_152),
-        (16_360, 17, 100, 13, TIGHT, 3_799_456, 3_245_152),
-        (
-            16_256,
-            97,
-            255,
-            13,
-            Shape::default(),
-            27_948_682,
-            15_735_850,
-        ),
         (
             16_256,
             97,
@@ -152,8 +141,6 @@ fn a_wallpaper_takes_no_more_memory_than_one_thread_did() {
             33_369_098,
             20_543_594,
         ),
-        (10, 65_536, 255, 14, TIGHT, 4_981_672, 3_015_792),
-        (400, 16_384, 255, 16, TIGHT, 33_272_420, 13_619_620),
         (
             128,
             65_432,

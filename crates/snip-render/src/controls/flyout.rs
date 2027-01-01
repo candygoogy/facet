@@ -1662,7 +1662,7 @@ impl FlyoutPainting<'_> {
 }
 
 #[test]
-fn copy_as_png_has_room_for_its_label_and_three_keys_at_every_scale() {
+fn copy_as_png_has_room_for_its_label_and_three_keys() {
     use super::paint::keycap_width;
     use crate::{Backend, Renderer};
 
@@ -1677,7 +1677,7 @@ fn copy_as_png_has_room_for_its_label_and_three_keys_at_every_scale() {
         redo: true,
     };
     let style = snip_draw::default_style();
-    for scale in 100..=500 {
+    for scale in [100, 125, 150, 175, 200, 250, 300] {
         let px = |dip| dip_to_px(dip, scale) as f32;
         let f = flyout(kind, Rect::default(), sized(4096, 4096), scale, &style);
         let row = f

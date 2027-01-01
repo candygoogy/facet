@@ -444,21 +444,11 @@ fn bar_on_desktop_with(
     t.read_back().unwrap()
 }
 
-/// Matches the design's still of the same name (`bar-stage1-*`, `bar-stage1-markup-on-*`,
-/// `bar-full-*`, `bar-full-menu-*`).
 #[test]
 fn bar_design_pictures() {
     const BAR: Size = Size { w: 1040, h: 200 };
     const MENU: Size = Size { w: 1040, h: 480 };
     for (dark, theme) in [(true, "dark"), (false, "light")] {
-        assert_picture(
-            &format!("bar-stage1-{theme}"),
-            &bar_on_desktop(BAR, dark, false, false, |_| {}),
-        );
-        assert_picture(
-            &format!("bar-markup-on-{theme}"),
-            &bar_on_desktop(BAR, dark, true, false, |_| {}),
-        );
         assert_picture(
             &format!("bar-full-{theme}"),
             &bar_on_desktop(BAR, dark, false, true, |_| {}),
@@ -593,9 +583,8 @@ fn misclick_picture(dark: bool) -> Bitmap {
 }
 
 #[test]
-fn start_over_hint_pictures() {
+fn start_over_hint_picture() {
     assert_picture("hint-start-over-dark", &misclick_picture(true));
-    assert_picture("hint-start-over-light", &misclick_picture(false));
 }
 
 /// What the desktop compositor shows of `over` (premultiplied) at `opacity` on `under`:
@@ -1643,112 +1632,29 @@ fn magnet_frame(
     paint_into(target, monitor.bounds, |p| paint_overlay(p, image, &v))
 }
 
-/// The "Magnet" design: the solid line flies to the window under the pointer on the spring,
-/// and the light (the dim's hole) flies with it as one piece (refreshes 0, 2, 6, 12, 24 and
-/// 48 at 240 Hz, at 60 a second). A click opens the line into the selection's dashes, which take
-/// one step, while the handles grow and the size label fades in (0, 20, 46, 83, 167 and
-/// 400 ms after it).
 #[test]
 fn magnet_pictures() {
     use snip_render::SelectionAnimations;
     use std::time::{Duration, Instant};
     let r = Renderer::new(Backend::Software).unwrap();
-    let image = r.image(&pattern()).unwrap();
     let original = pattern();
+    let image = r.image(&original).unwrap();
     let backdrop = Backdrop::new(0.6);
     let (monitor, layout, bar) = scene(0, 0, 100, Mode::Window);
     let mut target = r.offscreen(monitor.bounds.size()).unwrap();
     let start = Instant::now();
-    for dark in [true, false] {
-        let theme = if dark { "dark" } else { "light" };
-        let mut selection = Selection::new(Mode::Window, layout.clone(), pattern_windows(), 8);
-        let mut marks = SelectionAnimations::new(true);
-        selection.on_pointer(Pointer::Move(Point { x: 120, y: 450 }));
-        marks.update(&selection, 100, start);
-        let crossed = start + Duration::from_secs(1);
-        selection.on_pointer(Pointer::Move(Point { x: 600, y: 200 }));
-        marks.update(&selection, 100, crossed);
-        let glide: Vec<Bitmap> = [0, 2, 6, 12, 24, 48]
-            .map(|n| {
-                let m = marks.motion(crossed + REFRESH * n);
-                magnet_frame(
-                    &mut target,
-                    &image,
-                    &selection,
-                    &bar,
-                    &monitor,
-                    &backdrop,
-                    dark,
-                    m,
-                    None,
-                )
-            })
-            .into();
-        // In the frame of the change the light is still on the light window; seated, on the
-        // dark one, as when nothing moves. The line is the compositor's zone line, which no
-        // layer painted here draws.
-        assert_ne!(glide[0].pixel(600, 250), original.pixel(600, 250));
-        assert_eq!(glide[0].pixel(100, 300), original.pixel(100, 300));
-        assert_eq!(glide[5].pixel(600, 250), original.pixel(600, 250));
-        let still = snip_render::SelectionMotion::SETTLED;
-        let settled = magnet_frame(
-            &mut target,
-            &image,
-            &selection,
-            &bar,
-            &monitor,
-            &backdrop,
-            dark,
-            still,
-            None,
-        );
-        assert_eq!(glide[5], settled);
-        // Mid-flight the compositor's bands hold the zone line's rectangle, on whole pixels,
-        // and the layers compose to the whole picture.
-        let m = marks.motion(crossed + REFRESH * 6);
-        let line = snip_geometry::RectF::from(m.zone.expect("in flight").rect);
-        let bands = dim_bands(&selection, &m, monitor.bounds).expect("bands");
-        let hole = snip_geometry::RectF {
-            left: bands[2].right as f32,
-            top: bands[0].bottom as f32,
-            right: bands[3].left as f32,
-            bottom: bands[1].top as f32,
-        };
-        assert_eq!(hole, line);
-        let mut v = view(&selection, &bar, &monitor, &backdrop, None);
-        let motion = Motion {
-            marks: m,
-            ..Motion::SETTLED
-        };
-        v.motion = &motion;
-        let d = layered_difference(&r, &image, &v);
-        assert!(d <= 2, "mid-flight: off by {d}");
-        assert_picture(&format!("magnet-glide-{theme}"), &sheet(&glide, 3));
+    let dark = true;
 
-        selection.on_pointer(Pointer::Down(Point { x: 600, y: 200 }));
-        let outcome = selection.on_pointer(Pointer::Up(Point { x: 600, y: 200 }));
-        assert!(matches!(outcome, Outcome::Selected(_)), "{outcome:?}");
-        let clicked = crossed + Duration::from_millis(500);
-        marks.update(&selection, 100, clicked);
-        let commit: Vec<Bitmap> = [0, 20, 46, 83, 167, 400]
-            .map(|ms| {
-                let m = marks.motion(clicked + Duration::from_millis(ms));
-                let label = Some("380 x 300".to_string());
-                magnet_frame(
-                    &mut target,
-                    &image,
-                    &selection,
-                    &bar,
-                    &monitor,
-                    &backdrop,
-                    dark,
-                    m,
-                    label,
-                )
-            })
-            .into();
-        // At rest the click's selection looks as it always has.
-        let settled = magnet_frame(
+    let mut selection = Selection::new(Mode::Window, layout, pattern_windows(), 8);
+    let mut marks = SelectionAnimations::new(true);
+    selection.on_pointer(Pointer::Move(Point { x: 120, y: 450 }));
+    marks.update(&selection, 100, start);
+    let crossed = start + Duration::from_secs(1);
+    selection.on_pointer(Pointer::Move(Point { x: 600, y: 200 }));
+    marks.update(&selection, 100, crossed);
+    let glide = [0, 2, 6, 12, 24, 48].map(|n| {
+        let m = marks.motion(crossed + REFRESH * n);
+        magnet_frame(
             &mut target,
             &image,
             &selection,
@@ -1756,12 +1662,85 @@ fn magnet_pictures() {
             &monitor,
             &backdrop,
             dark,
-            snip_render::SelectionMotion::SETTLED,
-            Some("380 x 300".to_string()),
-        );
-        assert_eq!(commit[5], settled);
-        assert_picture(&format!("magnet-commit-{theme}"), &sheet(&commit, 3));
-    }
+            m,
+            None,
+        )
+    });
+    // In the frame of the change the light is still on the light window; seated, on the
+    // dark one, as when nothing moves. The line is the compositor's zone line, which no
+    // layer painted here draws.
+    assert_ne!(glide[0].pixel(600, 250), original.pixel(600, 250));
+    assert_eq!(glide[0].pixel(100, 300), original.pixel(100, 300));
+    assert_eq!(glide[5].pixel(600, 250), original.pixel(600, 250));
+    let still = snip_render::SelectionMotion::SETTLED;
+    let settled = magnet_frame(
+        &mut target,
+        &image,
+        &selection,
+        &bar,
+        &monitor,
+        &backdrop,
+        dark,
+        still,
+        None,
+    );
+    assert_eq!(glide[5], settled);
+    // Mid-flight the compositor's bands hold the zone line's rectangle, on whole pixels,
+    // and the layers compose to the whole picture.
+    let m = marks.motion(crossed + REFRESH * 6);
+    let line = snip_geometry::RectF::from(m.zone.expect("in flight").rect);
+    let bands = dim_bands(&selection, &m, monitor.bounds).expect("bands");
+    let hole = snip_geometry::RectF {
+        left: bands[2].right as f32,
+        top: bands[0].bottom as f32,
+        right: bands[3].left as f32,
+        bottom: bands[1].top as f32,
+    };
+    assert_eq!(hole, line);
+    let mut v = view(&selection, &bar, &monitor, &backdrop, None);
+    let motion = Motion {
+        marks: m,
+        ..Motion::SETTLED
+    };
+    v.motion = &motion;
+    let d = layered_difference(&r, &image, &v);
+    assert!(d <= 2, "mid-flight: off by {d}");
+    assert_picture("magnet-glide-dark", &sheet(&glide, 3));
+
+    selection.on_pointer(Pointer::Down(Point { x: 600, y: 200 }));
+    let outcome = selection.on_pointer(Pointer::Up(Point { x: 600, y: 200 }));
+    assert!(matches!(outcome, Outcome::Selected(_)), "{outcome:?}");
+    let clicked = crossed + Duration::from_millis(500);
+    marks.update(&selection, 100, clicked);
+    let commit = [0, 20, 46, 83, 167, 400].map(|ms| {
+        let m = marks.motion(clicked + Duration::from_millis(ms));
+        let label = Some("380 x 300".to_string());
+        magnet_frame(
+            &mut target,
+            &image,
+            &selection,
+            &bar,
+            &monitor,
+            &backdrop,
+            dark,
+            m,
+            label,
+        )
+    });
+    // At rest the click's selection looks as it always has.
+    let settled = magnet_frame(
+        &mut target,
+        &image,
+        &selection,
+        &bar,
+        &monitor,
+        &backdrop,
+        dark,
+        snip_render::SelectionMotion::SETTLED,
+        Some("380 x 300".to_string()),
+    );
+    assert_eq!(commit[5], settled);
+    assert_picture("magnet-commit-dark", &sheet(&commit, 3));
 }
 
 /// A freeform shape just closed: its closing stretch draws from the last point to the

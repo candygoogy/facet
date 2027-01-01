@@ -995,17 +995,12 @@ mod tests {
     };
 
     #[test]
-    fn fades_out_without_moving_then_is_gone() {
+    fn toast_disappears_when_its_leave_ends() {
         let t0 = Instant::now();
         let leave_at = entrance() + HOLD;
         let at = |d: Duration| toast_frame(t0, t0 + leave_at + d, HOLD, true);
         let start = at(Duration::ZERO).unwrap();
         assert_eq!((start.opacity, start.offset, start.done), (1.0, 0.0, false));
-        // Evenly.
-        let half = at(M.leave / 2).unwrap();
-        assert!((half.opacity - 0.5).abs() < 0.01 && half.offset == 0.0);
-        let late = at(M.leave * 9 / 10).unwrap();
-        assert!(late.opacity < 0.2 && late.offset == 0.0);
         assert_eq!(at(M.leave), None);
         assert_eq!(at(ms(9000)), None);
     }

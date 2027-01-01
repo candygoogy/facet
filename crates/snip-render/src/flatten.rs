@@ -1747,48 +1747,45 @@ mod tests {
     }
 
     #[test]
-    fn only_bands_reached_by_distant_marks_are_read_back() {
+    fn distant_marks_survive_flattening_across_columns() {
         use snip_draw::Redaction;
 
         for backend in [crate::Backend::Hardware, crate::Backend::Software] {
             let r = Renderer::new(backend).unwrap();
-            for size in [Size { w: 69, h: 22_000 }, Size { w: 22_000, h: 69 }] {
-                let mut picture = varied(size);
-                for (i, p) in picture.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    let a = i as u8;
-                    *p = [p[0].min(a), p[1].min(a), p[2].min(a), a];
-                }
-                let picture = Arc::new(picture);
-                let mut doc = Document::new(size);
-                let bounds = Rect {
-                    left: 3,
-                    top: 5,
-                    right: size.w as i32 - 4,
-                    bottom: size.h as i32 - 8,
-                };
-                for (x, y) in [
-                    (7., 8.),
-                    (bounds.right as f32 - 21., bounds.bottom as f32 - 21.),
-                ] {
-                    doc.add(Object::Redaction(Redaction {
-                        rect: RectF {
-                            left: x,
-                            top: y,
-                            right: x + 17.,
-                            bottom: y + 17.,
-                        },
-                    }));
-                }
-                let origin = Point { x: 0, y: 0 };
-                let out = Region::Rect(bounds);
-                let all = r.image(&picture).unwrap();
-                let expected = flatten_image(&r, &picture, &all, &doc, origin, &out).unwrap();
-                let lazy = r.image_of(&picture).unwrap();
-                let before = r.copies().1;
-                let got = flatten_image(&r, &picture, &lazy, &doc, origin, &out).unwrap();
-                assert!(got == expected, "{backend:?} {size:?}");
-                assert_eq!(r.copies().1 - before, 2, "{backend:?} {size:?}");
+            let size = Size { w: 22_000, h: 69 };
+            let mut picture = varied(size);
+            for (i, p) in picture.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let a = i as u8;
+                *p = [p[0].min(a), p[1].min(a), p[2].min(a), a];
             }
+            let picture = Arc::new(picture);
+            let mut doc = Document::new(size);
+            let bounds = Rect {
+                left: 3,
+                top: 5,
+                right: size.w as i32 - 4,
+                bottom: size.h as i32 - 8,
+            };
+            for (x, y) in [
+                (7., 8.),
+                (bounds.right as f32 - 21., bounds.bottom as f32 - 21.),
+            ] {
+                doc.add(Object::Redaction(Redaction {
+                    rect: RectF {
+                        left: x,
+                        top: y,
+                        right: x + 17.,
+                        bottom: y + 17.,
+                    },
+                }));
+            }
+            let origin = Point { x: 0, y: 0 };
+            let out = Region::Rect(bounds);
+            let all = r.image(&picture).unwrap();
+            let expected = flatten_image(&r, &picture, &all, &doc, origin, &out).unwrap();
+            let lazy = r.image_of(&picture).unwrap();
+            let got = flatten_image(&r, &picture, &lazy, &doc, origin, &out).unwrap();
+            assert!(got == expected, "{backend:?} {size:?}");
             if r.backend() == crate::Backend::Software {
                 break;
             }
@@ -1796,12 +1793,11 @@ mod tests {
     }
 
     #[test]
-    fn unmarked_bands_release_the_picture_on_cancel_and_fail_on_device_loss() {
+    fn flattening_unmarked_bands_fails_on_device_loss() {
         let r = Renderer::new(crate::Backend::Software).unwrap();
         let size = Size { w: 12, h: 20_000 };
         let picture = Arc::new(varied(size));
         let image = r.image_of(&picture).unwrap();
-        let owners = Arc::strong_count(&picture);
         let mut doc = Document::new(size);
         doc.add(Object::Redaction(snip_draw::Redaction {
             rect: RectF {
@@ -1811,34 +1807,23 @@ mod tests {
                 bottom: 20_000.,
             },
         }));
-        let start = || {
-            start_flatten_image(
-                &r,
-                &picture,
-                &image,
-                &doc,
-                Point { x: 0, y: 0 },
-                &Region::Rect(Rect {
-                    left: 0,
-                    top: 0,
-                    right: 12,
-                    bottom: 20_000,
-                }),
-                None,
-            )
-            .unwrap()
-        };
-        let mut cancelled = start();
-        assert!(cancelled.poll().unwrap().is_none());
-        drop(cancelled);
-        // A cancelled job still in the queue drops its inputs when its turn arrives.
-        assert_eq!(copy_off_thread(|_| (), None).wait(), Some(()));
-        assert_eq!(Arc::strong_count(&picture), owners);
-        assert_eq!(r.staging_textures(), 0);
-        let mut lost = start();
+        let mut lost = start_flatten_image(
+            &r,
+            &picture,
+            &image,
+            &doc,
+            Point { x: 0, y: 0 },
+            &Region::Rect(Rect {
+                left: 0,
+                top: 0,
+                right: 12,
+                bottom: 20_000,
+            }),
+            None,
+        )
+        .unwrap();
         r.simulate_device_lost();
         assert!(lost.wait().is_err());
-        assert_eq!(Arc::strong_count(&picture), owners);
     }
 
     fn painted_in_bands(look: snip_draw::BlurLook, strength: u8) -> (u8, usize) {

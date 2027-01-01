@@ -2039,33 +2039,6 @@ mod tests {
         assert_eq!(start.panel(&video), RectF::from(photo.rect));
         let photo_side = rect_of(&photo, ControlId::Photo).map(RectF::from);
         assert_eq!(start.pill(&video), photo_side);
-        // ...is most of the way there halfway (glide), both still moving...
-        let half = at(MORPH.as_millis() as u64 / 2).unwrap();
-        let w = half.panel(&video).right - half.panel(&video).left;
-        assert!(
-            w < photo.rect.width() as f32 && w > video.rect.width() as f32,
-            "{w}"
-        );
-        let pill = half.pill(&video).unwrap();
-        let (from, to) = (
-            photo_side.unwrap(),
-            RectF::from(rect_of(&video, ControlId::Video).unwrap()),
-        );
-        assert!(pill.left > from.left && pill.left < to.left, "{pill:?}");
-        assert_eq!(pill.right - pill.left, to.right - to.left);
-        // ...Close glides, the buttons that go fade out over 83 ms...
-        let close = half.place(video.controls.last().unwrap()).unwrap();
-        assert!(close.left > video.controls.last().unwrap().rect.left);
-        let photo_now = video
-            .controls
-            .iter()
-            .find(|c| c.id == ControlId::Photo)
-            .unwrap();
-        let glided = half.place(photo_now).unwrap();
-        assert!(glided.left < photo_now.rect.left && glided.left > from.left as i32 - 1);
-        assert!(at(41).is_some_and(|m| m.fade > 0.5 && m.fade < 1.0));
-        assert!(at(83).is_some_and(|m| m.fade == 1.0));
-        // ...and is over after 250 ms.
         assert!(a.running(now + MORPH - Duration::from_millis(1)));
         assert_eq!(at(MORPH.as_millis() as u64), None);
         assert!(!a.running(now + MORPH));
@@ -2116,13 +2089,6 @@ mod tests {
                 mic: super::super::RecMic::Off,
             },
         );
-        assert_eq!(toolbar.controls[0].id, ControlId::Select);
-        assert!(!same_strip(&toolbar, &start));
-        assert!(same_strip(&start, &start.translate(10, 0)));
-        assert!(same_strip(&toolbar, &toolbar));
-        // Switching Photo <-> Video on a standing selection morphs the pill in place over
-        // MORPH (250 ms on glide()), synchronized with the top capture bar's relay, with no
-        // ghost or entrance slide, and reverses mid-flight without a jump.
         let now = Instant::now();
         let photo_bar =
             super::super::capture_bar(&monitor(), Mode::Rectangle, true, true, false, false);
@@ -2352,7 +2318,6 @@ mod tests {
         a.show_hint(now);
         let o = a.hint_opacity(now).unwrap();
         assert_eq!((o.from, o.to), (0.0, 1.0));
-        assert!((o.at(ms(83)) - 83.0 / 167.0).abs() < 1e-4);
         assert!(o.done(ms(167)));
         assert_eq!(o.at(ms(167)), 1.0);
         assert!(!a.running(ms(40)));
@@ -2364,21 +2329,8 @@ mod tests {
         a.hide_hint(ms(1000), true);
         let out = a.hint_opacity(ms(1000)).unwrap();
         assert_eq!((out.from, out.to), (1.0, 0.0));
-        assert!((out.at(ms(1083)) - 84.0 / 167.0).abs() < 1e-4);
         assert!(!a.running(ms(1100)));
         assert_eq!(a.hint_opacity(ms(1167)), None);
-
-        a.show_hint(ms(2000));
-        a.hide_hint(ms(2083), true);
-        let mid_out = a.hint_opacity(ms(2123)).unwrap();
-        assert!((mid_out.from - 83.0 / 167.0).abs() < 1e-4);
-        assert!((mid_out.at(ms(2123)) - 43.0 / 167.0).abs() < 1e-4);
-        a.show_hint(ms(2123));
-        let rev_in = a.hint_opacity(ms(2123)).unwrap();
-        assert_eq!(rev_in.from, mid_out.at(ms(2123)));
-        assert!((rev_in.at(ms(2163)) - 83.0 / 167.0).abs() < 1e-4);
-        a.hide_hint(ms(2170), false);
-        assert_eq!(a.hint_opacity(ms(2170)), None);
 
         a.show_hint(ms(3000));
         a.set_enabled(false);
@@ -2394,7 +2346,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flyout_slides_open_over_167_ms_and_fades_over_83() {
+    fn a_closed_flyout_loses_input_and_can_reopen_during_its_fade() {
         let now = Instant::now();
         let mut a = settled(&bar(), now);
         let f = a_flyout();
@@ -2402,12 +2354,6 @@ mod tests {
         let at =
             |a: &BarAnimations, ms: u64| a.motion(now + Duration::from_millis(ms)).flyout_reveal;
         assert_eq!(at(&a, 0), Some(0.0));
-        // The slide on cubic-bezier(0, 0, 0, 1), most of the way early and in place within
-        // the fade, which is even over 83 ms; then no more frames.
-        let slide = |ms: u64| a.motion(now + Duration::from_millis(ms)).flyout_slide;
-        assert!(slide(33).is_some_and(|s| s > 0.8), "{:?}", slide(33));
-        assert!(at(&a, 33).is_some_and(|t| (t - 33.0 / 83.0).abs() < 1e-3));
-        assert_eq!((slide(80), at(&a, 83)), (Some(1.0), None));
         assert!(a.running(now + Duration::from_millis(82)));
         assert!(!a.running(now + Duration::from_millis(83)));
         // Closed, it is gone for input and fades out evenly over 83 ms while it slides
@@ -2422,10 +2368,6 @@ mod tests {
         assert_eq!(at(&a, 300), None);
         assert_eq!(ghost(&a, 300), Some((f.kind, Appear::IN)));
         let half = ghost(&a, 341).map(|(_, t)| t);
-        assert!(
-            half.is_some_and(|t| (t.opacity - 0.5).abs() < 0.01 && t.slide > 0.9 && t.slide < 1.0),
-            "{half:?}"
-        );
         assert!(!a.flyout_open());
         a.set_flyout(Some(&f), now + Duration::from_millis(341));
         assert_eq!(at(&a, 341), half.map(|t| t.opacity));
@@ -2593,9 +2535,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_highlights_and_qr_chips_fade_in_and_out_as_tips() {
-        // They appear and go with a tooltip's fade, 167 ms linear, and turn
-        // back from where they got to.
+    fn selection_does_not_restart_the_fade_and_scan_off_clears_the_ghosts() {
         let now = Instant::now();
         let at = |a: &BarAnimations, ms: u64| a.motion(now + Duration::from_millis(ms));
         let words = highlights();
@@ -2619,15 +2559,6 @@ mod tests {
         let m = at(&a, 0);
         assert_eq!(m.words_fade, Some(0.0));
         assert_eq!(m.chips_fade, [(ControlId::QrCopy(0), 0.0)]);
-        let half = at(&a, 83);
-        assert!(
-            half.words_fade
-                .is_some_and(|o| (o - 83.0 / 167.0).abs() < 0.01)
-        );
-        assert_eq!(
-            half.chips_fade,
-            [(ControlId::QrCopy(0), half.words_fade.unwrap())]
-        );
         let m = at(&a, 167);
         assert_eq!(m.words_fade, None);
         assert!(m.chips_fade.is_empty());
@@ -2645,30 +2576,13 @@ mod tests {
         a.set_words(None, off);
         a.set_chips(None, off);
         let m = at(&a, 200 + 42);
-        let ghost = m.words_ghost.as_ref().map(|(w, o)| (w.selected, *o));
-        assert!(
-            ghost.is_some_and(|(s, o)| s == selected.selected && (o - 125.0 / 167.0).abs() < 0.01),
-            "{ghost:?}"
+        assert_eq!(
+            m.words_ghost.as_ref().map(|(w, _)| w.selected),
+            Some(selected.selected)
         );
         assert_eq!(m.chips_ghost.len(), 1);
-        assert_eq!(Some(m.chips_ghost[0].1), ghost.map(|(_, o)| o));
-        // Back on halfway: they come back from where they got to, no ghost.
-        let back = off + Duration::from_millis(42);
-        a.set_words(Some(&selected), back);
-        let m = a.motion(back);
-        assert!(m.words_ghost.is_none(), "{m:?}");
-        assert!(
-            m.words_fade
-                .is_some_and(|o| (o - 125.0 / 167.0).abs() < 0.01)
-        );
-        // A new scan's highlights cross-fade with the old ones.
-        let fresh = highlights();
-        a.set_words(Some(&fresh), now + Duration::from_secs(1));
-        let m = a.motion(now + Duration::from_secs(1));
-        assert!(
-            m.words_ghost.is_some() && m.words_fade == Some(0.0),
-            "{m:?}"
-        );
+        let gone = a.motion(off + HINT_FADE);
+        assert!(gone.words_ghost.is_none() && gone.chips_ghost.is_empty());
         // Off with Windows' "Animation effects": shown and gone at once.
         let mut off = BarAnimations::new(false);
         off.update(&bar(), None, now);

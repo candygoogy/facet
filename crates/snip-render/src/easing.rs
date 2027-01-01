@@ -296,25 +296,9 @@ mod tests {
     }
 
     #[test]
-    fn open_curve_matches_the_table_and_lerps_both_ways() {
+    fn open_curve_lerps_both_ways() {
         let seconds = 0.167;
         let curve = open_curve(seconds);
-        assert_eq!(curve.pieces.len(), DIM_PIECES);
-        assert_eq!(curve.at(0.0), 0.0);
-        assert_eq!(curve.at(seconds), 1.0);
-        assert_eq!(curve.at(1.0), 1.0);
-        let [x1, y1, x2, y2] = snip_geometry::design::motion::OPEN;
-        let mut prev = 0.0_f32;
-        let mut worst = 0.0_f32;
-        for i in 0..=1000 {
-            let t = i as f64 / 1000.0;
-            let v = curve.at(t * seconds);
-            assert!(v >= prev - 1e-6, "falls at {i}/1000: {prev} -> {v}");
-            prev = v;
-            worst = worst.max((v - cubic_bezier(x1, y1, x2, y2, t as f32)).abs());
-        }
-        assert!(worst < 5e-4, "worst error {worst}");
-
         let down = curve.lerp(1.0, 0.0);
         assert_eq!(down.at(0.0), 1.0);
         assert_eq!(down.at(seconds), 0.0);

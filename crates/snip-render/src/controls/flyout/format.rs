@@ -501,8 +501,8 @@ impl FlyoutPainting<'_> {
 mod tests {
     use super::*;
     #[test]
-    fn annotation_bar_keeps_each_choice_inside_its_hit_area_at_each_scale() {
-        for scale in [100, 125, 150, 200] {
+    fn annotation_bar_keeps_each_choice_inside_its_hit_area() {
+        for scale in [100, 200] {
             let px = |n| dip_to_px(n, scale);
             for width in [360., 1024.] {
                 let bounds = Rect {

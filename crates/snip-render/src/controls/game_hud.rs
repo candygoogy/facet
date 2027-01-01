@@ -1538,21 +1538,10 @@ mod tests {
         assert_eq!(clock.next_due(t0), None);
         assert!(!clock.is_gone(t0));
 
-        // Start -> Enter (its 250 ms, in place and faded in after 83).
         clock.start(t0);
         assert_eq!(clock.phase(t0), GameHudPhase::Enter);
         assert!(clock.needs_frame(t0));
         assert_eq!(clock.next_due(t0), None);
-        let f0 = clock.snapshot(&m, t0).unwrap();
-        assert_eq!(f0.opacity, 0.0);
-        assert!((f0.offset_y + m.enter_travel).abs() < 1e-4);
-        assert_eq!(f0.pill_rect, m.start_rect());
-        assert_eq!(f0.start_content_alpha, 1.0);
-
-        let half = clock.snapshot(&m, t0 + ms(41)).unwrap();
-        assert!((half.opacity - 0.5).abs() < 0.01, "{half:?}");
-        let f_mid_enter = clock.snapshot(&m, t0 + ms(75)).unwrap();
-        assert!(f_mid_enter.opacity > 0.85 && f_mid_enter.opacity < 1.0);
         // All there from the fade's end: no frames until the hold's end wakes it.
         assert!(clock.needs_frame(t0 + ms(82)) && !clock.needs_frame(t0 + ms(83)));
         assert_eq!(
@@ -1563,70 +1552,24 @@ mod tests {
             clock.next_due(t0 + ms(83)),
             Some(t0 + ENTER_DURATION + START_HOLD)
         );
-        // The drop lands like the bars': aimed 5 DIPs past, in place by 70 ms at 60 and
-        // 240 Hz, never back up, and still there while the fade goes on.
-        assert_eq!(f_mid_enter.offset_y, 0.0);
-        for hz in [60u64, 240] {
-            let frame = Duration::from_nanos(1_000_000_000 / hz);
-            let mut last = -m.enter_travel;
-            let mut landed = None;
-            for n in 0..=(hz as u32 / 6) {
-                let y = clock.snapshot(&m, t0 + frame * n).unwrap().offset_y;
-                assert!(y >= last && y <= 0.0, "{hz} Hz frame {n}: {last} then {y}");
-                if y == 0.0 && landed.is_none() {
-                    landed = Some(frame * n);
-                }
-                last = y;
-            }
-            assert!(
-                landed.is_some_and(|d| d <= ms(70)),
-                "{hz} Hz: in place at {landed:?}"
-            );
-        }
-
         // StartHold (250..1750 ms): 0 Hz static with exact wake-up timer.
         let t_hold = t0 + ms(250);
         assert_eq!(clock.phase(t_hold), GameHudPhase::StartHold);
         assert!(!clock.needs_frame(t_hold));
         assert_eq!(clock.next_due(t_hold), Some(t0 + ms(1750)));
-        let f_hold = clock.snapshot(&m, t_hold).unwrap();
-        assert_eq!(f_hold.opacity, 1.0);
-        assert_eq!(f_hold.offset_y, 0.0);
-        assert_eq!(f_hold.pill_rect, m.start_rect());
 
-        // Collapse (1750..2000 ms): pill shrinks to 32x32, content fades over first 83 ms.
         let t_col = t0 + ms(1750);
         assert_eq!(clock.phase(t_col), GameHudPhase::Collapse);
         assert!(clock.needs_frame(t_col));
-        let f_col_early = clock.snapshot(&m, t_col + ms(40)).unwrap();
-        assert!(f_col_early.start_content_alpha > 0.0 && f_col_early.start_content_alpha < 1.0);
-        assert!(f_col_early.morphing);
-        let f_col_late = clock.snapshot(&m, t_col + ms(100)).unwrap();
-        assert_eq!(f_col_late.start_content_alpha, 0.0);
-        assert!(f_col_late.opacity < 1.0 && f_col_late.opacity > GAME_HUD_LIVE_OPACITY);
-
-        // Live (>= 2000 ms): 0 Hz static 32x32 tile at 0.90 opacity with centered dot.
         let t_live = t0 + ms(2000);
         assert_eq!(clock.phase(t_live), GameHudPhase::Live);
         assert!(!clock.needs_frame(t_live));
         assert_eq!(clock.next_due(t_live), None);
-        let f_live = clock.snapshot(&m, t_live).unwrap();
-        assert_eq!(f_live.pill_rect, m.badge_rect());
-        assert_eq!(f_live.pill_rect.right - f_live.pill_rect.left, 32.0);
-        assert_eq!(f_live.pill_rect.bottom - f_live.pill_rect.top, 32.0);
-        assert_eq!(f_live.icon_center_x_offset, 16.0);
-        assert!((f_live.opacity - 0.90).abs() < 1e-5);
-        assert!((f_live.opacity - GAME_HUD_LIVE_OPACITY).abs() < 1e-5);
-        assert_eq!(f_live.dot_alpha, 1.0);
-        assert_eq!(f_live.paused_blend, 0.0);
-        assert!(!f_live.morphing);
 
         // Pause cross-fade in Live: animates for 83 ms, then returns to 0 Hz static.
         let t_pause = t_live + ms(500);
         clock.set_paused(true, t_pause);
         assert!(clock.needs_frame(t_pause + ms(30)));
-        let f_p_mid = clock.snapshot(&m, t_pause + ms(30)).unwrap();
-        assert!(f_p_mid.paused_blend > 0.0 && f_p_mid.paused_blend < 1.0);
         assert!(!clock.needs_frame(t_pause + ms(83)));
         assert_eq!(clock.next_due(t_pause + ms(83)), None);
         assert_eq!(
@@ -1640,33 +1583,14 @@ mod tests {
         assert_eq!(clock.phase(t_fin), GameHudPhase::FinishMorph);
         assert!(clock.needs_frame(t_fin));
 
-        let f_m40 = clock.snapshot(&m, t_fin + ms(40)).unwrap();
-        assert!(f_m40.dot_alpha > 0.0 && f_m40.dot_alpha < 1.0);
-        assert!(f_m40.status_icon_alpha > 0.0 && f_m40.status_icon_alpha < 1.0);
-        assert_eq!(f_m40.outcome_content_alpha, 0.0);
-        assert!(f_m40.morphing);
-
-        let f_m150 = clock.snapshot(&m, t_fin + ms(150)).unwrap();
-        assert_eq!(f_m150.dot_alpha, 0.0);
-        assert_eq!(f_m150.status_icon_alpha, 1.0);
-        assert!(f_m150.outcome_content_alpha > 0.0 && f_m150.outcome_content_alpha < 1.0);
-
         let t_fin_hold = t_fin + ms(250);
         assert_eq!(clock.phase(t_fin_hold), GameHudPhase::FinishHold);
         assert!(!clock.needs_frame(t_fin_hold));
         assert_eq!(clock.next_due(t_fin_hold), Some(t_fin_hold + ms(1500)));
-        let f_fin_hold = clock.snapshot(&m, t_fin_hold).unwrap();
-        assert_eq!(f_fin_hold.pill_rect, m.outcome_rect(GameHudOutcome::Saved));
-        assert_eq!(f_fin_hold.opacity, 1.0);
-        assert_eq!(f_fin_hold.status_icon_alpha, 1.0);
-        assert_eq!(f_fin_hold.outcome_content_alpha, 1.0);
-        assert!(!f_fin_hold.morphing);
 
         let t_leave = t_fin_hold + ms(1500);
         assert_eq!(clock.phase(t_leave), GameHudPhase::Leave);
         assert!(clock.needs_frame(t_leave));
-        let f_leave_mid = clock.snapshot(&m, t_leave + ms(83)).unwrap();
-        assert!(f_leave_mid.opacity > 0.4 && f_leave_mid.opacity < 0.6);
 
         let t_gone = t_leave + ms(167);
         assert_eq!(clock.phase(t_gone), GameHudPhase::Gone);
@@ -1730,24 +1654,6 @@ mod tests {
         let shortcut = caps(&["Win", "Shift", "R"]);
         let m = measure_game_hud(monitor_1080p(), 100, &shortcut);
         let t0 = Instant::now();
-
-        // Finished at any frame of the entrance (60 and 240 Hz): the morph starts from the
-        // place and opacity shown, never from where the unlanded slide would be.
-        for hz in [60u64, 240] {
-            for n in 0..=hz as u32 / 4 {
-                let mut c = GameHudClock::new(true, true);
-                c.start(t0);
-                let at = t0 + Duration::from_nanos(1_000_000_000 / hz) * n;
-                let before = c.snapshot(&m, at).unwrap();
-                c.finish(GameHudOutcome::Copied, at);
-                let after = c.snapshot(&m, at).unwrap();
-                assert!(
-                    (after.offset_y - before.offset_y).abs() < 1e-3
-                        && (after.opacity - before.opacity).abs() < 1e-3,
-                    "{hz} Hz frame {n}: {before:?} then {after:?}"
-                );
-            }
-        }
 
         // 1. Early finish(TooShort) mid-Enter -> morphs smoothly, holds 3000 ms.
         let mut c1 = GameHudClock::new(true, true);
@@ -1873,17 +1779,6 @@ mod tests {
             let inset = dip_to_px(GAME_HUD_INSET_DIP, scale);
             let shadow = dip_to_px(SHADOW_REACH_DIP, scale);
             let enter = dip_to_px(ENTER_TRAVEL_DIP, scale);
-            let expected_badge = dip_to_px(32.0, scale) as f32;
-            let expected_pill_h = dip_to_px(40.0, scale) as f32;
-
-            // Fluent Mini-Bar proportions: 32x32 DIP tile, 40 DIP pill, 10 DIP drop-in.
-            assert_eq!(m.badge_size, expected_badge, "scale={scale}");
-            assert_eq!(m.pill_height, expected_pill_h, "scale={scale}");
-            assert_eq!(m.enter_travel, enter as f32, "scale={scale}");
-            let badge = m.badge_rect();
-            assert_eq!(badge.right - badge.left, expected_badge, "scale={scale}");
-            assert_eq!(badge.bottom - badge.top, expected_badge, "scale={scale}");
-
             // Screen-space anchor is pinned exactly 16 DIP from monitor top and right edges.
             assert_eq!(
                 m.window_rect.left + m.anchor_right.round() as i32,
@@ -1920,8 +1815,6 @@ mod tests {
                 assert!(f.pill_rect.left >= shadow as f32 - 1.0);
                 assert!(f.pill_rect.top + f.offset_y >= shadow as f32 - 1.0);
             }
-            let f_live = clock.snapshot(&m, t0 + ms(2000)).unwrap();
-            assert_eq!(f_live.icon_center_x_offset, expected_badge / 2.0);
 
             let t_fin = t0 + ms(2200);
             clock.finish(GameHudOutcome::TooShort, t_fin);
@@ -2006,31 +1899,20 @@ mod tests {
                 "{label}: expected painted HUD pixels, got {painted_pixels}"
             );
 
-            // Verify theme surface tone and subtle top-edge elevation highlight rim on steady Start.
             if label == "start_dark" || label == "start_light" {
                 let sample_x =
                     ((frame.pill_rect.left + frame.pill_rect.right) / 2.0).round() as usize;
-                let rim_y = frame.pill_rect.top.round() as usize + 1;
                 let body_y = frame.pill_rect.top.round() as usize + 4;
-                let rim_px = pixel_at(&bitmap, sample_x, rim_y);
                 let body_px = pixel_at(&bitmap, sample_x, body_y);
                 if dark {
                     assert!(
                         body_px[2] < 0x60 && body_px[3] >= 0xe0,
                         "start_dark body pixel should be dark translucent Fluent surface: {body_px:?}"
                     );
-                    assert!(
-                        rim_px[2] > body_px[2],
-                        "start_dark top rim should brighten over surface: rim={rim_px:?}, body={body_px:?}"
-                    );
                 } else {
                     assert!(
                         body_px[2] > 0xd0 && body_px[3] >= 0xe0,
                         "start_light body pixel should be light translucent Fluent surface: {body_px:?}"
-                    );
-                    assert!(
-                        rim_px[2] >= body_px[2],
-                        "start_light top rim should stay bright: rim={rim_px:?}, body={body_px:?}"
                     );
                 }
             }

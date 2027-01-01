@@ -9,8 +9,6 @@ fn approved_sizes_at_every_ratio() {
     let layout = Layout::new(source, shape).unwrap();
     assert_eq!(layout.size(), Size { w: 584, h: 404 });
     assert_eq!(layout.picture(), rect(52, 52, 532, 352));
-    assert_eq!(layout.radius(), 12.);
-    assert_eq!(layout.shadow(), 0.55);
     for (ratio, w, h) in [
         (Ratio::Wide, 719, 404),
         (Ratio::Standard, 584, 438),

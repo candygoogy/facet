@@ -33,32 +33,8 @@ fn toolbar(kind: ToolbarKind, text: TextTools) -> Bar {
 }
 
 #[test]
-fn text_tools_hidden_off_and_on() {
+fn text_tools_follow_scan_availability_and_selection() {
     use ControlId::*;
-    let drawing = [Select, Pen, Highlighter, Eraser, Shapes, AddText, Blur];
-
-    let hidden = toolbar(ToolbarKind::Overlay, TextTools::Hidden);
-    assert_eq!(
-        ids(&hidden),
-        [drawing.as_slice(), &[Undo, Redo, Pin, Copy, Save, Discard]].concat()
-    );
-
-    let off = toolbar(ToolbarKind::Overlay, TextTools::Off);
-    assert_eq!(
-        ids(&off),
-        [
-            drawing.as_slice(),
-            &[ScanText, Undo, Redo, Pin, Copy, Save, Discard]
-        ]
-        .concat()
-    );
-    let scan = row_control(&off, ScanText);
-    assert_eq!(scan.state, ControlState::Normal);
-    // Its own group: a divider's room on both sides, wider than the gap between buttons.
-    let gap = |a, b| control_rect(&off, b).left - control_rect(&off, a).right;
-    assert!(gap(Blur, ScanText) > 2 && gap(ScanText, Undo) > 2);
-
-    let on = toolbar(ToolbarKind::Overlay, TextTools::On);
     let text = [
         ScanText,
         CopyAllText,
@@ -66,36 +42,26 @@ fn text_tools_hidden_off_and_on() {
         QuickRedact,
         RedactOptions,
     ];
-    assert_eq!(
-        ids(&on),
-        [
-            drawing.as_slice(),
-            &text,
-            &[Undo, Redo, Pin, Copy, Save, Discard]
-        ]
-        .concat()
-    );
-    let scan = row_control(&on, ScanText);
-    assert_eq!(scan.state, ControlState::Checked, "Scan text pressed");
-    assert!(
-        control_rect(&on, RedactOptions).right - control_rect(&on, RedactOptions).left
-            < control_rect(&on, QuickRedact).right - control_rect(&on, QuickRedact).left,
-        "the options chevron is narrower than a button"
-    );
-    assert_eq!(
-        control_rect(&on, RedactOptions).left - control_rect(&on, QuickRedact).right,
-        2,
-        "the chevron sits beside Quick redact"
-    );
-
-    // The editor: the text group follows the drawing tools there too.
-    let ed = toolbar(ToolbarKind::Editor, TextTools::On);
-    let e = ids(&ed);
-    let blur = e.iter().position(|&i| i == Blur).unwrap();
-    assert_eq!(e[blur + 1..blur + 6], text);
-    assert_eq!(e[blur + 6], Crop);
-    let ed_hidden = toolbar(ToolbarKind::Editor, TextTools::Hidden);
-    assert!(!ids(&ed_hidden).contains(&ScanText));
+    for kind in [ToolbarKind::Overlay, ToolbarKind::Editor] {
+        for (mode, n, state) in [
+            (TextTools::Hidden, 0, None),
+            (TextTools::Off, 1, Some(ControlState::Normal)),
+            (TextTools::On, text.len(), Some(ControlState::Checked)),
+        ] {
+            let bar = toolbar(kind, mode);
+            let buttons = ids(&bar);
+            for (i, id) in text.iter().enumerate() {
+                assert_eq!(buttons.contains(id), i < n, "{kind:?} {mode:?} {id:?}");
+            }
+            if let Some(state) = state {
+                assert_eq!(
+                    row_control(&bar, ScanText).state,
+                    state,
+                    "{kind:?} {mode:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

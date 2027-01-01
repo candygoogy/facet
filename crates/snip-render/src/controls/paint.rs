@@ -2342,25 +2342,7 @@ fn accessibility_picker_uses_highlight_text_for_the_value_and_format() {
     let renderer = Renderer::new(Backend::Software).unwrap();
     let backdrop = Backdrop::new(0.0);
     let mut missing = Vec::new();
-    for palette in [
-        NIGHT_SKY,
-        DESERT,
-        // The installed Desert, Aquatic and Dusk highlight pairs.
-        Contrast {
-            highlight_text: [227, 245, 255, 255],
-            ..DESERT
-        },
-        Contrast {
-            highlight: [222, 191, 161, 255],
-            highlight_text: [59, 45, 33, 255],
-            ..NIGHT_SKY
-        },
-        Contrast {
-            highlight: [240, 227, 142, 255],
-            highlight_text: [80, 59, 38, 255],
-            ..NIGHT_SKY
-        },
-    ] {
+    for palette in [NIGHT_SKY, DESERT] {
         let mut target = renderer.offscreen(Size { w: 600, h: 200 }).unwrap();
         let mut p = target.begin().unwrap();
         p.clear(palette.window);

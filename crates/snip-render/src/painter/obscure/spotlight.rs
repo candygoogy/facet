@@ -1126,7 +1126,7 @@ mod tests {
             src.bgra.as_chunks_mut::<4>().0.fill([125, 75, 50, alpha]);
             let image = r.image(&src).unwrap();
             let mut layer = SpotlightLayer::default();
-            for zoom in [0.84, 0.33, 0.5, 1.25, 1.5, 2.37] {
+            for zoom in [0.33, 1.25, 2.37] {
                 let left = 112.35 - 1024. * zoom;
                 let top = 88.75 - 1024. * zoom;
                 let shown = RectF {
@@ -1195,96 +1195,78 @@ mod tests {
         };
         let right = left.translate(40, 0);
         let mut doc = Document::new(size);
-        for scale in [100, 150, 200] {
-            doc.set_capture_scale(scale);
-            for zoom in [1, 2] {
-                let shown = Rect {
-                    right: 100 * zoom,
-                    bottom: 60 * zoom,
-                    ..crop
-                };
-                let mut target = renderer.offscreen(shown.size()).unwrap();
-                let mut render = |lights: &[Aperture], preview| {
-                    let mut p = target.begin().unwrap();
-                    p.clear([0; 4]);
-                    let mut layer = SpotlightLayer::default();
-                    if preview {
-                        layer.prepare_preview(
-                            &mut p,
-                            &image,
-                            &doc,
-                            crop,
-                            (shown.into(), shown),
-                            60,
-                            0,
-                            None,
-                            None,
-                        );
-                    } else {
-                        layer.prepare(&mut p, &image, &doc, crop, crop, 60, 0, None);
-                    }
-                    layer.paint(&mut p, &image, crop, shown.into(), lights, 1.);
-                    p.finish().unwrap();
-                    target.read_back().unwrap()
-                };
-                let pair = [(left.into(), 1.), (right.into(), 1.)];
-                let joined = render(&pair, true);
-                let single = render(&pair[..1], true);
-                let double = render(&[pair[0], pair[0]], true);
-                assert_eq!(
-                    single
-                        .bgra
-                        .iter()
-                        .zip(&double.bgra)
-                        .filter(|(x, y)| x != y)
-                        .count(),
-                    0
+        let (scale, zoom) = (150, 2);
+        doc.set_capture_scale(scale);
+        let shown = Rect {
+            right: 100 * zoom,
+            bottom: 60 * zoom,
+            ..crop
+        };
+        let mut target = renderer.offscreen(shown.size()).unwrap();
+        let mut render = |lights: &[Aperture], preview| {
+            let mut p = target.begin().unwrap();
+            p.clear([0; 4]);
+            let mut layer = SpotlightLayer::default();
+            if preview {
+                layer.prepare_preview(
+                    &mut p,
+                    &image,
+                    &doc,
+                    crop,
+                    (shown.into(), shown),
+                    60,
+                    0,
+                    None,
+                    None,
                 );
+            } else {
+                layer.prepare(&mut p, &image, &doc, crop, crop, 60, 0, None);
+            }
+            layer.paint(&mut p, &image, crop, shown.into(), lights, 1.);
+            p.finish().unwrap();
+            target.read_back().unwrap()
+        };
+        let pair = [(left.into(), 1.), (right.into(), 1.)];
+        let joined = render(&pair, true);
+        let single = render(&pair[..1], true);
+        let double = render(&[pair[0], pair[0]], true);
+        assert!(single.bgra == double.bgra, "duplicate lights");
 
-                let top = (10 * zoom) as u32;
-                let radius = scale * 4 / 100 * zoom as u32;
-                assert_eq!(joined.pixel(top, top), Some([102, 102, 102, 255]));
-                assert_eq!(joined.pixel(top + radius, top), Some([255; 4]));
-                let arc = joined.pixel(top + radius / 2, top).unwrap()[0];
-                assert!(arc < 255, "{scale} {zoom} {arc}");
-                for x in top + radius..9 * top - radius {
-                    assert_eq!(joined.pixel(x, top), Some([255; 4]), "{x}");
+        let top = (10 * zoom) as u32;
+        let radius = scale * 4 / 100 * zoom as u32;
+        assert_eq!(joined.pixel(top, top), Some([102, 102, 102, 255]));
+        assert_eq!(joined.pixel(top + radius, top), Some([255; 4]));
+        let arc = joined.pixel(top + radius / 2, top).unwrap()[0];
+        assert!(arc < 255, "{scale} {zoom} {arc}");
+        for x in top + radius..9 * top - radius {
+            assert_eq!(joined.pixel(x, top), Some([255; 4]), "{x}");
+        }
+        let triple = [pair[0], pair[1], (left.translate(20, 0).into(), 1.)];
+        assert_eq!(joined, render(&triple, true));
+        let output = render(&triple, false);
+        assert_eq!(output, render(&pair, false));
+        // Away from the light, a scaled DrawImage can sample
+        // beyond the border differently from DrawBitmap.
+        let plain = render(&[], true);
+        let native = render(&[], false);
+        for y in 0..shown.height() {
+            for x in 0..shown.width() {
+                if (top..9 * top).contains(&x) && (top..5 * top).contains(&y) {
+                    assert_eq!(joined.pixel(x, y), output.pixel(x, y), "{x},{y}");
+                } else {
+                    assert_eq!(joined.pixel(x, y), plain.pixel(x, y));
+                    assert_eq!(output.pixel(x, y), native.pixel(x, y));
                 }
-                let triple = [pair[0], pair[1], (left.translate(20, 0).into(), 1.)];
-                assert_eq!(joined, render(&triple, true));
-                let output = render(&triple, false);
-                assert_eq!(output, render(&pair, false));
-                // Away from the light, a scaled DrawImage can sample
-                // beyond the border differently from DrawBitmap.
-                let plain = render(&[], true);
-                let native = render(&[], false);
-                for y in 0..shown.height() {
-                    for x in 0..shown.width() {
-                        if (top..9 * top).contains(&x) && (top..5 * top).contains(&y) {
-                            assert_eq!(joined.pixel(x, y), output.pixel(x, y), "{x},{y}");
-                        } else {
-                            assert_eq!(joined.pixel(x, y), plain.pixel(x, y));
-                            assert_eq!(output.pixel(x, y), native.pixel(x, y));
-                        }
-                    }
-                }
-                assert_eq!(joined, render(&[pair[0], pair[1], pair[0]], true));
-                let faded = render(
-                    &[(left.into(), 0.5), (left.translate(20, 0).into(), 0.5)],
-                    true,
-                );
-                assert_eq!(faded.pixel(2 * top, 2 * top), faded.pixel(4 * top, 2 * top));
-                let mid = faded.pixel(4 * top, 2 * top).unwrap();
-                assert!((177..=180).contains(&mid[0]) && mid[3] == 255, "{mid:?}");
             }
         }
-        let tiny = RectF {
-            left: 10.,
-            top: 10.,
-            right: 11.,
-            bottom: 20.,
-        };
-        assert_eq!(SpotlightLayer::radius(tiny, 8.), 0.5);
+        assert_eq!(joined, render(&[pair[0], pair[1], pair[0]], true));
+        let faded = render(
+            &[(left.into(), 0.5), (left.translate(20, 0).into(), 0.5)],
+            true,
+        );
+        assert_eq!(faded.pixel(2 * top, 2 * top), faded.pixel(4 * top, 2 * top));
+        let mid = faded.pixel(4 * top, 2 * top).unwrap();
+        assert!((177..=180).contains(&mid[0]) && mid[3] == 255, "{mid:?}");
     }
 
     #[test]

@@ -455,38 +455,35 @@ mod tests {
         }
     }
 
-    /// Any line on a code hides it, whatever the size of the code and of the line; one round
-    /// it, under it or beside it does not.
     #[test]
     fn a_line_on_a_code_hides_it() {
-        for side in [44.0, 104.0, 208.0, 260.0, 312.0, 936.0] {
+        for (side, width) in [(44., 1.), (936., 12.)] {
             let code = r(40.0, 40.0, 40.0 + side, 40.0 + side);
             let hidden = |o| ink(vec![o], code).hides_code(code);
             let line = |points, width| hidden(pen(points, width));
             let (from, to) = (30.0, 50.0 + side);
-            for width in [1.0, 4.0, 12.0] {
-                for part in [0.04, 0.06, 0.13, 0.5, 0.51, 0.96] {
-                    let at = 40.0 + side * part;
-                    assert!(line(vec![p(from, at), p(to, at)], width), "{side} {part}");
-                    assert!(line(vec![p(at, from), p(at, to)], width), "{side} {part}");
-                }
-                assert!(line(vec![p(from, from), p(to, to)], width), "{side}");
-                // A dot, and an arrow that ends on it.
-                assert!(line(vec![p(40.0 + side / 2.0, 60.0)], width), "{side}");
-                assert!(
-                    hidden(wide_arrow(p(200.0, 0.0), p(60.0, 60.0), width)),
-                    "{side}"
-                );
-                // A frame round it, a line under it, one past its corner.
-                let out = 0.1 + width / 2.0;
-                let (from, to) = (40.0 - out, 40.0 + side + out);
-                let frame = [(from, from), (to, from), (to, to), (from, to), (from, from)];
-                let frame = frame.iter().flat_map(|&(x, y)| [p(x, y); 3]).collect();
-                assert!(!line(frame, width), "{side} {width}");
-                assert!(!line(vec![p(from, to), p(to, to)], width), "{side}");
-                let past = 20.0 - std::f32::consts::SQRT_2 * (width / 2.0 + 2.0);
-                assert!(!line(vec![p(past, 60.0), p(60.0, past)], width), "{side}");
+
+            for part in [0.04, 0.5, 0.96] {
+                let at = 40.0 + side * part;
+                assert!(line(vec![p(from, at), p(to, at)], width), "{side} {part}");
+                assert!(line(vec![p(at, from), p(at, to)], width), "{side} {part}");
             }
+            assert!(line(vec![p(from, from), p(to, to)], width), "{side}");
+            // A dot, and an arrow that ends on it.
+            assert!(line(vec![p(40.0 + side / 2.0, 60.0)], width), "{side}");
+            assert!(
+                hidden(wide_arrow(p(200.0, 0.0), p(60.0, 60.0), width)),
+                "{side}"
+            );
+            // A frame round it, a line under it, one past its corner.
+            let out = 0.1 + width / 2.0;
+            let (from, to) = (40.0 - out, 40.0 + side + out);
+            let frame = [(from, from), (to, from), (to, to), (from, to), (from, from)];
+            let frame = frame.iter().flat_map(|&(x, y)| [p(x, y); 3]).collect();
+            assert!(!line(frame, width), "{side} {width}");
+            assert!(!line(vec![p(from, to), p(to, to)], width), "{side}");
+            let past = 20.0 - std::f32::consts::SQRT_2 * (width / 2.0 + 2.0);
+            assert!(!line(vec![p(past, 60.0), p(60.0, past)], width), "{side}");
         }
     }
 

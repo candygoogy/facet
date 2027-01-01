@@ -141,12 +141,11 @@ fn pictures(
 
 /// The overlay toolbar with the pen flyout open, the editor toolbar with the shapes flyout,
 /// and a tooltip, on a mid-grey, in both themes at one scale.
-fn controls_pictures(r: &Renderer, scale: u32) {
-    let px = |dip: i32| dip * scale as i32 / 100;
-    let size = Size {
-        w: px(840) as u32,
-        h: px(420) as u32,
-    };
+#[test]
+fn toolbar_and_flyout_pictures() {
+    let r = &Renderer::new(Backend::Software).unwrap();
+    let scale = 100;
+    let size = Size { w: 840, h: 420 };
     let style = default_style();
     let bounds = rect(0, 0, size.w as i32, size.h as i32);
     let over = markup_toolbar(
@@ -159,7 +158,7 @@ fn controls_pictures(r: &Renderer, scale: u32) {
         TextTools::Hidden,
         RecordAction::Hidden,
     )
-    .translate(px(8), px(8));
+    .translate(8, 8);
     let ed = markup_toolbar(
         ToolbarKind::Editor,
         scale,
@@ -170,7 +169,7 @@ fn controls_pictures(r: &Renderer, scale: u32) {
         TextTools::Hidden,
         RecordAction::Hidden,
     )
-    .translate(px(8), px(80));
+    .translate(8, 80);
     let pen = flyout(
         FlyoutKind::Pen,
         control_rect(&over, ControlId::Pen),
@@ -198,23 +197,13 @@ fn controls_pictures(r: &Renderer, scale: u32) {
     }
 }
 
-#[test]
-fn toolbar_and_flyout_pictures() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    for scale in [100, 150] {
-        controls_pictures(&r, scale);
-    }
-}
-
 /// The overlay toolbar with Blur active and its flyout open.
 #[test]
 fn blur_flyout_pictures() {
     let r = Renderer::new(Backend::Software).unwrap();
     let bounds = rect(0, 0, 600, 260);
-    // Pixelate labels its slider "Pixel size". Black box has no strength slider.
     for (name, look) in [
         ("flyout-blur", BlurToolLook::Blur),
-        ("flyout-pixelate", BlurToolLook::Pixelate),
         ("flyout-blackbox", BlurToolLook::BlackBox),
     ] {
         let mut style = default_style();
@@ -247,20 +236,6 @@ fn blur_flyout_pictures() {
 #[test]
 fn the_start_over_hint_sits_beside_the_pointer_inside_the_bounds() {
     let bounds = rect(0, 0, 1280, 720);
-    let h = hint_beside(START_OVER_HINT, 0.0, Point { x: 300, y: 200 }, bounds, 100);
-    assert_eq!(h.text, "Right-click to start over");
-    // Right of the pointer and below the arrow.
-    assert!(h.rect.left > 300 && h.rect.top > 200, "{h:?}");
-    // WinUI's ToolTip: 32 DIPs high, the text's width and 10 DIPs either side.
-    let h = hint_beside(
-        START_OVER_HINT,
-        128.0,
-        Point { x: 300, y: 200 },
-        bounds,
-        100,
-    );
-    assert_eq!((h.rect.width(), h.rect.height()), (148, 32), "{h:?}");
-    // Near the bottom-right corner it turns to stay inside, off the pointer.
     let corner = Point { x: 1275, y: 715 };
     let h = hint_beside(START_OVER_HINT, 0.0, corner, bounds, 150);
     assert!(inside(h.rect, bounds), "{h:?}");

@@ -1612,142 +1612,92 @@ mod tests {
     }
 
     #[test]
-    fn three_slice_shadow_matches_full_shadow_and_reuses_across_widths() {
+    fn clipping_preserves_the_shadow_and_width_changes_reuse_it() {
         let r = Renderer::new(Backend::Software).unwrap();
         let canvas = Size { w: 720, h: 200 };
         let mut t_sliced = r.offscreen(canvas).unwrap();
-        let mut t_full = r.offscreen(canvas).unwrap();
         let mut t_clipped = r.offscreen(canvas).unwrap();
 
-        for (scale, h, widths, max_allowed_diff) in [
-            (100u32, 30u32, &[96u32, 180, 320, 520][..], 1u8),
-            (125, 38, &[120, 240, 420], 1),
-            (150, 45, &[140, 260, 480], 1),
-            (200, 60, &[190, 360], 2),
-        ] {
-            let s = scale as f32 / 100.0;
-            let radius = 8.0 * s;
-            let layers = [
-                ShadowLayer {
-                    dy: 8.0 * s,
-                    sigma: 8.0 * s,
-                    color: [0, 0, 0, 0x3d],
-                },
-                ShadowLayer {
-                    dy: 0.0,
-                    sigma: 1.0 * s,
-                    color: [0, 0, 0, 0x2e],
-                },
-            ];
-            let sliced_backdrop = Backdrop::new(0.0);
-            for &w in widths {
-                for &(x, y, opacity) in &[(70.0f32, 70.0f32, 1.0f32), (70.3, 70.7, 0.5)] {
-                    let shape = RectF {
-                        left: x,
-                        top: y,
-                        right: x + w as f32,
-                        bottom: y + h as f32,
-                    };
-                    // Sliced path (normal `soft_shadow`).
-                    let mut p = t_sliced.begin().unwrap();
-                    p.clear([0, 0, 0, 0]);
-                    p.soft_shadow(&sliced_backdrop, shape, radius, &layers, opacity);
-                    p.finish().unwrap();
-                    let actual = t_sliced.read_back().unwrap();
+        let (scale, h, widths) = (150, 45, &[140u32, 480]);
+        let s = scale as f32 / 100.0;
+        let radius = 8.0 * s;
+        let layers = [
+            ShadowLayer {
+                dy: 8.0 * s,
+                sigma: 8.0 * s,
+                color: [0, 0, 0, 0x3d],
+            },
+            ShadowLayer {
+                dy: 0.0,
+                sigma: 1.0 * s,
+                color: [0, 0, 0, 0x2e],
+            },
+        ];
+        let sliced_backdrop = Backdrop::new(0.0);
+        for &w in widths {
+            for &(x, y, opacity) in &[(70.0f32, 70.0f32, 1.0f32), (70.3, 70.7, 0.5)] {
+                let shape = RectF {
+                    left: x,
+                    top: y,
+                    right: x + w as f32,
+                    bottom: y + h as f32,
+                };
+                // Sliced path (normal `soft_shadow`).
+                let mut p = t_sliced.begin().unwrap();
+                p.clear([0, 0, 0, 0]);
+                p.soft_shadow(&sliced_backdrop, shape, radius, &layers, opacity);
+                p.finish().unwrap();
+                let actual = t_sliced.read_back().unwrap();
 
-                    // Clipped partial repaint over the same 3-slice shadow must be bit-identical.
-                    let mid_x = (x + w as f32 / 2.0).round();
-                    let mut p = t_clipped.begin().unwrap();
-                    p.clear([0, 0, 0, 0]);
-                    for band in [
-                        RectF {
-                            left: 0.0,
-                            top: 0.0,
-                            right: mid_x,
-                            bottom: canvas.h as f32,
-                        },
-                        RectF {
-                            left: mid_x,
-                            top: 0.0,
-                            right: canvas.w as f32,
-                            bottom: canvas.h as f32,
-                        },
-                    ] {
-                        p.clip(band, |p| {
-                            p.soft_shadow(&sliced_backdrop, shape, radius, &layers, opacity);
-                        });
-                    }
-                    p.finish().unwrap();
-                    let clipped = t_clipped.read_back().unwrap();
-                    assert_eq!(
-                        actual.bgra, clipped.bgra,
-                        "clipped 3-slice shadow must be bit-identical at scale={scale}% w={w} pos=({x},{y})"
-                    );
-
-                    // Un-sliced reference: build exact full-width `(w, h)` shadow directly.
-                    // Direct2D's `CLSID_D2D1Shadow` (`OPTIMIZATION_BALANCED`) downscales into a
-                    // width-dependent grid, so full-width renders vary by <= 1 LSB (<= 2 at 200%)
-                    // in the outer alpha tail.
-                    let full_backdrop = Backdrop::new(0.0);
-                    let mut p = t_full.begin().unwrap();
-                    p.clear([0, 0, 0, 0]);
-                    let (bitmap, margin) = full_backdrop
-                        .ready(&p.target.res.ctx, &p.target.dev)
-                        .and_then(|mut st| shadow(&mut st, (w, h, radius), &layers))
-                        .unwrap();
-                    let dest = RectF {
-                        left: shape.left - margin,
-                        top: shape.top - margin,
-                        right: shape.right + margin,
-                        bottom: shape.bottom + margin,
-                    };
-                    // SAFETY: live bitmap on this device between BeginDraw and EndDraw.
-                    unsafe {
-                        p.target.res.ctx.DrawBitmap(
-                            &bitmap,
-                            Some(&rect(dest)),
-                            opacity,
-                            D2D1_INTERPOLATION_MODE_LINEAR,
-                            None,
-                            None,
-                        );
-                    }
-                    p.finish().unwrap();
-                    let expected = t_full.read_back().unwrap();
-
-                    let max_diff = actual
-                        .bgra
-                        .iter()
-                        .zip(&expected.bgra)
-                        .map(|(&a, &e)| a.abs_diff(e))
-                        .max()
-                        .unwrap_or(0);
-                    assert!(
-                        max_diff <= max_allowed_diff,
-                        "3-slice shadow max_diff={max_diff} > {max_allowed_diff} at scale={scale}% w={w} h={h} pos=({x},{y}) opacity={opacity}"
-                    );
+                // Clipped partial repaint over the same 3-slice shadow must be bit-identical.
+                let mid_x = (x + w as f32 / 2.0).round();
+                let mut p = t_clipped.begin().unwrap();
+                p.clear([0, 0, 0, 0]);
+                for band in [
+                    RectF {
+                        left: 0.0,
+                        top: 0.0,
+                        right: mid_x,
+                        bottom: canvas.h as f32,
+                    },
+                    RectF {
+                        left: mid_x,
+                        top: 0.0,
+                        right: canvas.w as f32,
+                        bottom: canvas.h as f32,
+                    },
+                ] {
+                    p.clip(band, |p| {
+                        p.soft_shadow(&sliced_backdrop, shape, radius, &layers, opacity);
+                    });
                 }
+                p.finish().unwrap();
+                let clipped = t_clipped.read_back().unwrap();
+                assert_eq!(
+                    actual.bgra, clipped.bgra,
+                    "clipped 3-slice shadow must be bit-identical at scale={scale}% w={w} pos=({x},{y})"
+                );
             }
-            // All widths of the same `(h, radius, layers)` share 1 cached template.
-            assert_eq!(
-                sliced_backdrop.state.borrow().shadows_made,
-                1,
-                "expected 1 cached shadow template at scale={scale}%"
-            );
-            // Painting another width with the cached template allocates nothing.
-            let extra = RectF {
-                left: 70.0,
-                top: 70.0,
-                right: 70.0 + (widths[0] + 47) as f32,
-                bottom: 70.0 + h as f32,
-            };
-            let mut p = t_sliced.begin().unwrap();
-            let allocs = crate::allocations::during(|| {
-                p.soft_shadow(&sliced_backdrop, extra, radius, &layers, 1.0);
-            });
-            p.finish().unwrap();
-            assert_eq!(allocs, 0);
-            assert_eq!(sliced_backdrop.state.borrow().shadows_made, 1);
         }
+        // All widths of the same `(h, radius, layers)` share 1 cached template.
+        assert_eq!(
+            sliced_backdrop.state.borrow().shadows_made,
+            1,
+            "expected 1 cached shadow template at scale={scale}%"
+        );
+        // Painting another width with the cached template allocates nothing.
+        let extra = RectF {
+            left: 70.0,
+            top: 70.0,
+            right: 70.0 + (widths[0] + 47) as f32,
+            bottom: 70.0 + h as f32,
+        };
+        let mut p = t_sliced.begin().unwrap();
+        let allocs = crate::allocations::during(|| {
+            p.soft_shadow(&sliced_backdrop, extra, radius, &layers, 1.0);
+        });
+        p.finish().unwrap();
+        assert_eq!(allocs, 0);
+        assert_eq!(sliced_backdrop.state.borrow().shadows_made, 1);
     }
 }

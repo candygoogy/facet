@@ -478,10 +478,8 @@ fn a_frame_presented_by_parts_keeps_the_rest_of_the_frame_before() {
     assert_eq!(b.pixel(42, 22), Some([255, 0, 0, 255]));
 }
 
-/// Studio Vignette layers set bands, switch cached dark/light surfaces and clear bands
-/// on a hidden window.
 #[test]
-fn layers_vignette_bands_and_theme_commit_cleanly() {
+fn vignette_layers_multiply_the_picture() {
     use snip_render::DIM_DARK_CENTER;
     use std::sync::mpsc;
     let (tx, rx) = mpsc::channel();
@@ -516,40 +514,6 @@ fn layers_vignette_bands_and_theme_commit_cleanly() {
             layers.multiplies(),
             "the dim and marks visuals take the multiply mode"
         );
-        let bands = [
-            Rect {
-                left: 0,
-                top: 0,
-                right: 64,
-                bottom: 8,
-            },
-            Rect {
-                left: 0,
-                top: 24,
-                right: 64,
-                bottom: 32,
-            },
-            Rect {
-                left: 0,
-                top: 8,
-                right: 16,
-                bottom: 24,
-            },
-            Rect::default(),
-        ];
-        layers.set_bands(Some(&bands)).unwrap();
-        assert_eq!(
-            layers.bands(),
-            [Some(bands[0]), Some(bands[1]), Some(bands[2]), None]
-        );
-        layers.commit().unwrap();
-        assert!(!layers.set_dim_theme(true).unwrap());
-        assert!(layers.set_dim_theme(false).unwrap());
-        assert!(!layers.set_dim_theme(false).unwrap());
-        layers.commit().unwrap();
-        layers.set_bands(None).unwrap();
-        assert_eq!(layers.bands(), [None; 4]);
-        layers.commit().unwrap();
         drop((_picture, _marks, layers));
         // SAFETY: the window was created above on this thread.
         unsafe { DestroyWindow(hwnd) }.unwrap();

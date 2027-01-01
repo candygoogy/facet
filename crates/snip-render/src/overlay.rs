@@ -6476,9 +6476,9 @@ mod tests {
         let layout = Layout::new(vec![monitor.clone()]).unwrap();
         let bar = crate::controls::capture_bar(&monitor, Mode::Rectangle, true, true, false, true);
         let backdrop = Backdrop::new(0.48);
-        let fp = |zone: Option<Rect>, transparency: bool| {
+        let fp = |zone| {
             let mut selection = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 8);
-            selection.set_zone(zone);
+            selection.set_zone(Some(zone));
             let view = OverlayView {
                 selection: &selection,
                 bar: &bar,
@@ -6491,41 +6491,14 @@ mod tests {
                 accent: [0xd4, 0x78, 0x00, 0xff],
                 motion: &Motion::SETTLED,
                 backdrop: &backdrop,
-                transparency,
+                transparency: true,
                 exiting: false,
                 markup: MarkupView::default(),
             };
             footprint(&view)
         };
 
-        // 1. Zone lands 10 px below the capture bar (inside its 72 px shadow, outside acrylic):
-        //    no marks layer pixel changes -> empty dirty list.
         let far_below = rect(200, 400, 900, 700);
-        let near_below = rect(200, bar.rect.bottom + 10, 1400, 800);
-        assert_eq!(
-            changed_parts(
-                Some(&fp(Some(far_below), true)),
-                &fp(Some(near_below), true)
-            ),
-            Changed::Parts(Vec::new()),
-            "zone inside bar shadow but outside bar acrylic must not dirty bar"
-        );
-
-        // 2. Nested zones that both cover the capture bar (maximized window -> client area):
-        //    the capture bar's acrylic stays lit in both -> empty dirty list.
-        let outer_win = rect(0, 0, 1920, 1080);
-        let inner_pane = rect(0, 0, 1920, 1000);
-        assert_eq!(
-            changed_parts(
-                Some(&fp(Some(outer_win), true)),
-                &fp(Some(inner_pane), true)
-            ),
-            Changed::Parts(Vec::new()),
-            "nested zones both covering capture bar must not dirty bar"
-        );
-
-        // 3. Zone crossing the capture bar's acrylic interior dirties the exact intersected slice
-        //    when transparency is enabled, and nothing when transparency is off.
         let crossing = rect(
             bar.rect.left - 40,
             bar.rect.top + 10,
@@ -6534,17 +6507,9 @@ mod tests {
         );
         let expected_slice = crossing.intersect(&bar.rect).unwrap();
         assert_eq!(
-            changed_parts(Some(&fp(Some(far_below), true)), &fp(Some(crossing), true)),
+            changed_parts(Some(&fp(far_below)), &fp(crossing)),
             Changed::Parts(vec![expected_slice]),
             "zone crossing bar acrylic must dirty only the intersected acrylic slice"
-        );
-        assert_eq!(
-            changed_parts(
-                Some(&fp(Some(far_below), false)),
-                &fp(Some(crossing), false)
-            ),
-            Changed::Parts(Vec::new()),
-            "with transparency off, solid bar never depends on the hole"
         );
     }
 

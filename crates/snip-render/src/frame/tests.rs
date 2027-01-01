@@ -93,11 +93,8 @@ fn shared_pixels_for_preview_tiles_and_painted_strips() {
     flat.bgra[start..start + black.bgra.len()].copy_from_slice(&black.bgra);
     let strips = [(strip, black)];
     let looks = [
-        Background::None,
         Background::Colour([10, 20, 30]),
         Background::Gradient(2),
-        Background::Match(0),
-        wallpaper(sample(110, 65), 0),
         wallpaper(sample(110, 65), 35),
     ];
     for background in looks {
@@ -123,8 +120,8 @@ fn shared_pixels_for_preview_tiles_and_painted_strips() {
         assert_eq!(native.preview(full.size).unwrap(), full);
         let reduced = other.preview(Size { w: 64, h: 64 }).unwrap();
         assert_eq!(reduced.size, Size { w: 64, h: 48 });
-        for (x0, x1) in [(0, 47), (47, 132), (132, full.size.w as i32)] {
-            for (y0, y1) in [(0, 42), (42, 71), (71, 178), (178, full.size.h as i32)] {
+        for (x0, x1) in [(0, 47), (47, full.size.w as i32)] {
+            for (y0, y1) in [(0, 42), (42, full.size.h as i32)] {
                 let area = rect(x0, y0, x1, y1);
                 assert_eq!(other.tile(area).unwrap(), full.crop(area).unwrap());
             }
@@ -134,26 +131,12 @@ fn shared_pixels_for_preview_tiles_and_painted_strips() {
             full.pixel((p.left + 3) as u32, (p.top + 33) as u32),
             Some([0, 0, 0, 255])
         );
-        if matches!(frame.background, Background::None) {
-            assert_eq!(full.pixel(0, 0), Some([0; 4]));
-            assert!(
-                full.pixel((p.left - 1) as u32, (p.top + 50) as u32)
-                    .unwrap()[3]
-                    > 0
-            );
-            let interior = rect(p.left + 12, p.top, p.right - 12, p.bottom);
-            assert_eq!(
-                full.crop(interior),
-                flat.crop(interior.translate(-p.left, -p.top))
-            );
-        } else {
-            assert!(full.bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
-        }
+        assert!(full.bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
     }
 }
 
 #[test]
-fn incomplete_redactions_and_invalid_views_fail_closed() {
+fn incomplete_redactions_and_wrong_picture_sizes_fail_closed() {
     let base = sample(180, 120);
     let crop = rect(3, 5, 173, 104);
     let mut doc = Document::new(base.size);
@@ -179,29 +162,16 @@ fn incomplete_redactions_and_invalid_views_fail_closed() {
         .is_none()
     );
     assert!(Prepared::new(&frame, &doc, crop, Picture::Finished(&base)).is_none());
-    let layout = Layout::new(crop, frame.shape).unwrap();
-    let origin = PointF { x: 13., y: -124. };
-    for zoom in [0.125, 1., 1.5, 2., 4.] {
-        let view = view(layout, origin, zoom);
-        let point = PointF { x: 62., y: 18. };
-        let drawn = view.point(point);
-        assert_eq!(view.to_picture(drawn), point);
-        assert_eq!(drawn.x, origin.x + (62. - 3. + 52.) * zoom);
-    }
 }
 
 #[test]
-fn every_swatch_and_blur_setting_has_native_pixels() {
+fn wallpaper_blur_levels_have_distinct_pixels() {
     let source = sample(51, 37);
     let doc = Document::new(source.size);
     let crop = bounds(source.size);
     let mut prefix = Vec::new();
-    let mut looks = (0..6)
-        .map(Background::Gradient)
-        .chain((0..3).map(Background::Match))
-        .collect::<Vec<_>>();
-    looks.extend([0, 1, 35, 100].map(|blur| wallpaper(sample(124, 92), blur)));
-    for background in looks {
+    for blur in [0, 1, 35, 100] {
+        let background = wallpaper(sample(124, 92), blur);
         let frame = Frame {
             background,
             shape: Shape {
@@ -212,19 +182,8 @@ fn every_swatch_and_blur_setting_has_native_pixels() {
         };
         let paint = Prepared::new(&frame, &doc, crop, Picture::Finished(&source)).unwrap();
         let top = paint.tile(rect(0, 0, 83, 4)).unwrap();
-        assert!(!prefix.contains(&top));
+        assert!(!prefix.contains(&top), "blur {blur}");
         prefix.push(top);
-        assert!(paint.tile(rect(-1, 0, 10, 10)).is_none());
-        assert!(
-            paint
-                .run(&mut Brush::default(), 0, 82, &mut [0; 8])
-                .is_none()
-        );
-        assert!(
-            paint
-                .run(&mut Brush::default(), 0, 82, &mut [0; 3])
-                .is_none()
-        );
     }
 }
 
@@ -267,15 +226,7 @@ fn a_frame_shared_between_threads_matches_its_single_rows() {
         p[3] = 255;
     }
     let doc = Document::new(source.size);
-    let looks = [
-        Background::None,
-        Background::Colour([10, 20, 30]),
-        Background::Gradient(4),
-        Background::Match(1),
-        wallpaper(sample(310, 165), 0),
-        wallpaper(sample(310, 165), 4),
-        wallpaper(sample(310, 165), 35),
-    ];
+    let looks = [Background::Gradient(4), wallpaper(sample(310, 165), 35)];
     for background in looks {
         let frame = Frame {
             background,

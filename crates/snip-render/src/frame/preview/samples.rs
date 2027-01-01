@@ -243,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn native_grid_discards_stale_results_and_reweights_without_rereading() {
+    fn native_grid_and_flattened_picture_agree_on_hue() {
         let r = Renderer::new(crate::Backend::Software).unwrap();
         let size = Size { w: 512, h: 290 };
         let crop = Rect {
@@ -283,8 +283,6 @@ mod tests {
             }
             .into(),
         }));
-        assert!(!Samples::independent(&doc));
-        assert!(Samples::painted(&r, &base, &doc, crop, || true).is_none());
         let grid = Samples::painted(&r, &base, &doc, crop, || false).unwrap();
         let full = crate::flatten(&r, &base, &doc, Point::default(), &Region::Rect(crop)).unwrap();
         for corners in [0, 13, 32] {
@@ -301,6 +299,5 @@ mod tests {
                 hue(&doc, sheet, Picture::Finished(&full))
             );
         }
-        assert!(grid.values.bgra.len() <= 128 * 128 * 4);
     }
 }

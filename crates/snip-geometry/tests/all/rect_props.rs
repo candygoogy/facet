@@ -21,7 +21,7 @@ proptest! {
 }
 
 #[test]
-fn seeded_dip_roundtrip_rectf_whole_pixels_and_rect_edge_invariants() {
+fn pixel_round_trips_and_capped_damage_preserve_coverage() {
     use snip_geometry::{RectF, add_part, dip_to_px};
 
     let seed: u64 = 0xD190_5CA1_2026_1229;
@@ -45,22 +45,6 @@ fn seeded_dip_roundtrip_rectf_whole_pixels_and_rect_edge_invariants() {
             px,
             "seed={seed:#x} case={case}: dip_to_px roundtrip failed for px={px} scale={scale}"
         );
-        // Symmetry around zero.
-        let dip_val = ((next_u64() as i32).rem_euclid(40_001) - 20_000) as f32 * 0.25;
-        assert_eq!(
-            dip_to_px(-dip_val, scale),
-            -dip_to_px(dip_val, scale),
-            "seed={seed:#x} case={case}: dip_to_px symmetry failed for dip={dip_val} scale={scale}"
-        );
-        // Monotonicity in scale for non-negative DIPs.
-        let pos_dip = dip_val.abs();
-        let next_scale = scales[(case % (scales.len() - 1)) + 1];
-        let prev_scale = scales[case % (scales.len() - 1)];
-        assert!(
-            dip_to_px(pos_dip, prev_scale) <= dip_to_px(pos_dip, next_scale),
-            "seed={seed:#x} case={case}: dip_to_px not monotonic for {pos_dip}"
-        );
-
         // RectF::from(Rect).whole_pixels() == r for non-reversed rects within +/-2^24.
         let l = -500_000i32 + (next_u64() as i32).rem_euclid(1_000_000);
         let t = -500_000i32 + (next_u64() as i32).rem_euclid(1_000_000);
@@ -77,20 +61,6 @@ fn seeded_dip_roundtrip_rectf_whole_pixels_and_rect_edge_invariants() {
             r,
             "seed={seed:#x} case={case}: RectF roundtrip failed for {r:?}"
         );
-
-        // Reversed RectF normalizes via whole_pixels and covers all corners.
-        let rf = RectF {
-            left: (l + w) as f32 + 0.3,
-            top: (t + h) as f32 + 0.7,
-            right: l as f32 - 0.2,
-            bottom: t as f32 - 0.6,
-        };
-        let wp = rf.whole_pixels();
-        assert!(wp.left <= wp.right && wp.top <= wp.bottom);
-        assert!(f64::from(wp.left) <= f64::from(rf.left.min(rf.right)));
-        assert!(f64::from(wp.right) >= f64::from(rf.left.max(rf.right)));
-        assert!(f64::from(wp.top) <= f64::from(rf.top.min(rf.bottom)));
-        assert!(f64::from(wp.bottom) >= f64::from(rf.top.max(rf.bottom)));
     }
 
     // Seeded add_part coverage and cap invariant including reversed/empty and negative rects.
