@@ -209,7 +209,8 @@ impl CoreLink for CoreClient {
                 if changed {
                     let _ = self.send(Request::SettingsChanged);
                 }
-                None
+                // A Core still reloading past the time limit runs all the same.
+                self.status().map(SettingsStatus::ordinary)
             }
         }
     }

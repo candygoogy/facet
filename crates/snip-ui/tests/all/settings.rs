@@ -423,6 +423,20 @@ fn a_shortcut_core_could_not_register_has_its_line(cx: &mut TestAppContext) {
     );
 }
 
+/// Reloading the settings can take Core longer than one request waits: it still runs.
+#[test]
+fn a_slow_settings_reload_does_not_hide_a_running_core() {
+    let pipe = common::random_name("snip-ui-slow-settings");
+    let _core = snip_ipc::Server::listen(&pipe, |request| {
+        if matches!(request, Request::SettingsStatus(_)) {
+            std::thread::sleep(Duration::from_millis(2200));
+        }
+        common::status(false, true)
+    })
+    .unwrap();
+    assert!(CoreClient::on_pipe(pipe).settings_status(false).is_some());
+}
+
 /// "Always use this tool for Win+Shift+S" waiting for the user's choice in Default apps:
 /// the page says so and offers the button.
 #[gpui::test]
