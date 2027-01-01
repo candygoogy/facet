@@ -75,3 +75,8 @@ fn a_host_in_another_script_shows_in_punycode() {
             .starts_with(&open[..open.find("/signin").unwrap_or(open.len())])
     );
 }
+
+#[test]
+fn a_line_has_no_upper_limit_to_its_length() {
+    assert_eq!(snip_text::one_line("a \n b", usize::MAX), "a b");
+}

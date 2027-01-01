@@ -398,7 +398,7 @@ pub fn line_label(text: &str) -> String {
 /// `text` as one line of at most `max` characters (at least 2), as [`line_label`].
 pub fn one_line(text: &str, max: usize) -> String {
     let max = max.max(2);
-    let mut line = String::with_capacity(text.len().min(4 * max));
+    let mut line = String::with_capacity(text.len().min(max.saturating_mul(4)));
     let mut chars = 0usize;
     let mut cut_len = 0usize;
     let mut space = false;
