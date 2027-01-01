@@ -441,3 +441,4 @@ ignore 1 crates/snip-win/src/instance.rs
 ignore 1 crates/snip-win/src/on_top.rs
 ignore 1 crates/snip-win/src/restart.rs
 ignore 1 crates/snip-win/tests/all/keys.rs
+tests 416 of 1,000 lines of code

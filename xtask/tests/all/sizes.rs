@@ -218,6 +218,68 @@ proptest! {
 }
 
 /// A new copied block shows up, with its own place.
+/// Ten lines of app code against what each row adds.
+#[test]
+fn test_code_may_not_become_a_bigger_share() {
+    let share = |lib: &str, more: &[(&str, &str)]| {
+        let app = (0..10).map(|n| format!("step({n});\n")).collect::<String>();
+        let mut files = vec![("crates/a/src/lib.rs", app + lib)];
+        files.extend(more.iter().map(|(path, text)| (*path, (*text).to_owned())));
+        files.sort();
+        entries(&measure(&files))
+    };
+    let ten = "line();\n".repeat(10);
+    let (half, none) = (["tests 500 of 1,000 lines of code"], [""; 0]);
+    assert_eq!(share(&format!("// more\n\n{ten}"), &[]), none);
+    for lib in [
+        "#[cfg(test)]\nmod tests {\na();\nb();\nc();\nd();\ne();\nf();\n}\n",
+        "#[cfg(any(test, feature = \"test-support\"))]\n#[must_use]\nfn a<A, B>(\na: A,\nb: B,\n) {\nc();\nd();\n}\n",
+        "struct A {\n#[cfg(test)]\na: u8,\n}\n#[cfg(test)]\nconst A: [u8; 2] = [\n1,\n2,\n];\n",
+    ] {
+        let tests = share(lib, &[]);
+        assert!(tests[0].starts_with("tests "), "{lib}: {tests:?}");
+    }
+    for path in ["crates/a/tests/all/main.rs", "crates/snip-e2e/src/lib.rs"] {
+        assert_eq!(share("", &[(path, &ten)]), half, "{path}");
+    }
+    // A file of a test module, and a file that one names.
+    let nine = "line();\n".repeat(8) + "mod deep;\n";
+    let files = [
+        ("crates/a/src/checks.rs", nine.as_str()),
+        ("crates/a/src/checks/deep.rs", "one();\n"),
+    ];
+    assert_eq!(share("mod checks;\n", &files), none);
+    assert_eq!(
+        share("#[cfg(test)]\nmod checks;\n", &files),
+        ["tests 545 of 1,000 lines of code"]
+    );
+    let inline = "#[cfg(test)]\nmod checks { mod a { b(); } mod deep; }\n";
+    assert_eq!(
+        share(inline, &[("crates/a/src/checks/deep.rs", &ten)]),
+        ["tests 545 of 1,000 lines of code"]
+    );
+    assert_eq!(
+        share("#[cfg(not(test))]\nmod checks;\n", &files),
+        none,
+        "the app's own"
+    );
+
+    let limit = list("tests 381 of 1,000 lines of code\n");
+    for (now, fits) in [(300, true), (383, true), (384, false)] {
+        let now = list(&format!("tests {now} of 1,000 lines of code\n"));
+        assert_eq!(limit.problems(&now).is_empty(), fits);
+        assert_eq!(limit.updated(&now).is_ok(), fits);
+    }
+    assert_eq!(
+        update(
+            "tests 381 of 1,000 lines of code",
+            "tests 383 of 1,000 lines of code"
+        ),
+        Ok(vec!["tests 381 of 1,000 lines of code".to_owned()]),
+        "an update never raises it"
+    );
+}
+
 #[test]
 fn a_new_copied_block_is_found() {
     let block =
@@ -306,7 +368,7 @@ fn public_items_need_a_use_outside_the_library() {
             ("crates/bridge/src/lib.rs", "use a::Example;".into()),
             ("crates/b/src/lib.rs", format!("use bridge::make; /* fetch */ // also_unused\nfn fetch_more() {{ {outside} }}")),
         ];
-        Sizes::default().problems(&measure(&files))
+        list("tests 999 of 1,000 lines of code").problems(&measure(&files))
     };
     let bad = check("");
     assert_eq!(bad.len(), 2, "{bad:?}");
@@ -321,6 +383,12 @@ fn public_items_need_a_use_outside_the_library() {
     assert!(check("make().fetch(); also_unused();").is_empty());
 }
 
+/// What the list says about one ignored test in a tests folder.
+const COUNTED: [&str; 2] = [
+    "ignore 1 crates/paint/tests/all/brush.rs",
+    "tests 1000 of 1,000 lines of code",
+];
+
 #[test]
 fn ignored_tests_need_their_own_command() {
     let path = "crates/paint/tests/all/brush.rs";
@@ -332,7 +400,7 @@ fn ignored_tests_need_their_own_command() {
             (&["paint"], "test(=brush::stroke)"),
         )
     };
-    let was = list("ignore 1 crates/paint/tests/all/brush.rs");
+    let was = list(&COUNTED.join("\n"));
     for attr in [
         "ignore",
         r#"ignore = "desktop: run with --ignored""#,
@@ -348,7 +416,7 @@ fn ignored_tests_need_their_own_command() {
         r#"cfg_attr(all(windows, test), ignore = "measure: `cargo test -p paint --test all -- --ignored`")"#,
     ] {
         let now = check(attr);
-        assert_eq!(entries(&now), ["ignore 1 crates/paint/tests/all/brush.rs"]);
+        assert_eq!(entries(&now), COUNTED);
         let problems = was.problems(&now);
         assert!(
             matches!(&problems[..], [one] if one.contains("brush.rs:3")),
@@ -363,7 +431,7 @@ fn ignored_tests_need_their_own_command() {
     ] {
         let now = check(attr);
         assert!(was.problems(&now).is_empty(), "{attr}");
-        assert_eq!(Sizes::default().problems(&now).len(), 1);
+        assert_eq!(list(COUNTED[1]).problems(&now).len(), 1);
     }
     let wrong = measure(&[(
         "crates/paint/src/lib.rs",
@@ -374,7 +442,7 @@ fn ignored_tests_need_their_own_command() {
             .iter()
             .any(|s| s.contains("HIDDEN_SAFE"))
     );
-    assert!(entries(&check("cfg_attr(ignore, test)")).is_empty());
+    assert_eq!(entries(&check("cfg_attr(ignore, test)")), COUNTED[1..]);
     let check = |path: &str, test: &str| {
         let text = format!(
             "#[ignore = \"media: `cargo test -p paint --lib {test} -- --ignored --exact`\"] fn stroke() {{}}"
