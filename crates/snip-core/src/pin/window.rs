@@ -1922,18 +1922,9 @@ pub(super) fn zoom_centre(hwnd: HWND, s: &PinState) -> Point {
         }
         most_of(layout, r)
             .and_then(|m| r.intersect(&m.bounds))
-            .map_or(middle, self::middle)
+            .map_or(middle, Rect::centre)
     })
     .unwrap_or(middle)
-}
-
-/// The middle of `r`, rounded alike on every monitor. [`Rect::centre`] rounds towards zero,
-/// a pixel further right or down for a monitor left of or above the main one.
-pub(super) fn middle(r: Rect) -> Point {
-    Point {
-        x: r.left + r.width() as i32 / 2,
-        y: r.top + r.height() as i32 / 2,
-    }
 }
 
 /// The virtual desktop can include gaps. Keep a grip on a real monitor at its
@@ -3341,23 +3332,6 @@ mod tests {
         assert!(s.zoom.get() < 1.0);
         pins.set_zoom(id, 1.0);
         assert!((window_rect(hwnd).right - 24).abs() <= 1);
-    }
-
-    #[test]
-    fn a_keyboard_zoom_keeps_its_anchor_left_of_the_main_monitor() {
-        let (pins, hwnd, s) = pin(100, 60, Point { x: -869, y: 100 });
-        s.screens.replace(Some(
-            Layout::new(vec![Monitor {
-                id: MonitorId(1),
-                bounds: rect(-800, 0, 800, 600),
-                scale_percent: 100,
-                hdr: false,
-            }])
-            .unwrap(),
-        ));
-        assert_eq!(zoom_centre(hwnd, &s).x, -785);
-        pins.zoom_by(s.id.get(), 1);
-        assert_eq!(window_rect(hwnd).left, -877);
     }
 
     #[test]

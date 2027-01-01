@@ -76,11 +76,11 @@ impl Rect {
         }
     }
 
-    /// The midpoint, rounded towards zero.
+    /// The midpoint, rounded left and up: inside any rect that is not empty.
     pub fn centre(self) -> Point {
         Point {
-            x: ((i64::from(self.left) + i64::from(self.right)) / 2) as i32,
-            y: ((i64::from(self.top) + i64::from(self.bottom)) / 2) as i32,
+            x: ((i64::from(self.left) + i64::from(self.right)) >> 1) as i32,
+            y: ((i64::from(self.top) + i64::from(self.bottom)) >> 1) as i32,
         }
     }
 
@@ -353,6 +353,21 @@ mod tests {
         let r = Rect::from_points(Point { x: 10, y: 20 }, Point { x: 4, y: 8 });
         assert_eq!((r.left, r.top, r.right, r.bottom), (4, 8, 11, 21));
         assert_eq!((r.width(), r.height()), (7, 13));
+    }
+
+    /// Left of or above the main monitor too, where rounding towards zero could leave it.
+    #[test]
+    fn the_centre_rounds_alike_on_every_monitor() {
+        assert_eq!(rect(-1, -1, 0, 0).centre(), Point { x: -1, y: -1 });
+        assert_eq!(
+            rect(-401, 1000, 400, 1400).centre(),
+            Point { x: -1, y: 1200 }
+        );
+        assert_eq!(
+            rect(-800, 100, -769, 160).centre(),
+            Point { x: -785, y: 130 }
+        );
+        assert_eq!(rect(100, 100, 105, 104).centre(), Point { x: 102, y: 102 });
     }
 
     #[test]
