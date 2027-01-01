@@ -283,6 +283,7 @@ mod tests {
             }
             .into(),
         }));
+        assert!(!Samples::independent(&doc));
         let grid = Samples::painted(&r, &base, &doc, crop, || false).unwrap();
         let full = crate::flatten(&r, &base, &doc, Point::default(), &Region::Rect(crop)).unwrap();
         for corners in [0, 13, 32] {

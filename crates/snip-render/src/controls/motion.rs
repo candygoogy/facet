@@ -2332,6 +2332,15 @@ mod tests {
         assert!(!a.running(ms(1100)));
         assert_eq!(a.hint_opacity(ms(1167)), None);
 
+        // Shown again while it fades out: on from where it got to. Without a fade: gone at once.
+        a.show_hint(ms(2000));
+        a.hide_hint(ms(2083), true);
+        let out = a.hint_opacity(ms(2123)).unwrap();
+        a.show_hint(ms(2123));
+        assert_eq!(a.hint_opacity(ms(2123)).unwrap().from, out.at(ms(2123)));
+        a.hide_hint(ms(2170), false);
+        assert_eq!(a.hint_opacity(ms(2170)), None);
+
         a.show_hint(ms(3000));
         a.set_enabled(false);
         assert_eq!(a.hint_opacity(ms(3040)), Some(HintOpacity::full(ms(3040))));
@@ -2583,6 +2592,15 @@ mod tests {
         assert_eq!(m.chips_ghost.len(), 1);
         let gone = a.motion(off + HINT_FADE);
         assert!(gone.words_ghost.is_none() && gone.chips_ghost.is_empty());
+        // A new scan's highlights cross-fade with the old ones.
+        a.set_words(Some(&words), off + HINT_FADE);
+        let later = now + Duration::from_secs(1);
+        a.set_words(Some(&highlights()), later);
+        let m = a.motion(later);
+        assert!(
+            m.words_ghost.is_some() && m.words_fade == Some(0.0),
+            "{m:?}"
+        );
         // Off with Windows' "Animation effects": shown and gone at once.
         let mut off = BarAnimations::new(false);
         off.update(&bar(), None, now);

@@ -281,6 +281,11 @@ fn border_grows_the_zone_and_the_countdown_runs_three_seconds() {
     assert!((at(1_500).left - 1.5).abs() < 1e-3);
     assert!(at(999).left > at(1_001).left);
     assert_eq!(at(2_999).number, 1);
+    // It fades and grows in, and each digit rises into place.
+    assert!(at(0).opacity == 0.0 && at(0).scale < 1.0);
+    assert_eq!((at(500).opacity, at(500).scale), (1.0, 1.0));
+    assert!(at(1_000).digit == 0.0 && at(1_000).digit_dip > 0.0);
+    assert_eq!((at(1_200).digit, at(1_200).digit_dip), (1.0, 0.0));
     // At 0 the dial holds, empty, until the recording starts (a late recorder).
     for ms in [3_000, 5_000] {
         let held = at(ms);
@@ -290,6 +295,10 @@ fn border_grows_the_zone_and_the_countdown_runs_three_seconds() {
         );
     }
     let zero = |ms| countdown_zero(&at(3_000), ms, true);
+    // The dot comes in, then the disc shrinks as it fades out.
+    assert_eq!((zero(0).unwrap().dot, zero(83).unwrap().dot), (0.0, 1.0));
+    let fading = zero(83 + 41).unwrap();
+    assert!(fading.opacity < 1.0 && fading.scale < 1.0, "{fading:?}");
     assert!(zero(83 + 82).is_some());
     assert!(zero(83 + 83).is_none());
     // Without Windows' animations: there at once, the arcs out one a second, the digits
