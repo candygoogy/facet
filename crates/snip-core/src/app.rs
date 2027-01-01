@@ -6564,10 +6564,8 @@ impl App {
         (self.copy_file)(path, Box::new(done));
     }
 
-    /// Hands a recording's notice to the notifier, with `[screenshots] notification =
-    /// "windows"` ([`App::uses_notification`]); otherwise, or when Windows refuses it, the
-    /// corner card shows it.
-    /// `auto_save` off says the clip was copied rather than saved.
+    /// Hands a recording's notice to the notifier if [`App::uses_notification`]; otherwise,
+    /// or when it comes back, the corner card shows it. `auto_save` off says copied, not saved.
     fn show_clip_notice(&mut self, id: u64, clip: ClipNotice, auto_save: bool) {
         if self.locked.is_none() {
             self.ask_whether_locked(false);
@@ -8508,13 +8506,14 @@ impl App {
         self.waiting.card = !self.last.as_ref().is_some_and(|l| l.saving && !l.auto_save);
     }
 
-    /// Whether a capture's news goes to a Windows notification rather than the corner card:
-    /// `[screenshots] notification = "windows"`, a notifier that works, and a session known
-    /// to be unlocked, as Windows shows notifications on the lock screen.
+    /// Whether news goes to a Windows notification, not the corner card: the setting, a
+    /// notifier that works, a session known to be unlocked (Windows shows notifications on
+    /// the lock screen) and no full-screen browser or video, over which Windows shows none.
     fn uses_notification(&self) -> bool {
         self.settings.screenshots.notification == Notification::Windows
             && self.locked == Some(false)
             && self.notifier.as_ref().is_some_and(|n| n.available())
+            && !(self.full_screen_check)().non_game_app
     }
 
     /// Shows the corner card of the last capture now, if it should show, or hands its
@@ -8640,11 +8639,11 @@ impl App {
         true
     }
 
-    /// `n` did not go to Windows: refused (the notifier is unavailable from now on), or the
-    /// session locked meanwhile, or may have. It shows as any notice does now, on the corner
-    /// card or at the unlock. Only a failed save can outlive a newer copy. The capture
-    /// comes back as the last one from the notice and the kept picture's file if it was
-    /// already let go.
+    /// `n` did not go to Windows: refused (the notifier is unavailable from now on), held
+    /// back by a full-screen app, or the session locked meanwhile, or may have. It shows as
+    /// any notice does now, on the corner card or at the unlock. Only a failed save can
+    /// outlive a newer copy. The capture comes back as the last one from the notice and the
+    /// kept picture's file if it was already let go.
     fn on_notification_returned(&mut self, n: Notice) {
         if n.capture == FIRST_NOTIFICATION_ID {
             info!("first notification: not shown");
@@ -11868,6 +11867,7 @@ fn log_rejected_notification(args: &str) {
 #[cfg(test)]
 mod tests {
     mod administrator_keys;
+    mod full_screen;
     mod recovery;
 
     use super::*;
