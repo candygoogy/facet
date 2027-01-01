@@ -55,9 +55,8 @@ const FOLDER: &str = "notifications";
 const EXIT_WAIT: Duration = Duration::from_millis(500);
 /// How long a notification waits for Windows to accept notifications again: while the
 /// overlay (a full-screen window) is still on screen, Windows files a notification away
-/// without a banner (seen 2026-11-29). Past this it goes back to Core over a full-screen
-/// browser or video, and is shown anyway otherwise (over a full-screen game Windows keeps it
-/// in the notification centre, as Snipping Tool's).
+/// without a banner (seen 2026-11-29). Past this it is shown anyway (over a full-screen game
+/// Windows keeps it in the notification centre, as Snipping Tool's).
 const QUIET_WAIT: Duration = Duration::from_millis(1000);
 /// How often Windows is asked meanwhile.
 const QUIET_POLL: Duration = Duration::from_millis(10);
@@ -588,9 +587,9 @@ pub trait Notifier {
     }
 }
 
-/// Hands back a notice that did not go to Windows: Windows refused it (the notifier is
-/// unavailable from then on), a full-screen app in front would hide it, or the session
-/// locked since the notice was given, or may have. Core decides what becomes of it.
+/// Hands back a notice that did not go to Windows: Windows
+/// refused it (the notifier is unavailable from then on), or the session locked since the
+/// notice was given, or may have. Core decides what becomes of it.
 pub type RefusedSink = Box<dyn Fn(Notice) + Send>;
 
 /// Makes the [`Notifier`] at Core's start, for the data folder and the run's session name;
@@ -983,15 +982,6 @@ impl Worker {
             return None;
         }
         let waited_ms = ms_since(started) - built_ms;
-        if snip_win::full_screen_game_monitor().non_game_app {
-            info!(
-                capture,
-                waited_ms, "notification: a full-screen app hides it; the corner card shows"
-            );
-            let _ = std::fs::remove_file(&path);
-            (queued.on_refused)(n);
-            return None;
-        }
         let mut pass = Pass::Go;
         let last = || {
             pass = queued.pass(&self.gate, locks, snip_win::session_lock);
