@@ -444,7 +444,7 @@ fn decide(k: &KBDLLHOOKSTRUCT) -> bool {
             injected_by_us: injected && k.dwExtraInfo == DUMMY_TAG,
         };
         if ev.down && !ev.injected_by_us && !is_modifier(ev.vk) {
-            state.machine.sync_modifiers(key_is_down);
+            state.machine.sync_modifiers(k.time, key_is_down);
         }
         state
             .machine
@@ -522,6 +522,40 @@ fn window_target(
         None
     } else {
         foreground()
+    }
+}
+
+#[test]
+fn swallowed_shortcuts_repeat_silently_until_release_or_a_gap_in_the_hook() {
+    use Decision::{Swallow, SwallowAndTrigger};
+
+    for (shortcut, vk, held, trigger) in [
+        ("PrtScn", 0x2c, &[][..], Trigger::FullScreenNow),
+        ("Win+Shift+S", 0x53, &[0x5b, 0xa0][..], Trigger::Screenshot),
+        ("Ctrl+F9", 0x78, &[0xa2][..], Trigger::Record),
+    ] {
+        let mut keys = KeyMachine::new(vec![(shortcut.parse().unwrap(), trigger)]);
+        let mut event = |time, down| {
+            if down {
+                keys.sync_modifiers(time, |key| held.contains(&key));
+            }
+            keys.on_event(KeyEvent {
+                vk,
+                down,
+                injected_by_us: false,
+            })
+        };
+        // Windows sees only the modifiers. Even the slowest first repeat
+        // can cross the wrap of the hook's millisecond timestamp.
+        let fire = SwallowAndTrigger(trigger);
+        assert_eq!(event(u32::MAX - 499, true), fire);
+        for time in (500..=10_500).step_by(400) {
+            assert_eq!(event(time, true), Swallow, "{shortcut} at {time}");
+        }
+        assert_eq!(event(10_501, false), Swallow);
+        assert_eq!(event(10_502, true), fire);
+        // Its release happened where the hook could not see it.
+        assert_eq!(event(15_000, true), fire);
     }
 }
 

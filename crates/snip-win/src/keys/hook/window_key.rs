@@ -436,7 +436,7 @@ mod tests {
         ctrl_msg.lParam = LPARAM((0x2c << 16) | 2);
         assert_eq!(keys[1].hotkey(&ctrl_msg, || panic!()), None);
         let mut machine = KeyMachine::new(actions.to_vec());
-        machine.sync_modifiers(|vk| vk == 0xa2);
+        machine.sync_modifiers(0, |vk| vk == 0xa2);
         assert!(hooked(&mut keys, &machine, 0x2c, || panic!(), 2));
         keys[1].sync(Some(42), |_, _, _| Some(()), &once, || panic!());
         let seen = Instant::now();
@@ -447,7 +447,7 @@ mod tests {
         );
         assert!(hooked(&mut keys, &machine, 0x2c, || 42, 2));
         assert_eq!(keys[1].hotkey(&ctrl_msg, || Some(42)), None);
-        machine.sync_modifiers(|vk| vk == 0xa4);
+        machine.sync_modifiers(0, |vk| vk == 0xa4);
         assert!(!hooked(&mut keys, &machine, 0x2c, || 42, 3));
         assert_eq!(
             event(window_key::<()>().trigger, 42, seen),

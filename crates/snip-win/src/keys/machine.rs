@@ -166,6 +166,13 @@ pub(crate) fn is_modifier(vk: u16) -> bool {
     modifier_bit(vk).is_some()
 }
 
+#[derive(Debug, Clone)]
+struct Swallowed {
+    vk: u16,
+    modifiers: u8,
+    last_down: u32,
+}
+
 /// Decides each key event for the hook.
 ///
 /// A binding fires on the key-down of its key while exactly its modifiers are held. That
@@ -182,7 +189,10 @@ pub struct KeyMachine {
     /// Modifier keys held, one bit each.
     held: u8,
     /// Keys whose key-down was swallowed and whose key-up has not come yet.
-    swallowing: Vec<u16>,
+    swallowing: Vec<Swallowed>,
+    time: u32,
+    /// Modifier releases we have yet to see followed by a fresh hold.
+    released: u8,
     /// A Win binding fired and Win has not been released since.
     win_fired: bool,
     /// An Alt binding fired and Alt has not been released since.
@@ -213,6 +223,8 @@ impl KeyMachine {
             bindings,
             held: 0,
             swallowing: Vec::new(),
+            time: 0,
+            released: 0,
             win_fired: false,
             alt_fired: false,
             routing: false,
@@ -322,6 +334,7 @@ impl KeyMachine {
                 return Decision::Pass;
             }
             self.held &= !bit;
+            self.released |= bit;
             if self.held & CTRL == 0 {
                 self.ctrl_used = false;
             } else if bit & SHIFT != 0 {
@@ -339,7 +352,7 @@ impl KeyMachine {
         }
         if !ev.down {
             self.passed.retain(|vk| *vk != ev.vk);
-            return match self.swallowing.iter().position(|vk| *vk == ev.vk) {
+            return match self.swallowing.iter().position(|key| key.vk == ev.vk) {
                 Some(i) => {
                     self.swallowing.swap_remove(i);
                     Decision::Swallow
@@ -348,7 +361,8 @@ impl KeyMachine {
             };
         }
         let ctrl_used = std::mem::replace(&mut self.ctrl_used, self.held & CTRL != 0);
-        if self.swallowing.contains(&ev.vk) {
+        if let Some(key) = self.swallowing.iter_mut().find(|key| key.vk == ev.vk) {
+            key.last_down = self.time;
             // One press of Enter or Space is one action, as in the overlay's own window.
             if b"CST".iter().any(|&letter| ev.vk == u16::from(letter))
                 || ev.vk == VK_RETURN
@@ -375,7 +389,7 @@ impl KeyMachine {
         let Some((shortcut, trigger)) = matched else {
             return match self.for_overlay(ev.vk, ctrl_used) {
                 Some(key) => {
-                    self.swallowing.push(ev.vk);
+                    self.swallow(ev.vk);
                     Decision::SwallowAndForward(key)
                 }
                 None => {
@@ -396,7 +410,7 @@ impl KeyMachine {
                 Decision::Pass
             };
         }
-        self.swallowing.push(ev.vk);
+        self.swallow(ev.vk);
         if shortcut.win {
             self.win_fired = true;
         }
@@ -411,14 +425,20 @@ impl KeyMachine {
         Decision::SwallowAndTrigger(trigger)
     }
 
-    /// Replaces the held modifiers with what `is_down(vk)` reports for each left and right
-    /// modifier code. The hook calls this before each key-down of another key, with
-    /// Windows' own key state, so a key-up the hook never saw (during a lock, or while an
-    /// elevated or anti-cheat window had the focus) cannot leave a modifier stuck or a key
-    /// permanently swallowed. Passed and swallowed keys whose key-up was missed that way are
-    /// forgotten too.
-    pub fn sync_modifiers(&mut self, is_down: impl Fn(u16) -> bool) {
+    fn swallow(&mut self, vk: u16) {
+        self.swallowing.push(Swallowed {
+            vk,
+            modifiers: self.held,
+            last_down: self.time,
+        });
+    }
+
+    /// Before each non-modifier down, reconcile the hook's millisecond timestamp
+    /// and Windows' key state with the presses whose releases we are waiting for.
+    pub fn sync_modifiers(&mut self, time: u32, is_down: impl Fn(u16) -> bool) {
+        self.time = time;
         self.passed.retain(|vk| is_down(*vk));
+        let before = self.held;
         self.held = SIDED
             .iter()
             .filter(|(vk, _)| is_down(*vk))
@@ -429,11 +449,16 @@ impl KeyMachine {
         if self.held & ALT == 0 {
             self.alt_fired = false;
         }
-        // A swallowed PrtScn never becomes down in GetAsyncKeyState. During
-        // this Alt hold only its key-up distinguishes a second press from
-        // a repeat. Once Alt goes up, normal missed-key recovery applies.
-        self.swallowing
-            .retain(|&vk| (vk == VK_SNAPSHOT && self.alt_fired) || is_down(vk));
+        // Windows never saw a swallowed down, and the hook has no repeat bit. Allow the
+        // one-second initial repeat delay plus slack. A missed modifier release or a fresh
+        // hold ends the original chord. An Alt+PrtScn lasts as long as its Alt.
+        let ended = (before & !self.held) | (self.released & self.held);
+        self.released &= !self.held;
+        self.swallowing.retain(|key| {
+            (key.vk == VK_SNAPSHOT && self.alt_fired)
+                || (key.modifiers & ended == 0 && time.wrapping_sub(key.last_down) <= 1_500)
+                || is_down(key.vk)
+        });
         if self.held & CTRL == 0 {
             self.ctrl_used = false;
         }
@@ -572,7 +597,7 @@ mod tests {
         let mut m = machine();
         run(&mut m, &[down(VK_LWIN), down(VK_LSHIFT)]);
         // Win's key-up happened on the lock screen; only Shift is still down.
-        m.sync_modifiers(|vk| vk == VK_LSHIFT);
+        m.sync_modifiers(0, |vk| vk == VK_LSHIFT);
         assert_eq!(m.on_event(down(S)), Pass);
     }
 
@@ -584,11 +609,11 @@ mod tests {
             [Pass, Pass, SwallowAndTrigger(Trigger::Screenshot)]
         );
         // S is still physically down: sync keeps it swallowed so auto-repeat does not leak.
-        m.sync_modifiers(|vk| matches!(vk, VK_LWIN | VK_LSHIFT | S));
+        m.sync_modifiers(0, |vk| matches!(vk, VK_LWIN | VK_LSHIFT | S));
         assert_eq!(m.on_event(down(S)), Swallow);
 
         // Key-ups for S, Shift and Win were missed over an elevated / anti-cheat transition.
-        m.sync_modifiers(|_| false);
+        m.sync_modifiers(0, |_| false);
         // Plain S now passes to the game instead of staying permanently swallowed.
         assert_eq!(m.on_event(down(S)), Pass);
         assert_eq!(m.on_event(up(S)), Pass);
@@ -730,17 +755,17 @@ mod tests {
         // The hook synchronises before each down. Windows never received
         // the swallowed PrtScn, so its async state shows only Alt.
         for expected in [trigger, Swallow, Swallow] {
-            m.sync_modifiers(|vk| vk == VK_LMENU);
+            m.sync_modifiers(0, |vk| vk == VK_LMENU);
             assert_eq!(m.on_event(down(PRT_SCN)), expected);
         }
         assert_eq!(m.on_event(up(PRT_SCN)), Swallow);
-        m.sync_modifiers(|vk| vk == VK_LMENU);
+        m.sync_modifiers(0, |vk| vk == VK_LMENU);
         assert_eq!(m.on_event(down(PRT_SCN)), trigger);
 
         // If its release was missed, a new Alt hold must still work.
         assert_eq!(m.on_event(up(VK_LMENU)), PassAfterDummy);
         assert_eq!(m.on_event(down(VK_LMENU)), Pass);
-        m.sync_modifiers(|vk| vk == VK_LMENU);
+        m.sync_modifiers(0, |vk| vk == VK_LMENU);
         assert_eq!(m.on_event(down(PRT_SCN)), trigger);
     }
 
@@ -840,7 +865,7 @@ mod tests {
             run(&mut m, &[down(VK_LMENU), down(PRT_SCN), up(PRT_SCN)]),
             [Pass, SwallowAndTrigger(Trigger::WindowNow), Swallow]
         );
-        m.sync_modifiers(|_| false);
+        m.sync_modifiers(0, |_| false);
         assert_eq!(run(&mut m, &[down(VK_LMENU), up(VK_LMENU)]), [Pass, Pass]);
     }
 
@@ -864,10 +889,10 @@ mod tests {
         // The machine missed Alt's key-down (an elevated window had the focus), but
         // Windows' key state at PrtScn's key-down says Alt is held: it passes.
         let mut m = with_prt_scn();
-        m.sync_modifiers(|vk| vk == VK_LMENU);
+        m.sync_modifiers(0, |vk| vk == VK_LMENU);
         assert_eq!(m.on_event(down(PRT_SCN)), PassWindowCopy);
         // Alt is let go; the next plain press is ours.
-        m.sync_modifiers(|_| false);
+        m.sync_modifiers(0, |_| false);
         assert_eq!(
             m.on_event(down(PRT_SCN)),
             SwallowAndTrigger(Trigger::Screenshot)
@@ -1259,7 +1284,7 @@ mod tests {
         assert_eq!(m.on_event(down(ESC)), Pass);
         // Esc's key-up happened on the lock screen.
         m.set_routing(true);
-        m.sync_modifiers(|_| false);
+        m.sync_modifiers(0, |_| false);
         assert_eq!(
             m.on_event(down(ESC)),
             SwallowAndForward(key(ESC, false, false, false))
@@ -1395,7 +1420,7 @@ mod tests {
         let mut m = with_prt_scn();
         prefix_changes(&mut m, &[down(VK_LWIN), down(VK_LSHIFT)]);
         // Shift's key-up happened while an elevated window had the focus.
-        m.sync_modifiers(|vk| vk == VK_LWIN);
+        m.sync_modifiers(0, |vk| vk == VK_LWIN);
         assert_eq!(m.take_prefix_change(), Some(false));
         assert_eq!(m.take_prefix_change(), None);
     }
@@ -1507,8 +1532,8 @@ mod tests {
         ) {
             let mut m = with_prt_scn();
             run(&mut m, &events);
-            let already_held_down = m.swallowing.contains(&PRT_SCN);
-            m.sync_modifiers(|vk| held.contains(&vk));
+            let already_held_down = m.swallowing.iter().any(|key| key.vk == PRT_SCN);
+            m.sync_modifiers(0, |vk| held.contains(&vk));
             let d = m.on_event(down(PRT_SCN));
             if !already_held_down {
                 // Alt alone: passed, and reported as Windows' window copy.
