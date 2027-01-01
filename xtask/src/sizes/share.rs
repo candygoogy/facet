@@ -1,5 +1,6 @@
 //! How much of the code is there only for tests: everything in a `tests` folder, what is
-//! compiled only for tests, and the program that tests the whole app.
+//! compiled only for tests, and the program that tests the whole app. It reads the forms this
+//! code uses. It doesn't follow `include!` or a path inside `cfg_attr`.
 
 use super::{Token, code_lines};
 use std::collections::BTreeSet;
@@ -7,13 +8,8 @@ use std::ops::Range;
 
 /// The package that tests the whole app from outside.
 const TEST_PACKAGE: &str = "crates/snip-e2e/";
-/// What the shipped app is never built with.
-const TEST_ONLY: [&str; 4] = [
-    "test",
-    "\"test-support\"",
-    "\"test-hooks\"",
-    "\"crash-test\"",
-];
+/// The features the shipped app is never built with.
+const TEST_ONLY: [&str; 3] = ["\"test-support\"", "\"test-hooks\"", "\"crash-test\""];
 
 /// The lines of test code in every 1,000 lines of code, comments and blank lines left out.
 pub(super) fn per_thousand(files: &[(String, String)], tokens: &[Vec<Token<'_>>]) -> usize {
@@ -61,9 +57,10 @@ fn marked(code: &[Token<'_>]) -> Vec<Range<usize>> {
     let mut at = 0;
     while at < code.len() {
         let (mut end, mut tests) = (at, false);
-        while attribute_end(code, end) > end {
+        loop {
             let attribute = &code[end..attribute_end(code, end)];
             tests |= match attribute {
+                [] => break,
                 [_, _, (_, "test"), (_, "]")] => true,
                 [_, _, (_, "cfg"), (_, "("), condition @ .., _, _] => needs_tests(condition),
                 _ => false,
@@ -123,11 +120,8 @@ fn attribute_end(code: &[Token<'_>], at: usize) -> usize {
     code.len()
 }
 
-/// Where the item, statement or field ends whose condition ends at `at`.
-fn item_end(code: &[Token<'_>], mut at: usize) -> usize {
-    while at < code.len() && attribute_end(code, at) > at {
-        at = attribute_end(code, at);
-    }
+/// Where the item, statement or field ends whose attributes end at `at`.
+fn item_end(code: &[Token<'_>], at: usize) -> usize {
     let (mut depth, mut item) = (0_usize, false);
     for (i, (_, token)) in code.iter().enumerate().skip(at) {
         match *token {
