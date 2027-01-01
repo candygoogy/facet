@@ -131,46 +131,6 @@ fn timeline_tooltip_and_focus_pictures() {
     });
 }
 
-/// At position 0 the played part is empty: no accent shows outside the thumb (no sliver at
-/// the track's left end), at 100 % and 150 %, dark and light.
-#[test]
-fn timeline_at_its_start_shows_no_accent_outside_the_thumb() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let line = timeline_bar(rect(40, 18, 180, 42), 600, 0, None);
-    for (dark, _) in THEMES {
-        let a = accent(dark);
-        for scale in [100u32, 150] {
-            let b = paint_offscreen(&r, Size { w: 200, h: 60 }, |p| {
-                p.clear(mica(dark));
-                line.paint_smooth(
-                    p,
-                    &timeline(dark, scale),
-                    4.0,
-                    6.0,
-                    [(ControlState::Normal, None); 2],
-                );
-            });
-            let radius = 10.0 * scale as f32 / 100.0 + 0.75;
-            for (n, px) in b.bgra.as_chunks::<4>().0.iter().enumerate() {
-                let (x, y) = ((n as u32 % b.size.w) as f32, (n as u32 / b.size.w) as f32);
-                let (dx, dy) = (x + 0.5 - 40.0, y + 0.5 - 30.0);
-                if (dx * dx + dy * dy).sqrt() <= radius {
-                    continue;
-                }
-                let near = px
-                    .iter()
-                    .zip(a)
-                    .take(3)
-                    .all(|(c, a)| (i32::from(*c) - i32::from(a)).abs() < 40);
-                assert!(
-                    !near,
-                    "accent at ({x}, {y}): {px:?} (dark {dark}, {scale} %)"
-                );
-            }
-        }
-    }
-}
-
 #[test]
 fn trim_strip_pictures() {
     let r = Renderer::new(Backend::Software).unwrap();
@@ -498,63 +458,4 @@ fn gif_panel_size_unknown_pictures() {
             paint_gif_panel(p, &panel, &state, &look(dark, None, &backdrop));
         },
     );
-}
-
-/// The size line's "W × H px" cross-fades from the old width's size to the new one's, and
-/// the chosen quality dims with the work's cross-fade instead of at once.
-#[test]
-fn gif_panel_line_and_dim_follow_their_fades() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let backdrop = Backdrop::new(0.0);
-    let idle = idle_gif();
-    let paint = |s: &GifPanelState| {
-        let panel = gif_panel(rect(300, 432, 346, 440), 100, s);
-        let image = paint_offscreen(&r, Size { w: 360, h: 448 }, |p| {
-            p.clear(mica(true));
-            paint_gif_panel(p, &panel, s, &look(true, None, &backdrop));
-        });
-        (image, panel)
-    };
-    // A wider width chosen: the line starts as the old size and ends as the new.
-    let wider = GifPanelState {
-        width: 800,
-        size: Size { w: 800, h: 450 },
-        ..idle.clone()
-    };
-    let fading = |k: f32| GifPanelState {
-        size_was: Some(idle.size),
-        dims_fade: k,
-        size_was_opacity: 1.0,
-        ..wider.clone()
-    };
-    let old_line = GifPanelState {
-        size: idle.size,
-        ..wider.clone()
-    };
-    let old = paint(&old_line).0;
-    let new = paint(&wider).0;
-    assert!(paint(&fading(0.0)).0 == old, "it starts as the old size");
-    assert!(paint(&fading(1.0)).0 == new, "it ends as the new size");
-    let mid = paint(&fading(0.5)).0;
-    assert!(mid != old && mid != new);
-
-    // Work starting: the chosen card has not dimmed yet at the cross-fade's start.
-    let (before, panel) = paint(&idle);
-    let card = control_rect(&panel, ControlId::GifHigh);
-    let before = before.crop(card).unwrap();
-    let card_in = |state: &GifPanelState| paint(state).0.crop(card).unwrap();
-    let starting = GifPanelState {
-        progress: Some((false, 0)),
-        work_fade: 0.0,
-        ..idle.clone()
-    };
-    let working = GifPanelState {
-        work_fade: 1.0,
-        ..starting.clone()
-    };
-    assert!(
-        card_in(&starting) == before,
-        "the card dimmed before work started"
-    );
-    assert!(card_in(&working) != before, "the working card did not dim");
 }

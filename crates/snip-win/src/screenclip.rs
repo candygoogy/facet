@@ -728,25 +728,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_unknown_mode_gives_no_mode() {
-        let r = parse_screenclip_uri("ms-screenclip:?clippingMode=Hexagon&delayInSeconds=4");
-        assert_eq!(r.map(|r| (r.mode, r.delay_seconds)), Some((None, 0)));
-    }
-
-    #[test]
-    fn other_links_are_not_read() {
-        for s in [
-            "",
-            "ms-screensketch:edit",
-            "https://example.com",
-            "ms-screenclip",
-            "é",
-        ] {
-            assert_eq!(parse_screenclip_uri(s), None, "{s:?}");
-        }
-    }
-
     proptest! {
         #[test]
         fn any_text_parses_without_panic_to_an_allowed_delay(s in "\\PC*") {

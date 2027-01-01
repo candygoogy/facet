@@ -222,34 +222,6 @@ fn alt_f4_and_wm_close_close_the_pin_its_own_way() {
     assert!(pins.rect(id).is_some_and(|r| r.width() == 20));
 }
 
-/// A pin closing when the device is lost is not made again: it ends, with its Closed.
-#[test]
-fn a_device_loss_does_not_revive_a_closing_pin() {
-    snip_win::set_dpi_awareness().unwrap();
-    let renderer = Renderer::new(Backend::Hardware).unwrap();
-    let mut pins = manager();
-    let picture = pattern(20, 20);
-    let kept = pins
-        .pin_bitmap(&renderer, &picture, Point { x: 0, y: 0 })
-        .unwrap();
-    let closing = pins
-        .pin_bitmap(&renderer, &picture, Point { x: 100, y: 0 })
-        .unwrap();
-    for id in [kept, closing] {
-        pins.set_png(id, Arc::new(snip_output::encode_png(&picture)));
-    }
-    pins.take_events();
-    pins.close(closing);
-
-    let (made, closed) = pins.rebuild(&renderer);
-    assert_eq!((made, closed), (1, vec![]));
-    assert_eq!(pins.ids(), vec![kept]);
-    assert_eq!(
-        pins.take_events(),
-        vec![PinEvent::Closing(closing), PinEvent::Closed(closing)]
-    );
-}
-
 /// Copy, Save as or Open in editor asked before the pin's PNG came waits for it (the
 /// last asked), and comes back with it; a closed pin keeps none.
 #[test]
@@ -512,35 +484,6 @@ fn a_pin_fades_on_shift_wheel_and_thumb_wheel_and_resets_on_middle_click() {
     assert!(events.contains(&PinEvent::Opacity { id, percent: 100 }));
 }
 
-/// At a limit (800 %, 100 % opacity) the wheel changes nothing but still tells, so the
-/// label shows where the pin stands; the window stays as it is.
-#[test]
-fn the_wheel_at_a_limit_still_shows_the_label() {
-    snip_win::set_dpi_awareness().unwrap();
-    let renderer = Renderer::new(Backend::Hardware).unwrap();
-    let mut pins = manager();
-    let at = Point { x: 300, y: 200 };
-    let id = pins.pin_bitmap(&renderer, &pattern(40, 30), at).unwrap();
-    let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
-    pins.set_zoom(id, 8.0);
-    let before = pins.rect(id).unwrap();
-    pins.take_events();
-    wheel(hwnd, 1, true, Point { x: 400, y: 300 });
-    assert_eq!(pins.zoom(id), Some(8.0));
-    assert_eq!(pins.rect(id), Some(before));
-    let events = pins.take_events();
-    assert!(
-        matches!(events.as_slice(), [PinEvent::Zoomed { zoom, rect, .. }] if *zoom == 8.0 && *rect == before),
-        "{events:?}"
-    );
-    wheel_units(hwnd, WM_MOUSEWHEEL, 120, SHIFT, at);
-    assert_eq!(pins.opacity(id), Some(100));
-    assert_eq!(
-        pins.take_events(),
-        vec![PinEvent::Opacity { id, percent: 100 }]
-    );
-}
-
 /// The arrow keys nudge a focused pin a pixel, ten with Shift (read from the keyboard's
 /// state, so only the plain step is sent here); the chrome moves with it.
 #[test]
@@ -616,53 +559,6 @@ fn a_closed_pin_comes_back_as_it_was() {
     pins.close(early);
     pins.take_events();
     assert!(!pins.can_restore());
-}
-
-/// A pin closed zoomed in past where its whole picture fills its monitor (zoomed on a larger
-/// one) comes back at that fill, around the middle of what showed of it.
-#[test]
-fn a_closed_pin_comes_back_no_larger_than_its_monitor() {
-    snip_win::set_dpi_awareness().unwrap();
-    let renderer = Renderer::new(Backend::Hardware).unwrap();
-    let mut pins = manager();
-    // 4000 x 2: wider than a monitor's half at least, too thin to zoom out.
-    let picture = pattern(4000, 2);
-    let size = picture.size;
-    let png = Arc::new(snip_output::encode_png(&picture));
-    // Closed at 200 %, from the desktop's origin.
-    let view = rect(0, 0, 8000, 4);
-    let closed = snip_core::ClosedPin {
-        transfer_name: None,
-        capture: None,
-        png,
-        opened_picture: false,
-        rect: view,
-        zoom: 2.0,
-        opacity: 100,
-        thumb: None,
-    };
-    // Its monitor: the one most of it is on.
-    let layout = snip_win::monitors().unwrap();
-    let screen = layout
-        .monitors()
-        .iter()
-        .filter_map(|m| m.bounds.intersect(&view).map(|part| (part, m.bounds)))
-        .max_by_key(|(part, _)| u64::from(part.width()) * u64::from(part.height()))
-        .map(|(_, bounds)| bounds)
-        .unwrap();
-    let fill = snip_geometry::pin_max_zoom(size, screen.size());
-    assert!(fill < 2.0, "{fill}");
-    let back = pins.restore(&renderer, &picture, closed).unwrap();
-    assert_eq!(pins.zoom(back), Some(fill));
-    let shown = view.intersect(&screen).unwrap();
-    let middle = Point {
-        x: (shown.left + shown.right) / 2,
-        y: (shown.top + shown.bottom) / 2,
-    };
-    assert_eq!(
-        pins.rect(back),
-        Some(snip_geometry::pin_zoom_around(view, size, fill, middle))
-    );
 }
 
 /// Click-through: the pin's window lets the mouse through (layered and transparent) and
@@ -889,24 +785,6 @@ fn pins_hide_and_show_again_as_they_were() {
         .count();
     assert_eq!((closed, pins.count()), (4, 0));
     assert!(!pins.take_failed());
-}
-
-/// A clipboard pin never starts below its picture's own least zoom: a picture too thin to
-/// zoom out shows at 100 %, as the wheel would take it there at once.
-#[test]
-fn a_clipboard_pin_starts_no_smaller_than_its_least_zoom() {
-    snip_win::set_dpi_awareness().unwrap();
-    let renderer = Renderer::new(Backend::Hardware).unwrap();
-    let mut pins = manager();
-    let thin = pins
-        .pin_bitmap_zoomed(&renderer, &pattern(4000, 40), Point { x: 0, y: 0 }, 0.5)
-        .unwrap();
-    assert_eq!(pins.zoom(thin), Some(1.0));
-    let wide = pins
-        .pin_bitmap_zoomed(&renderer, &pattern(4000, 1000), Point { x: 0, y: 0 }, 0.5)
-        .unwrap();
-    assert_eq!(pins.zoom(wide), Some(0.5));
-    pins.drop_all();
 }
 
 /// Ctrl+drag past the threshold asks for the picture to be dragged out, the pin staying

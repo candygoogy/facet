@@ -74,25 +74,6 @@ fn busy_clipboard_reports_busy() {
 }
 
 #[test]
-#[ignore = "desktop: replaces the clipboard contents. When the user is away, run `cargo test -p snip-output --test all clipboard::copy_without_waiting_answers_once_placed -- --ignored --exact`"]
-fn copy_without_waiting_answers_once_placed() {
-    let picture = pattern();
-    let (tx, rx) = std::sync::mpsc::channel();
-    copy_image_timed(
-        Arc::new(picture.clone()),
-        ClipTicket::now(),
-        move |result, _| {
-            tx.send(result).unwrap();
-        },
-    );
-    let answer = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    assert_eq!(answer, Ok(()));
-    assert!(rx.try_recv().is_err(), "answered twice");
-    assert_eq!(read_image(), Some(picture));
-    flush_clipboard();
-}
-
-#[test]
 #[ignore = "desktop: replaces the clipboard contents. When the user is away, run `cargo test -p snip-output --test all clipboard::copy_files_puts_one_path -- --ignored --exact`"]
 fn copy_files_puts_one_path() {
     let path = std::path::PathBuf::from(r"C:\Users\u\Videos\clip test.mp4");

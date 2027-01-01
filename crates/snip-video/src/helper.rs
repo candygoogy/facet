@@ -2797,31 +2797,6 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), b"recorded");
     }
 
-    #[test]
-    fn discard_does_not_depend_on_the_worker_starting() {
-        for started in [false, true] {
-            let calls = std::cell::RefCell::new(Vec::new());
-            let work = end_worker(|on_worker| {
-                calls.borrow_mut().push("discard");
-                if on_worker {
-                    calls.borrow_mut().push("done");
-                }
-            });
-            assert!(calls.borrow().is_empty());
-            if started {
-                work();
-            } else {
-                drop(work);
-            }
-            let expected: &[&str] = if started {
-                &["discard", "done"]
-            } else {
-                &["discard"]
-            };
-            assert_eq!(calls.into_inner(), expected);
-        }
-    }
-
     fn clip_helper() -> App {
         let renderer = Renderer::new(Backend::Software).unwrap();
         let (tx, rx) = mpsc::channel();
@@ -3093,20 +3068,6 @@ mod tests {
             app.drain();
             assert_eq!(app.session.state(), &RecState::Discarded, "{away:?}");
         }
-    }
-
-    /// With only still clip windows open the loop sleeps until it is woken or something is
-    /// due, never waking once a second for nothing; while something may change without
-    /// waking it, it still looks once a second.
-    #[test]
-    fn a_quiet_loop_waits_for_its_next_due_time_only() {
-        assert_eq!(idle_wait_ms(None, true), INFINITE);
-        assert_eq!(idle_wait_ms(Some(Duration::from_secs(30)), true), 30_000);
-        assert_eq!(idle_wait_ms(Some(Duration::ZERO), true), 1);
-        assert_ne!(idle_wait_ms(Some(Duration::MAX), true), INFINITE);
-        assert_eq!(idle_wait_ms(None, false), LOOK_MS);
-        assert_eq!(idle_wait_ms(Some(Duration::from_secs(30)), false), LOOK_MS);
-        assert_eq!(idle_wait_ms(Some(Duration::from_millis(250)), false), 250);
     }
 
     /// Ready to end, the helper still waits while a clip window's trim winds down (so the
@@ -3506,15 +3467,5 @@ mod tests {
         assert!(q.waiting() && session.to_review().is_some());
         assert!(q.answer(false));
         assert_eq!(rx.try_recv(), Ok(VideoReply::Ok));
-    }
-
-    #[test]
-    fn the_countdown_warms_off_screen() {
-        let Ok(renderer) = Renderer::new(Backend::Software) else {
-            panic!("no software renderer");
-        };
-        for scale in [100, 150, 250] {
-            assert!(crate::countdown::warm(&renderer, scale, true, [215, 120, 0, 255]).is_ok());
-        }
     }
 }

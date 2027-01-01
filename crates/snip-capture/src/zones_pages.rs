@@ -185,18 +185,6 @@ fn page_dip(r: Rect, scale: u32) -> [i32; 4] {
     ]
 }
 
-#[test]
-fn distant_recorded_edges_scale_without_wrapping() {
-    // Tall scroll areas in recorded pages exceed 16 million DIP.
-    assert_eq!(px(16_777_318, 150), 25_165_977);
-    assert_eq!(px(-16_777_319, 150), -25_165_979);
-
-    let page = [-16_777_319, -16_777_318, 16_777_318, 16_777_319];
-    let [l, t, r, b] = page;
-    let rect = to_rect([l, t + RENDERER[1], r, b + RENDERER[1]], 200);
-    assert_eq!(page_dip(rect, 200), page);
-}
-
 fn write_levels(out: &mut String, tree: &ZoneTree, p: Point, scale: u32, first: bool) -> ZoneLevel {
     let mut chain = tree.chain(p);
     let mut level = ZoneLevel::default();

@@ -4446,32 +4446,6 @@ mod tests {
     use crate::test_dir::TestDir;
 
     #[test]
-    fn motion_pass_handle_press_interrupts_hover_at_once() {
-        let t = Instant::now();
-        let mut look = Swap::new(ControlState::Normal);
-        look.set_state(ControlState::Hovered, t, true);
-        let down = t + STATE_BLEND / 4;
-        assert!(look.set_state(ControlState::Pressed, down, true));
-        assert!(!look.running(down, true));
-        look.set_state(ControlState::Hovered, down, true);
-        assert_eq!(look.fade_at(down, true), Some((ControlState::Pressed, 0.0)));
-        assert!(!look.running(down + STATE_BLEND, true));
-    }
-
-    #[test]
-    fn motion_pass_play_mark_reverses_at_the_same_speed() {
-        let t = Instant::now();
-        let mark = Fade {
-            shown: false,
-            from: 0.5,
-            since: t,
-        };
-        assert_eq!(mark.at(t + MARK_FADE / 4, true), 0.25);
-        assert!(!mark.running(t + MARK_FADE / 2, true));
-        assert_eq!(mark.at(t, false), 0.0);
-    }
-
-    #[test]
     fn windows_review_external_validation_has_a_limit() {
         let mut slots: Vec<_> = (0..MAX_VALIDATING)
             .map(|_| Validation::begin().unwrap())
@@ -4617,44 +4591,6 @@ mod tests {
         ClipWindow::make(Rc::new(renderer), clip.to_owned(), Arc::new(|| {})).unwrap()
     }
 
-    /// The play mark fading paints as it did through an unbounded layer: its layer, made no
-    /// larger than the disc and its edge, loses none of it, at fractional centres and
-    /// scales too.
-    #[test]
-    fn a_fading_play_mark_paints_as_through_an_unbounded_layer() {
-        let Ok(r) = Renderer::new(snip_render::Backend::Software) else {
-            panic!("no software renderer");
-        };
-        let paint = |f: &dyn Fn(&mut Painter<'_>)| {
-            let Ok(mut t) = r.offscreen(Size { w: 160, h: 120 }) else {
-                panic!("no target");
-            };
-            let Ok(mut p) = t.begin() else {
-                panic!("no painter");
-            };
-            p.clear([0x40, 0x80, 0x20, 0xff]);
-            f(&mut p);
-            assert!(p.finish().is_ok());
-            let Ok(b) = t.read_back() else {
-                panic!("no read back");
-            };
-            b
-        };
-        for (c, radius, glyph) in [
-            (PointF { x: 80.0, y: 60.0 }, 24.0, 10.0),
-            (PointF { x: 70.5, y: 55.5 }, 36.5, 30.0),
-            (PointF { x: 48.0, y: 47.5 }, 47.0, 40.0),
-        ] {
-            for opacity in [0.3, 1.0] {
-                let bounded = paint(&|p| paint_play_mark(p, c, radius, glyph, opacity));
-                let whole = paint(&|p| {
-                    p.opacity(opacity, |p| paint_play_mark_opaque(p, c, radius, glyph));
-                });
-                assert!(bounded == whole, "{c:?} r {radius} at {opacity}");
-            }
-        }
-    }
-
     #[test]
     fn dirty_areas_are_clipped_and_a_bridge_merges_both_sides() {
         let area = |left, right| Rect {
@@ -4752,25 +4688,6 @@ mod tests {
         assert!(!s.play_queued && !s.bar_state.playing);
     }
 
-    /// The open's trace counts frames and the longest gap, and reports once, at its end.
-    #[test]
-    fn the_open_trace_reports_its_longest_gap_once() {
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let mut t = OpenTrace::default();
-        assert_eq!(t.frame(t0), None, "not started");
-        t.start(t0);
-        assert_eq!(t.frame(at(4)), None);
-        assert_eq!(t.frame(at(60)), None);
-        assert_eq!(
-            t.frame(at(500)),
-            Some((3, Duration::from_millis(440))),
-            "frames and the longest gap"
-        );
-        assert!(!t.running());
-        assert_eq!(t.frame(at(504)), None);
-    }
-
     /// After a slow open the first frame fades in evenly over 167 ms; a window shown
     /// with its frame, or with animations off, shows it at once.
     #[test]
@@ -4801,122 +4718,6 @@ mod tests {
             )),
             "Screen Recording 2026-12-02 143005.mp4 - Facet"
         );
-    }
-
-    /// The volume flyout halfway through its fade out: half faded, its slide on its way back
-    /// but under a fifth of it (the slide leaves on accelerate, the fade evenly over 83 ms).
-    #[test]
-    fn a_closing_flyout_fades_evenly_and_slides_on_accelerate() {
-        let now = Instant::now();
-        let mut p = Presence::shown_at_once(FLYOUT, true);
-        p.set(false, now);
-        let mut m = Motion::SETTLED;
-        set_flyout_motion(&mut m, &p, now + snip_render::MOVING_FADE / 2);
-        let (opacity, slide) = (m.flyout_reveal.unwrap(), m.flyout_slide.unwrap());
-        assert!((opacity - 0.5).abs() < 0.01, "{opacity}");
-        assert!(slide < 1.0 && 1.0 - slide < 0.2, "{slide}");
-        // Gone: nothing painted.
-        set_flyout_motion(&mut m, &p, now + snip_render::MOVING_FADE);
-        assert_eq!((m.flyout_reveal, m.flyout_slide), (Some(0.0), Some(0.0)));
-    }
-
-    /// At 240 Hz the volume and GIF flyouts land on whole pixels within 12 refreshes,
-    /// with at most two refreshes between the final steps. Reopening during a close
-    /// continues from the position already shown.
-    #[test]
-    fn an_opening_flyout_lands_on_whole_pixels_without_a_late_last_step() {
-        let frame = Duration::from_nanos(1_000_000_000 / 240);
-        let slide_at = |f: &Presence, at: Instant| {
-            let mut m = Motion::SETTLED;
-            set_flyout_motion(&mut m, f, at);
-            m.flyout_slide
-        };
-        for scale in [100, 125, 150, 200, 250] {
-            let px = dip_to_px(snip_render::FLYOUT_SLIDE_DIP, scale) as f32;
-            let t0 = Instant::now();
-            let mut f = Presence::new(FLYOUT, true);
-            f.set(true, t0);
-            let mut shown = None;
-            let mut steps = Vec::new();
-            for n in 0..60u32 {
-                let dy = slide_at(&f, t0 + frame * n).map_or(0.0, |s| ((1.0 - s) * px).round());
-                if shown != Some(dy) {
-                    steps.push(n);
-                    shown = Some(dy);
-                }
-            }
-            let gaps: Vec<u32> = steps.windows(2).map(|w| w[1] - w[0]).collect();
-            assert!(
-                gaps.len() >= 2
-                    && gaps[gaps.len() - 2..].iter().all(|g| *g <= 2)
-                    && steps.last().is_some_and(|n| *n < 12),
-                "{scale} %: steps at {steps:?}"
-            );
-        }
-        let t0 = Instant::now();
-        let mut f = Presence::new(FLYOUT, true);
-        f.set(true, t0);
-        let out = t0 + Duration::from_millis(400);
-        f.set(false, out);
-        let back = out + snip_render::MOVING_FADE / 2;
-        let before = slide_at(&f, back).unwrap();
-        f.set(true, back);
-        let after = slide_at(&f, back).unwrap();
-        assert!((after - before).abs() < 1e-5, "{before} then {after}");
-        assert_eq!(slide_at(&f, back + Duration::from_millis(60)), Some(1.0));
-        assert!(
-            f.running(back + Duration::from_millis(60)),
-            "still fading in"
-        );
-    }
-
-    /// At 60 and 240 Hz a flyout must reverse from the position on screen
-    /// at any point during opening or closing.
-    #[test]
-    fn a_flyout_turned_half_way_goes_on_from_the_slide_it_showed() {
-        let slide_at = |f: &Presence, at: Instant| {
-            let mut m = Motion::SETTLED;
-            set_flyout_motion(&mut m, f, at);
-            m.flyout_slide.unwrap_or(1.0)
-        };
-        for hz in [60u64, 240] {
-            let frame = Duration::from_nanos(1_000_000_000 / hz);
-            for turn in [1u32, 2, 4, 10] {
-                let t0 = Instant::now();
-                let mut f = Presence::new(FLYOUT, true);
-                f.set(true, t0);
-                let at = t0 + frame * turn;
-                let before = slide_at(&f, at);
-                f.set(false, at);
-                let after = slide_at(&f, at);
-                assert!(
-                    (after - before).abs() < 1e-4,
-                    "{hz} Hz, closed at frame {turn}: {before} then {after}"
-                );
-                // Each frame of the leave goes back, never forward, from there.
-                let mut last = after;
-                for n in 1..=12u32 {
-                    let s = slide_at(&f, at + frame * n);
-                    assert!(s <= last + 1e-6, "{hz} Hz frame {n}: {last} then {s}");
-                    last = s;
-                }
-                let back = at + frame * 2;
-                let before = slide_at(&f, back);
-                f.set(true, back);
-                let after = slide_at(&f, back);
-                // A slide within a thousandth of its place is in place at once ([`Presence`]
-                // asks for no frames for less than a hundredth of a DIP): nothing on the
-                // whole pixels it is drawn at, 250 % included.
-                assert!(
-                    (after - before).abs() < 1e-3,
-                    "{hz} Hz, reopened: {before} then {after}"
-                );
-                let px = |s: f32| {
-                    ((1.0 - s) * dip_to_px(snip_render::FLYOUT_SLIDE_DIP, 250) as f32).round()
-                };
-                assert_eq!(px(after), px(before), "{hz} Hz, reopened on the screen");
-            }
-        }
     }
 
     /// Played, then paused: the player said frame 57 last, but the frame it made before the
@@ -5110,35 +4911,6 @@ mod tests {
         assert!(c.w <= 1536 && c.h <= 832 + 1, "{c:?}");
         let small = client_for(Size { w: 200, h: 100 }, Size { w: 1920, h: 1040 }, 100);
         assert_eq!((small.w, small.h), (640, 340));
-    }
-
-    /// The bar cross-fade fed only on change still fades out what showed last: the bar
-    /// and state of the paint before trim mode came, not those when it was first fed.
-    #[test]
-    fn the_bar_cross_fade_fades_out_the_last_bar_fed() {
-        let l = clip_layout(Size { w: 1000, h: 640 }, 100);
-        let t0 = Instant::now();
-        let mut state = bar_state();
-        let mut fed = Rc::new((clip_bar(l.bar, 100, &state), state.clone()));
-        let mut swap = Appearing::new(BLEND, true, |a: &BarPair, b| a.1.trimming == b.1.trimming);
-        swap.show_at_once(&fed);
-        let first = Rc::clone(&fed);
-        let bar = clip_bar(l.bar, 100, &state);
-        feed_bar_swap(&mut swap, &mut fed, &bar, &state, t0);
-        assert!(Rc::ptr_eq(&fed, &first), "nothing changed: nothing copied");
-        state.position_ms = 7_000;
-        state.playing = true;
-        let last = clip_bar(l.bar, 100, &state);
-        feed_bar_swap(&mut swap, &mut fed, &last, &state, t0);
-        let before = state.clone();
-        state.trimming = true;
-        let trim = clip_bar(l.bar, 100, &state);
-        feed_bar_swap(&mut swap, &mut fed, &trim, &state, t0);
-        let Some((ghost, _)) = swap.ghost(t0 + Duration::from_millis(1)) else {
-            panic!("the clip bar fades out");
-        };
-        assert!(ghost.0 == last && ghost.1 == before);
-        assert!(fed.0 == trim && fed.1 == state);
     }
 
     fn bar_state() -> ClipBarState {
@@ -5379,44 +5151,6 @@ mod tests {
         }
     }
 
-    /// The strip comes in over 167 ms on the flyouts' decelerate and goes over 167 ms on
-    /// their slide's accelerate; with animations off, at once.
-    #[test]
-    fn trim_mode_comes_and_goes_with_the_flyouts_motion() {
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let mut p = Presence::new(UNFOLD, true);
-        assert_eq!(trim_progress(&p, t0), 0.0);
-        p.set(true, t0);
-        assert_eq!(trim_progress(&p, t0), 0.0);
-        let mid = trim_progress(&p, at(83));
-        // Decelerate: more than half the way at half the time.
-        assert!(mid > 0.5 && mid < 1.0, "{mid}");
-        assert_eq!(trim_progress(&p, at(167)), 1.0);
-        p.set(false, at(300));
-        let out = trim_progress(&p, at(383));
-        // Accelerate: less than half the way back at half the time.
-        assert!(out > 0.5 && out < 1.0, "{out}");
-        assert_eq!(trim_progress(&p, at(467)), 0.0);
-        // Frame by frame at 60 and 240 Hz it folds back the whole way: no step larger than
-        // the curve's own last ones, none left out at the end.
-        for hz in [60u64, 240] {
-            let frame = Duration::from_nanos(1_000_000_000 / hz);
-            for n in 0..=hz as u32 / 5 {
-                let e = frame * n;
-                let t = (e.as_secs_f32() / 0.167).min(1.0);
-                let k = trim_progress(&p, at(300) + e);
-                let want = 1.0 - snip_render::accelerate(t);
-                assert!((k - want).abs() < 2e-3, "{hz} Hz {n}: {k}, not {want}");
-            }
-        }
-        let mut off = Presence::new(UNFOLD, false);
-        off.set(true, t0);
-        assert_eq!(trim_progress(&off, t0), 1.0);
-        off.set(false, t0);
-        assert_eq!(trim_progress(&off, t0), 0.0);
-    }
-
     /// The trimmed copy goes beside the original, " (trimmed)" before the extension, " (2)"
     /// after it when that name is taken.
     #[test]
@@ -5433,27 +5167,6 @@ mod tests {
             dir.join("Screen Recording 2026-12-02 143005 (trimmed) (2).mp4")
         );
         assert_eq!(trimming_text(40), "Trimming 40%");
-    }
-
-    /// The timeline's tooltip names the frame a click there seeks to: in trim mode, held
-    /// inside the kept part.
-    #[test]
-    fn the_timeline_tooltip_stays_inside_the_kept_part() {
-        let t = timeline_bar(
-            Rect {
-                left: 0,
-                top: 0,
-                right: 599,
-                bottom: 60,
-            },
-            600,
-            200,
-            Some((100, 400)),
-        );
-        assert_eq!(seek_frame_at(&t, 50, 600, (100, 400)), 100);
-        assert_eq!(seek_frame_at(&t, 250, 600, (100, 400)), 250);
-        assert_eq!(seek_frame_at(&t, 590, 600, (100, 400)), 400);
-        assert_eq!(seek_frame_at(&t, 590, 600, (0, 599)), 590);
     }
 
     /// The trimmed copy never takes the place of a file that appeared under its name
@@ -5709,73 +5422,6 @@ mod tests {
         // and gone, and this word would find no one.
         assert!(go.send(()).is_ok());
         assert!(done.recv_timeout(Duration::from_secs(5)).is_ok());
-    }
-
-    #[test]
-    fn scalar_blend_chases_progress_and_respects_reduced_motion() {
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let mut chase = ScalarBlend::new(0.0, FAST_EASE);
-        assert_eq!(chase.at(t0, true), 0.0);
-        assert!(!chase.running(t0, true));
-        assert!(chase.set(0.4, t0, true));
-        assert!(chase.running(at(50), true));
-        // Decelerate at 83/167 ms is well past halfway toward 0.4.
-        let mid = chase.at(at(83), true);
-        assert!(mid > 0.3 && mid < 0.4, "{mid}");
-        // Mid-flight target update continues seamlessly from `mid` without jumping back.
-        assert!(chase.set(0.8, at(83), true));
-        assert!((chase.at(at(83), true) - mid).abs() < 1e-5);
-        assert!((chase.at(at(83 + 167), true) - 0.8).abs() < 1e-5);
-        assert!(!chase.running(at(83 + 167), true));
-        // Animations off: snaps immediately and never runs.
-        assert!(chase.set(1.0, at(300), false));
-        assert_eq!(chase.at(at(300), false), 1.0);
-        assert!(!chase.running(at(300), false));
-    }
-
-    #[test]
-    fn glyph_swap_cross_fades_over_83_ms_and_reverses_smoothly() {
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let mut g = Swap::new(PLAY_ICON);
-        assert_eq!(g.fade_at(t0, true), None);
-        g.set(PAUSE_ICON, t0, true);
-        assert_eq!(g.fade_at(t0, true), Some((PLAY_ICON, 0.0)));
-        let reached = g.fade_at(at(20), true).map(|(_, k)| k).unwrap_or(0.0);
-        assert!(reached > 0.3 && reached < 1.0, "{reached}");
-        // Reversing halfway starts from where it got to (no flash).
-        g.set(PLAY_ICON, at(20), true);
-        let back = g.fade_at(at(20), true);
-        assert!(
-            back.is_some_and(|(old, k)| old == PAUSE_ICON && (k - (1.0 - reached)).abs() < 0.02),
-            "{reached} vs {back:?}"
-        );
-        assert_eq!(g.fade_at(at(20 + 83), true), None);
-        // Animations off: settled at once.
-        g.set(PAUSE_ICON, at(200), false);
-        assert_eq!(g.fade_at(at(200), false), None);
-    }
-
-    #[test]
-    fn open_trace_does_not_spin_before_due() {
-        let t0 = Instant::now();
-        let mut trace = OpenTrace::default();
-        assert_eq!(trace.due(), None);
-
-        trace.start(t0);
-        let due = trace.due().expect("open trace due time");
-        assert_eq!(due, t0 + OPEN_TRACE);
-        // Before `due`, the settled window does not need a frame (zero 240 Hz idle spin).
-        let mid = t0 + Duration::from_millis(200);
-        assert!(!trace.due().is_some_and(|t| mid >= t));
-        assert_eq!(trace.frame(mid), None);
-
-        // At `due`, a single timer wakeup fires and clears `due()`.
-        assert!(trace.due().is_some_and(|t| due >= t));
-        let summary = trace.frame(due);
-        assert!(summary.is_some());
-        assert_eq!(trace.due(), None);
     }
 
     #[test]

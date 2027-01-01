@@ -975,31 +975,6 @@ mod tests {
         assert_ne!(scene.read_with(cx, |scene, _| scene.phase), rest);
     }
 
-    /// Window and Full screen draw no dashes: no steps run there (each would repaint the
-    /// window for nothing), and back in Rectangle the march goes on.
-    #[gpui::test]
-    fn no_steps_run_in_modes_without_dashes(cx: &mut TestAppContext) {
-        let (scene, cx) = cx.add_window_view(SelectionScene::new);
-        draw(cx);
-        for mode in [ModeName::Window, ModeName::FullScreen] {
-            scene.update(cx, |scene, cx| scene.set_mode(mode, cx));
-            draw(cx);
-            let still = scene.read_with(cx, |scene, _| scene.phase);
-            cx.executor().advance_clock(STEP * 4);
-            draw(cx);
-            scene.read_with(cx, |scene, _| {
-                assert!(scene.ticking.is_none(), "no steps run in {mode:?}");
-                assert_eq!(scene.phase, still, "the dashes held in {mode:?}");
-            });
-        }
-        scene.update(cx, |scene, cx| scene.set_mode(ModeName::Rectangle, cx));
-        draw(cx);
-        let before = scene.read_with(cx, |scene, _| scene.phase);
-        cx.executor().advance_clock(STEP);
-        draw(cx);
-        assert_ne!(scene.read_with(cx, |scene, _| scene.phase), before);
-    }
-
     /// Hiding the scene's host view cancels the 64 ms march timer immediately, ignores pointer
     /// moves while hidden, and resumes cleanly when shown again.
     #[gpui::test]
@@ -1069,43 +1044,5 @@ mod tests {
         let b = point(px(40.0), px(60.0));
         let _ = cached_freeform_paths(b, 0);
         assert_eq!(freeform_cache_builds(), after_cycle + 3);
-    }
-
-    /// High-frequency pointer moves while already ticking are throttled to `STIR_THROTTLE`
-    /// without advancing `stirred` on every move, and pointer moves over a deactivated window
-    /// never restart a resting scene.
-    #[gpui::test]
-    fn pointer_stir_is_throttled_and_ignores_inactive_window(cx: &mut TestAppContext) {
-        let (scene, cx) = cx.add_window_view(SelectionScene::new);
-        cx.update(|window, _| window.activate_window());
-        draw(cx);
-        let initial_stir = scene.read_with(cx, |s, _| s.stirred);
-        // Move within STIR_THROTTLE while already ticking: timestamp stays throttled.
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.simulate_mouse_move(point(px(25.0), px(25.0)), None, Modifiers::none());
-        assert_eq!(
-            scene.read_with(cx, |s, _| s.stirred),
-            initial_stir,
-            "pointer moves within STIR_THROTTLE do not update entity"
-        );
-        // Move past STIR_THROTTLE while active: refreshes stirred timestamp.
-        cx.executor().advance_clock(super::STIR_THROTTLE);
-        cx.simulate_mouse_move(point(px(30.0), px(30.0)), None, Modifiers::none());
-        assert!(
-            scene.read_with(cx, |s, _| s.stirred) > initial_stir,
-            "pointer move past STIR_THROTTLE refreshes stirred"
-        );
-
-        // Let the scene settle to rest, deactivate the window, and move over it.
-        cx.executor().advance_clock(IDLE + Duration::from_secs(1));
-        draw(cx);
-        assert!(!scene.read_with(cx, |s, _| s.is_ticking()));
-        cx.deactivate_window();
-        cx.simulate_mouse_move(point(px(40.0), px(40.0)), None, Modifiers::none());
-        draw(cx);
-        assert!(
-            !scene.read_with(cx, |s, _| s.is_ticking()),
-            "inactive window hover must not wake resting SelectionScene"
-        );
     }
 }

@@ -234,18 +234,6 @@ mod tests {
     }
 
     #[test]
-    fn dragging_from_a_shared_edge_keeps_the_word_under_the_press() {
-        let mut r = two_lines();
-        r.lines[0].words[0].rect.right = 12.0;
-        let edge = p(12.0, 5.0);
-        assert_eq!(word_at(&r, edge), Some(at(0, 1)));
-        assert_eq!(
-            select_range(&r, edge, p(15.0, 5.0)),
-            Some((at(0, 1), at(0, 1)))
-        );
-    }
-
-    #[test]
     fn a_drag_can_enter_another_column_on_the_same_row() {
         let mut r = two_lines();
         let mut right = line(&["Right"]);

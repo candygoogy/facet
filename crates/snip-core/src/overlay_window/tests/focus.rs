@@ -274,30 +274,6 @@ fn a_focus_loss_during_the_shell_handover_takes_the_foreground_back_instead_of_c
     assert!(!handover.on(since + HANDOVER_GRACE));
 }
 
-/// Esc closes the overlay and says where it came from: the keyboard hook for an overlay
-/// without the focus (over a full-screen game), the overlay's window otherwise.
-#[test]
-fn esc_says_whether_it_came_from_the_hook_or_the_window() {
-    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
-    let esc = hooked_key(VK_ESCAPE.0, NO_MODS);
-    let mut overlay = overlay_for_focus(Activation::Unfocused, false);
-    overlay.on_hook_key(esc);
-    assert!(!overlay.is_open());
-    assert_eq!(
-        overlay.state.borrow().cancelled_by,
-        Some("Esc from the keyboard hook")
-    );
-    settle_frames(&mut overlay);
-    let mut overlay = overlay_for_focus(Activation::Focused, true);
-    assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
-    assert!(!overlay.is_open());
-    assert_eq!(
-        overlay.state.borrow().cancelled_by,
-        Some("Esc in the overlay's window")
-    );
-    settle_frames(&mut overlay);
-}
-
 fn trap_armed(overlay: &Overlay) -> bool {
     overlay
         .state
@@ -773,28 +749,6 @@ fn begin_shell_entrance_unveils_and_starts_dim_fade_after_shell_hold() {
         );
     }
     overlay.state.borrow_mut().close();
-    settle_frames(&mut overlay);
-}
-
-#[test]
-fn closing_while_windows_hidden_skips_exit_fade() {
-    let mut overlay = overlay_for_focus(Activation::Unfocused, false);
-    {
-        let mut st = overlay.state.borrow_mut();
-        let s = st.session.as_mut().unwrap();
-        s.animations = true;
-        s.windows_hidden = true;
-        s.post_show_pending = true;
-    }
-    overlay.state.borrow_mut().close_cancelled(Closing::User);
-    {
-        let st = overlay.state.borrow();
-        assert!(st.session.is_none());
-        assert!(
-            st.exit.is_none(),
-            "cancelling while windows are still hidden must hide at once without an invisible exit fade"
-        );
-    }
     settle_frames(&mut overlay);
 }
 

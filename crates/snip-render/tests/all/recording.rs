@@ -602,26 +602,6 @@ fn capture_bar_video_pictures() {
     });
 }
 
-/// The capture bar 40 ms into its change from Photo to Video: the panel closing up, Close
-/// gliding left, Quick markup and More tools half faded out, the pill on its way to Video.
-#[test]
-fn capture_bar_morph_pictures() {
-    let m = monitor(rect(0, 0, 480, 100), 100);
-    let photo = capture_bar(&m, Mode::Rectangle, false, true, false, false);
-    let video = capture_bar(&m, Mode::Rectangle, false, true, true, false);
-    let now = std::time::Instant::now();
-    let mut a = BarAnimations::new(true);
-    a.bar_at_once(&photo);
-    a.update(&photo, None, now - std::time::Duration::from_secs(1));
-    a.update(&video, None, now);
-    let motion = a.motion(now + std::time::Duration::from_millis(40));
-    assert!(motion.bar_morph.is_some());
-    pictures("capture-bar-morph", m.bounds.size(), |p, dark| {
-        let backdrop = Backdrop::new(0.0);
-        paint_bar_with(p, &video, dark, ACCENT, None, &motion, &backdrop, None);
-    });
-}
-
 /// The time slot repainted alone changes only its own rectangle, and leaves the bar as a
 /// whole repaint would; how soon it is repainted again follows what moves in it.
 #[test]

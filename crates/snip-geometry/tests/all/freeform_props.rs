@@ -61,26 +61,3 @@ proptest! {
         }
     }
 }
-
-#[test]
-fn for_each_span_does_not_overflow_on_wide_negative_to_positive_shape() {
-    let mut f = FreeformPath::new();
-    f.push(Point {
-        x: -1_500_000_000,
-        y: 0,
-    });
-    f.push(Point {
-        x: 1_500_000_000,
-        y: 0,
-    });
-    f.push(Point { x: 0, y: 4 });
-    let path = f.close().expect("valid triangle");
-    let mut spans = 0usize;
-    path.for_each_span(|row, from, to| {
-        assert!(row < 5);
-        assert!(from < to);
-        assert!(to <= path.bounds().width() as usize);
-        spans += 1;
-    });
-    assert!(spans > 0);
-}

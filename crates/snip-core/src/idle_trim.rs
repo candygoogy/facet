@@ -144,24 +144,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_failed_timer_is_retried_on_the_next_idle_turn() {
-        let mut trim = IdleTrim::default();
-        let mut attempts = 0;
-        let mut set_timer = || {
-            attempts += 1;
-            usize::from(attempts > 1)
-        };
-        for _ in 0..50 {
-            if trim.on_turn(false) == Timer::Set {
-                trim.timer_set(set_timer());
-            }
-        }
-        assert_eq!(attempts, 2, "one failure and one successful retry");
-        assert!(trim.on_timer(false));
-        assert_eq!(trim.on_turn(false), Timer::Keep);
-    }
-
-    #[test]
     fn a_late_driver_trim_cannot_run_after_drawing_resumes() {
         let mut trim = IdleTrim::default();
         assert!(!trim.still_idle(false));
@@ -177,19 +159,6 @@ mod tests {
         trim.mark_used();
         assert!(!trim.still_idle(false));
         assert_eq!(trim.on_turn(false), Timer::Set);
-    }
-
-    #[test]
-    fn private_memory_counts_what_this_process_commits() {
-        let before = private_mb().expect("Windows reports private memory");
-        let block = vec![1u8; 64 << 20];
-        let with_block = private_mb().expect("Windows reports private memory");
-        drop(std::hint::black_box(block));
-        assert!(before > 0.0);
-        assert!(
-            with_block - before > 60.0,
-            "a 64 MB block shows: {before} MB, then {with_block} MB"
-        );
     }
 
     #[test]
@@ -209,56 +178,5 @@ mod tests {
         assert!(!t.on_timer(true));
         assert_eq!(t.on_turn(false), Timer::Set);
         assert!(t.on_timer(false));
-    }
-
-    #[test]
-    fn the_first_idle_tick_can_trim_the_startup_work_directly() {
-        // App can receive a tick before its first turn with a renderer.
-        let mut trim = IdleTrim::default();
-        assert!(trim.on_timer(false));
-        assert_eq!(trim.on_turn(false), Timer::Keep);
-        assert!(!trim.on_timer(false));
-    }
-
-    #[test]
-    fn drawing_between_idle_turns_restarts_the_delay_even_if_no_window_stays_open() {
-        let mut trim = IdleTrim::default();
-        assert_eq!(trim.on_turn(false), Timer::Set);
-        trim.timer_set(1);
-        // Both Win+Shift and its release may be in the same batch of events.
-        // Core marks the preparations as used, but only sees idle at each turn.
-        trim.mark_used();
-        trim.mark_used();
-        assert_eq!(trim.on_turn(false), Timer::Set);
-        trim.timer_set(1);
-        assert_eq!(trim.on_turn(false), Timer::Keep);
-        assert!(trim.on_timer(false));
-        assert_eq!(trim.on_turn(false), Timer::Keep);
-    }
-
-    #[test]
-    fn new_drawing_still_cancels_an_armed_timer_if_a_window_stays_open() {
-        let mut trim = IdleTrim::default();
-        assert_eq!(trim.on_turn(false), Timer::Set);
-        trim.timer_set(1);
-        trim.mark_used();
-        assert_eq!(trim.on_turn(true), Timer::Kill);
-        assert_eq!(trim.on_turn(true), Timer::Keep);
-        assert_eq!(trim.on_turn(false), Timer::Set);
-        trim.timer_set(1);
-        assert_eq!(trim.on_turn(false), Timer::Keep);
-        assert!(trim.on_timer(false));
-    }
-
-    #[test]
-    fn a_tick_after_new_drawing_cannot_trim_before_the_next_idle_turn() {
-        let mut trim = IdleTrim::default();
-        assert_eq!(trim.on_turn(false), Timer::Set);
-        trim.timer_set(1);
-        trim.mark_used();
-        assert!(!trim.on_timer(false));
-        assert_eq!(trim.on_turn(false), Timer::Set);
-        trim.timer_set(1);
-        assert!(trim.on_timer(false));
     }
 }

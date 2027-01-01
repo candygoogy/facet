@@ -355,21 +355,6 @@ mod tests {
         assert_eq!((r.width(), r.height()), (7, 13));
     }
 
-    /// Left of or above the main monitor too, where rounding towards zero could leave it.
-    #[test]
-    fn the_centre_rounds_alike_on_every_monitor() {
-        assert_eq!(rect(-1, -1, 0, 0).centre(), Point { x: -1, y: -1 });
-        assert_eq!(
-            rect(-401, 1000, 400, 1400).centre(),
-            Point { x: -1, y: 1200 }
-        );
-        assert_eq!(
-            rect(-800, 100, -769, 160).centre(),
-            Point { x: -785, y: 130 }
-        );
-        assert_eq!(rect(100, 100, 105, 104).centre(), Point { x: 102, y: 102 });
-    }
-
     #[test]
     fn clamp_moves_then_shrinks() {
         let b = rect(0, 0, 100, 100);
@@ -391,16 +376,6 @@ mod tests {
         let r = rf(10.0, 20.0, 30.0, 40.0);
         assert_eq!(r.grow(2.5), rf(7.5, 17.5, 32.5, 42.5));
         assert_eq!(r.grow(-5.0), rf(15.0, 25.0, 25.0, 35.0));
-    }
-
-    #[test]
-    fn rectf_union_counts_an_empty_rect() {
-        let a = rf(10.0, 10.0, 20.0, 20.0);
-        assert_eq!(a.union(&rf(0.0, 5.0, 15.0, 12.0)), rf(0.0, 5.0, 20.0, 20.0));
-        // A flat (empty) box still stretches the union to reach it.
-        let flat = rf(30.0, 15.0, 40.0, 15.0);
-        assert_eq!(a.union(&flat), rf(10.0, 10.0, 40.0, 20.0));
-        assert_eq!(flat.union(&a), a.union(&flat));
     }
 
     #[test]

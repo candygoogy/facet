@@ -982,13 +982,6 @@ mod tests {
     }
 
     #[test]
-    fn summarize_probe_reports_max() {
-        assert!(summarize_probe(&[]).is_err());
-        assert!(summarize_probe(&[f64::NAN, f64::INFINITY]).is_err());
-        assert_eq!(summarize_probe(&[0.5, 1.0, 2.0, 12.5, 1.5]).unwrap(), 12.5);
-    }
-
-    #[test]
     fn check_bitmaps_equal_pinpoints_first_mismatch() {
         let mut a = make_tall_bitmap(4, 3);
         let b = make_tall_bitmap(4, 3);

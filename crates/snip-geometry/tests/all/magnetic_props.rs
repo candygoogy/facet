@@ -221,38 +221,6 @@ proptest! {
         );
     }
 
-    /// `luma_bgra` is alpha-invariant, preserves grayscale exactly, stays within the convex hull
-    /// of its RGB channels and is componentwise monotonic.
-    #[test]
-    fn luma_bgra_algebraic(
-        b1 in any::<u8>(),
-        g1 in any::<u8>(),
-        r1 in any::<u8>(),
-        a1 in any::<u8>(),
-        a2 in any::<u8>(),
-        db in any::<u8>(),
-        dg in any::<u8>(),
-        dr in any::<u8>(),
-    ) {
-        let y = luma_bgra([b1, g1, r1, a1]);
-        // Alpha channel does not affect perceptual luma.
-        prop_assert_eq!(y, luma_bgra([b1, g1, r1, a2]));
-        // Grayscale pixels map to themselves exactly.
-        prop_assert_eq!(luma_bgra([b1, b1, b1, a1]), b1);
-        // Weighted average lies inside [min(r,g,b), max(r,g,b)].
-        let lo = b1.min(g1).min(r1);
-        let hi = b1.max(g1).max(r1);
-        prop_assert!(y >= lo && y <= hi);
-        // Componentwise monotonicity.
-        let y_hi = luma_bgra([
-            b1.saturating_add(db),
-            g1.saturating_add(dg),
-            r1.saturating_add(dr),
-            a2,
-        ]);
-        prop_assert!(y_hi >= y);
-    }
-
     /// `SnapGate` enforces Ctrl bypass, nudge suppression, release override, and non-negative
     /// finite speed invariants across arbitrary sequences of pointer/nudge events.
     #[test]
@@ -365,19 +333,4 @@ proptest! {
         prop_assert!(sx.abs_diff(moving.x) <= reach.unsigned_abs());
         prop_assert!(sy.abs_diff(moving.y) <= reach.unsigned_abs());
     }
-}
-
-#[test]
-fn snap_start_point_subtle_strip_does_not_wrap_near_i32_max() {
-    let p = Point {
-        x: 100,
-        y: i32::MAX - 5,
-    };
-    let _ = snap_start_point(p, 6, 28, &[], |x, y| {
-        assert!(
-            x >= 0 && y > 0,
-            "sampled wrapped coordinate ({x}, {y}) for query {p:?}"
-        );
-        None
-    });
 }

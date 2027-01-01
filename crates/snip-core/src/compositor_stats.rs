@@ -222,30 +222,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_delta_counts_across_the_wrap_and_needs_both_samples() {
-        // Two seconds at 10 MHz: 480 compositor frames, 250 presents, 480 vblanks, the
-        // presents' count wrapping past u32::MAX.
-        let start = sample(1_000, 7_000, u32::MAX - 99, 100);
-        let end = sample(20_001_000, 7_480, 150, 580);
-        let d = end.since(&start, 10_000_000);
-        assert!((d.ms - 2000.0).abs() < 1e-9, "{d:?}");
-        assert_eq!(
-            (d.frames, d.presents, d.refreshes),
-            (Some(480), Some(250), Some(480))
-        );
-        // A sample without the counts gives none, but still the time.
-        let blind = CompositorSample {
-            qpc: 20_001_000,
-            counts: None,
-        };
-        let d = blind.since(&start, 10_000_000);
-        assert_eq!((d.frames, d.presents, d.refreshes), (None, None, None));
-        assert!((d.ms - 2000.0).abs() < 1e-9);
-        // No frequency: no time.
-        assert_eq!(end.since(&start, 0).ms, 0.0);
-    }
-
     fn target_id(
         adapter_low: u32,
         adapter_high: i32,

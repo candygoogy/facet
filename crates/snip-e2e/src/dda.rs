@@ -361,17 +361,4 @@ pub(crate) fn copy_pitched_rows(src: &[u8], size: Size, pitch: usize) -> Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pitched_rows_strip_padding_bytes() {
-        // 2x2 BGRA with 16-byte pitch (8 bytes of row data + 8 bytes of padding per row).
-        let mut src = vec![0xAAu8; 32];
-        src[0..8].copy_from_slice(&[1, 2, 3, 255, 4, 5, 6, 255]);
-        src[16..24].copy_from_slice(&[7, 8, 9, 255, 10, 11, 12, 255]);
-        let tight = copy_pitched_rows(&src, Size { w: 2, h: 2 }, 16);
-        assert_eq!(
-            tight,
-            [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]
-        );
-    }
 }

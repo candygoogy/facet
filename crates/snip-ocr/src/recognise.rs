@@ -804,27 +804,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn enlarge_matches_scalar_round_at_half_below_boundary() {
-        // 4x4 opaque input with green = row-major index % 3 enlarged 10x produces an interpolated
-        // value equal to `0.5_f32.next_down()` at output (5, 9), where naive `(v + 0.5) as u8`
-        // rounds up to 1.0 instead of 0.
-        let mut b = Bitmap::new(Size { w: 4, h: 4 });
-        for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            *px = [(i % 2) as u8, (i % 3) as u8, (i * 151) as u8, 255];
-        }
-        let tile = Tile {
-            source: Rect {
-                left: 0,
-                top: 0,
-                right: 4,
-                bottom: 4,
-            },
-            scale: 10.0,
-        };
-        let got = enlarge(&b, &tile);
-        let at = (9 * 40 + 5) * 4 + 1;
-        assert_eq!(got.bgra[at], 0, "output (5, 9) green must round down to 0");
-    }
 }

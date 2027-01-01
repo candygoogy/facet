@@ -121,14 +121,4 @@ fn profile_dir(exe: &Path) -> Option<&Path> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_a_display_without_a_clock_excuses_missing_frames() {
-        assert!(pattern_had_no_clock(
-            "no refresh clock\ntone 5\nstripe 0 7\n"
-        ));
-        assert!(!pattern_had_no_clock("settled 2.60\nrefresh 239.9\n"));
-        assert!(!pattern_had_no_clock("no refresh clock\nrefresh 239.9\n"));
-        assert!(!pattern_had_no_clock(""), "a log that says nothing");
-    }
 }

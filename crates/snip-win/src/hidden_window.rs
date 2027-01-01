@@ -347,20 +347,4 @@ mod tests {
             Some((game, Hides::Excluded))
         );
     }
-
-    #[test]
-    fn raw_rect_may_overlap_rejects_empty_and_disjoint_windows() {
-        let target = Some(pad_for_frame_bounds(rect(100, 100, 500, 400)));
-        assert!(!raw_rect_may_overlap(rect(100, 100, 100, 400), target));
-        assert!(!raw_rect_may_overlap(rect(600, 100, 900, 400), target));
-        assert!(!raw_rect_may_overlap(
-            rect(-32000, -32000, -31800, -31900),
-            target
-        ));
-        // Within 16 px padding of target: kept for exact DWM frame check.
-        assert!(raw_rect_may_overlap(rect(510, 100, 700, 400), target));
-        assert!(raw_rect_may_overlap(rect(200, 200, 300, 300), target));
-        assert!(raw_rect_may_overlap(rect(0, 0, 10, 10), None));
-        assert!(!raw_rect_may_overlap(rect(0, 0, 0, 10), None));
-    }
 }

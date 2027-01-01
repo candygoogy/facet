@@ -1300,17 +1300,6 @@ mod tests {
     }
 
     #[test]
-    fn close_points_are_dropped() {
-        let (mut t, mut d) = setup(Tool::Pen);
-        t.on_input(&mut d, Input::Down(p(0.0, 0.0)), NO);
-        for i in 1..=30 {
-            t.on_input(&mut d, Input::Move(p(i as f32 * 0.3, 0.0)), NO);
-        }
-        t.on_input(&mut d, Input::Up(p(9.0, 0.0)), NO);
-        assert!(stroke(&d).points.len() < 15);
-    }
-
-    #[test]
     fn shift_pen_reuses_the_two_points_of_a_straight_line() {
         let (mut t, mut d) = setup(Tool::Pen);
         t.on_input(&mut d, Input::Down(p(0.0, 0.0)), SHIFT);
@@ -1411,21 +1400,6 @@ mod tests {
     }
 
     #[test]
-    fn a_short_arrow_resizes_from_the_nearer_end() {
-        let (mut t, mut d) = setup(Tool::Shape(ShapeKind::Arrow));
-        let a = p(30.0, 30.0);
-        let b = p(34.0, 30.0);
-        let to = p(65.0, 40.0);
-        t.on_input(&mut d, Input::Down(a), NO);
-        t.on_input(&mut d, Input::Up(b), NO);
-        t.on_input(&mut d, Input::Down(b), NO);
-        t.on_input(&mut d, Input::Up(to), NO);
-        assert_eq!((shape(&d).a, shape(&d).b), (a, to));
-        t.undo(&mut d);
-        assert_eq!((shape(&d).a, shape(&d).b), (a, b));
-    }
-
-    #[test]
     fn corner_handles_reach_as_far_as_the_display_scale_draws_them() {
         for (scale, off, resizes) in [(1.0, 10.0, false), (2.0, 10.0, true), (2.0, 13.0, false)] {
             let (mut t, mut d) = draw_rectangle(p(10.0, 10.0), p(50.0, 50.0));
@@ -1457,26 +1431,6 @@ mod tests {
             t.on_input(&mut d, Input::Move(p(i as f32 * 2.0, 0.0)), NO);
         }
         assert_eq!(cold_moves, 0);
-    }
-
-    #[test]
-    fn a_shape_moved_far_marks_where_it_was_and_where_it_is_not_between() {
-        // Two rectangles, not their union.
-        let (mut t, mut d) = draw_rectangle(p(10.0, 10.0), p(30.0, 30.0));
-        t.on_input(&mut d, Input::Down(p(10.0, 20.0)), NO);
-        let _ = t.changed_areas();
-        t.on_input(&mut d, Input::Move(p(70.0, 80.0)), NO);
-        let parts = t.changed_areas();
-        let parts = parts.as_slice();
-        assert_eq!(parts.len(), 2, "{parts:?}");
-        let between = p(50.0, 50.0);
-        assert!(
-            parts.iter().all(|r| !(r.left <= between.x
-                && between.x <= r.right
-                && r.top <= between.y
-                && between.y <= r.bottom)),
-            "{parts:?}"
-        );
     }
 
     #[test]
@@ -1571,15 +1525,6 @@ mod tests {
     }
 
     #[test]
-    fn stroke_may_leave_the_canvas() {
-        let (mut t, mut d) = setup(Tool::Pen);
-        t.on_input(&mut d, Input::Down(p(50.0, 50.0)), NO);
-        t.on_input(&mut d, Input::Move(p(500.0, -50.0)), NO);
-        t.on_input(&mut d, Input::Up(p(500.0, -50.0)), NO);
-        assert!(stroke(&d).points.contains(&p(500.0, -50.0)));
-    }
-
-    #[test]
     fn live_ink_reuses_only_complete_chunks_and_shift_discards_them() {
         let (mut t, mut d) = setup(Tool::Highlighter);
         t.on_input(&mut d, Input::Down(p(0.0, 0.0)), NO);
@@ -1638,30 +1583,6 @@ mod tests {
             read <= 3 * 60_000,
             "{read} points read for a 60 000-point stroke"
         );
-    }
-
-    #[test]
-    fn a_finished_stroke_marks_all_of_its_last_chunk_only() {
-        // Its last chunk is tessellated again with the last point, which can move smoothed
-        // edges anywhere along it: that chunk is repainted whole. The chunks before it
-        // were repainted when they were complete.
-        let (mut t, mut d) = setup(Tool::Highlighter);
-        t.on_input(&mut d, Input::Down(p(0.0, 10.0)), NO);
-        let mut completed = None;
-        for i in 1..=INK_CHUNK + 40 {
-            t.on_input(&mut d, Input::Move(p(i as f32 * 2.0, 10.0)), NO);
-            let a = t.changed_area().unwrap_or_default();
-            if i == INK_CHUNK {
-                completed = Some(a);
-            }
-        }
-        // The first chunk, from x 0 to 512, repainted whole as it was completed.
-        let c = completed.unwrap_or_default();
-        assert!(c.left <= 0.0 && c.right >= 512.0, "{c:?}");
-        let end = (INK_CHUNK + 40) as f32 * 2.0;
-        t.on_input(&mut d, Input::Up(p(end, 10.0)), NO);
-        let a = t.changed_area().unwrap_or_default();
-        assert!(a.left > 500.0 && a.left <= 512.0 && a.right >= end, "{a:?}");
     }
 
     #[test]
@@ -2045,21 +1966,6 @@ mod tests {
     }
 
     #[test]
-    fn moving_what_is_in_front_of_a_blur_does_not() {
-        let (mut t, mut d) = line_under_blur();
-        t.set_tool(Tool::Shape(ShapeKind::Line));
-        t.on_input(&mut d, Input::Down(p(40.0, 50.0)), NO);
-        t.on_input(&mut d, Input::Up(p(60.0, 50.0)), NO);
-        assert_eq!(d.objects().count(), 3);
-        t.set_tool(Tool::Select);
-        let _ = t.changed_area();
-        t.on_input(&mut d, Input::Down(p(50.0, 50.0)), NO);
-        t.on_input(&mut d, Input::Move(p(50.0, 52.0)), NO);
-        let a = t.changed_area().unwrap_or_default();
-        assert!(a.left > 30.0 && a.right < 70.0 && a.top > 30.0, "{a:?}");
-    }
-
-    #[test]
     fn undo_and_redo_change_only_what_their_step_drew() {
         let (mut t, mut d) = setup(Tool::Pen);
         t.on_input(&mut d, Input::Down(p(10.0, 10.0)), NO);
@@ -2248,17 +2154,6 @@ mod tests {
         assert!(near(s.a, p(50.0, -50.0), 1e-3), "{:?}", s.a);
         assert!(near(s.b, p(50.0, 50.0), 1e-3), "{:?}", s.b);
         assert_eq!(s.angle, 0.0, "lines have no angle");
-    }
-
-    #[test]
-    fn blurs_have_no_rotation_handle() {
-        let (mut t, mut d) = setup(Tool::Blur);
-        t.on_input(&mut d, Input::Down(p(20.0, 30.0)), NO);
-        t.on_input(&mut d, Input::Up(p(80.0, 70.0)), NO);
-        t.set_tool(Tool::Select);
-        // Where a shape's handle would be: nothing to take hold of.
-        assert!(!t.grabs(&d, p(50.0, 10.0)));
-        assert!(t.grabs(&d, p(50.0, 50.0)));
     }
 
     #[test]

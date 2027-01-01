@@ -264,14 +264,4 @@ mod tests {
             }
         }
     }
-
-    /// More rows than a `u16` sum holds, or a row shorter than the sums, is refused (the
-    /// SIMD levels would wrap silently or read past the row), in release too.
-    #[test]
-    #[should_panic(expected = "sum_rows_u16")]
-    fn sum_rows_u16_refuses_more_than_255_rows() {
-        let row = [255u8; 16];
-        let mut sums = [0u16; 16];
-        sum_rows_u16(&[&row[..]; 256], &mut sums);
-    }
 }

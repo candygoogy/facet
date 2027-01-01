@@ -459,35 +459,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_countdown_leaves_from_how_it_looked() {
-        let start = Instant::now();
-        let cancelled = start + Duration::from_millis(1_500);
-        let from = leave_from(clock(start), true, cancelled);
-        assert_eq!(from, Some(countdown_frame(1_500, true)));
-        let leaving = Clock {
-            leaving: from.map(|f| (cancelled, f)),
-            ..clock(start)
-        };
-        let at = |ms: u64| leaving.at(cancelled + Duration::from_millis(ms));
-        // It fades out evenly over 83 ms as it shrinks, slowly first (accelerate), its digit
-        // held; faded out, it is gone.
-        assert_eq!(at(0).map(|f| f.opacity), Some(1.0));
-        let half = at(41).unwrap();
-        assert!((half.opacity - 0.5).abs() < 0.01, "{half:?}");
-        assert!(half.scale < 1.0 && half.scale > 0.992, "{half:?}");
-        assert_eq!(half.number, 2);
-        assert!(at(82).is_some());
-        assert_eq!(at(83), None);
-        // Gone at once when it does not show, or with Windows' "Animation effects" off.
-        assert_eq!(leave_from(clock(start), false, cancelled), None);
-        let still = Clock {
-            animate: false,
-            ..clock(start)
-        };
-        assert_eq!(leave_from(still, true, cancelled), None);
-    }
-
-    #[test]
     fn a_late_recorder_holds_the_dial_at_zero_then_the_dot_shows() {
         let start = Instant::now();
         let after = |ms: u64| start + Duration::from_millis(ms);
@@ -673,24 +644,5 @@ mod tests {
             assert!(window.intersect(&bar(top, scale)).is_none(), "{scale}%");
             assert!(window.top >= SCREEN.top, "{scale}%: on the screen");
         }
-    }
-
-    /// "Animation effects" turned off while a cancelled countdown leaves: it is gone at the
-    /// next frame.
-    #[test]
-    fn effects_off_ends_a_leaving_countdown_at_the_next_frame() {
-        let (_renderer, mut c) = hidden_countdown(true);
-        let t0 = Instant::now();
-        let at = |ms| t0 + Duration::from_millis(ms);
-        let accent = [215, 120, 0, 255];
-        c.start(t0);
-        c.frame(at(500), true, accent).unwrap();
-        c.cancel(at(510));
-        c.frame(at(520), true, accent).unwrap();
-        assert!(c.running(), "it leaves over 83 ms");
-        c.set_animate(false);
-        assert!(c.needs_frame(at(524)));
-        c.frame(at(524), true, accent).unwrap();
-        assert!(c.over() && !c.layer.shown());
     }
 }

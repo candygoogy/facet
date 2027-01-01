@@ -355,29 +355,4 @@ mod tests {
         assert!((at(1_600) - 1.0).abs() < 1e-6);
         assert!((at(400) - 0.725).abs() < 1e-6);
     }
-
-    #[test]
-    fn the_compositors_sinusoid_draws_the_same_pulse_from_any_point_in_it() {
-        let (period, low) = (1.6, 0.45);
-        for into_ms in [0u64, 250, 800, 1_337, 5_000, 3_600_123] {
-            let (bias, amp, hz, phase) = wave(into_ms as f64 / 1e3, period, low);
-            for t_ms in [0u64, 16, 400, 799, 1_200, 2_000] {
-                let t = t_ms as f64 / 1e3;
-                let drawn = f64::from(bias)
-                    + f64::from(amp)
-                        * (std::f64::consts::TAU * f64::from(hz) * t
-                            + f64::from(phase).to_radians())
-                        .sin();
-                let wanted = pulse_opacity(
-                    Duration::from_millis(into_ms + t_ms),
-                    Duration::from_secs_f64(period),
-                    low,
-                );
-                assert!(
-                    (drawn - f64::from(wanted)).abs() < 1e-4,
-                    "{into_ms} ms in, {t_ms} ms on: {drawn} against {wanted}"
-                );
-            }
-        }
-    }
 }

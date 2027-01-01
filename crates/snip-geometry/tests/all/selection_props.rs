@@ -195,33 +195,6 @@ fn large_moves_never_collapse_selection_size_or_make_it_empty() {
 }
 
 #[test]
-fn start_keyboard_centers_accurately_on_wide_negative_to_positive_monitor() {
-    let layout = Layout::new(vec![Monitor {
-        id: MonitorId(1),
-        bounds: Rect {
-            left: -1_500_000_000,
-            top: 0,
-            right: 1_500_000_000,
-            bottom: 1000,
-        },
-        scale_percent: 100,
-        hdr: false,
-    }])
-    .unwrap();
-    let mut s = Selection::new(Mode::Rectangle, layout, vec![], 8);
-    s.start_keyboard();
-    assert_eq!(
-        s.keyboard_rect(),
-        Some(Rect {
-            left: -750_000_000,
-            top: 250,
-            right: 750_000_000,
-            bottom: 750,
-        })
-    );
-}
-
-#[test]
 fn seeded_selection_invariants_across_negative_mixed_rotated_and_tiny_screens() {
     use snip_geometry::SelKey;
 

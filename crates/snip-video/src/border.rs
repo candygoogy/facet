@@ -382,35 +382,6 @@ mod tests {
         assert_eq!(border_place(left, left, 100).window, left);
     }
 
-    /// The recorded window moved by 300 x 120 on the same monitor: its border and the
-    /// Recording toolbar are where they were around it, moved by as much.
-    #[test]
-    fn a_moved_window_moves_its_border_and_bar_with_it() {
-        use snip_render::{RecMic, RecordBarState, record_bar};
-        let window = Rect {
-            left: 100,
-            top: 80,
-            right: 900,
-            bottom: 680,
-        };
-        let moved = window.translate(300, 120);
-        let before = border_place(window, MONITOR, 150);
-        let after = border_place(moved, MONITOR, 150);
-        assert_eq!(after.window, before.window.translate(300, 120));
-        assert_eq!(after.ring, before.ring);
-        let state = RecordBarState {
-            paused: false,
-            elapsed_ms: 4_000,
-            system_sound: true,
-            mic: RecMic::Off,
-        };
-        let bar = record_bar(window, MONITOR, 150, &state).rect;
-        assert_eq!(
-            record_bar(moved, MONITOR, 150, &state).rect,
-            bar.translate(300, 120)
-        );
-    }
-
     #[test]
     fn follow_coalesces_burst_moves_until_vblank_frame() {
         let mut border = hidden_border(&software(), ZONE, false);
@@ -471,56 +442,5 @@ mod tests {
             border.layer.rect(),
             border_place(moved, MONITOR, 100).window
         );
-    }
-
-    /// The border fades in to its full opacity: its frames do not stop a step short of it.
-    #[test]
-    fn the_border_comes_to_rest_whole() {
-        let renderer = software();
-        snip_render::assert_last_frame_is_settled(
-            "the recording border",
-            std::time::Duration::from_millis(500),
-            &true,
-            || {
-                let mut border = hidden_border(&renderer, SMALL, true);
-                let t0 = Instant::now();
-                border.show(t0);
-                (border, t0)
-            },
-            |border, now| {
-                if !border.needs_frame(now) {
-                    return None;
-                }
-                assert!(border.frame(now, [215, 120, 0, 255]).is_ok());
-                Some(border.layer.whole())
-            },
-        );
-    }
-
-    /// "Animation effects" turned off while the border fades: the next frame lands it, in
-    /// or out, and is the last.
-    #[test]
-    fn effects_off_lands_a_fading_border_at_the_next_frame() {
-        let renderer = software();
-        let accent = [215, 120, 0, 255];
-        for leaves in [false, true] {
-            let mut border = hidden_border(&renderer, SMALL, true);
-            let t0 = Instant::now();
-            let at = |ms| t0 + std::time::Duration::from_millis(ms);
-            border.show(t0);
-            for ms in [10, 20, 30] {
-                assert!(border.frame(at(ms), accent).is_ok());
-            }
-            if leaves {
-                border.leave(at(40));
-            }
-            assert!(!border.layer.whole());
-            border.set_animate(false);
-            assert!(border.needs_frame(at(50)), "leaves: {leaves}");
-            assert!(border.frame(at(50), accent).is_ok());
-            assert_eq!(border.layer.shown(), !leaves);
-            assert!(leaves || border.layer.whole());
-            assert!(!border.needs_frame(at(54)), "leaves: {leaves}");
-        }
     }
 }

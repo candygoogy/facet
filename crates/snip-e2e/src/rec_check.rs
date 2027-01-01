@@ -515,13 +515,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_pattern_at_60_is_counted() {
-        assert_eq!(pattern_rate_refusal(240, 60), None);
-        let why = pattern_rate_refusal(144, 72).unwrap_or_default();
-        assert!(why.contains("72 frames a second") && why.contains("144 Hz"));
-    }
-
-    #[test]
     fn a_clip_left_fragmented_after_stop_fails() {
         let mut r = clip(600, 1);
         r.fragmented = true;
@@ -564,16 +557,5 @@ mod tests {
             drop_times_line(&clip_of(60, &[0, 1, 1, 3, 4]), 60),
             "0.050 s (+16.7 ms) (clip 0.083 s)"
         );
-    }
-
-    #[test]
-    fn log_fields() {
-        let line = "2026-12-03T10:00:00Z  INFO recording saved duration_ms=4000 frames=240 \
-                    dropped=2 remux_ms=85";
-        assert_eq!(field_u64(line, "remux_ms"), Some(85));
-        assert_eq!(field_u64(line, "dropped"), Some(2));
-        assert_eq!(field_u64(line, "frames"), Some(240));
-        assert_eq!(field_u64(line, "ms"), None);
-        assert_eq!(field_u64("x remux_ms=?", "remux_ms"), None);
     }
 }

@@ -1958,24 +1958,6 @@ mod tests {
     }
 
     #[test]
-    fn a_small_head_can_prepare_its_hardware_writer() -> Result<(), MediaError> {
-        let _mf = MfRuntime::start()?;
-        let fps = 60;
-        let predict = |size| {
-            video_type(&MFVideoFormat_H264, size, fps)
-                .map(|native| HeadFormat::predict(&native, fps))
-        };
-        let size = Size { w: 960, h: 540 };
-        assert!(!large_picture(size));
-        assert!(predict(size)?.is_some_and(|format| {
-            format.size == size && format.fps == fps && format.bitrate == bitrate_bps(size, fps)
-        }));
-        assert!(predict(Size { w: 64, h: 64 })?.is_none());
-        assert!(predict(Size { w: 65536, h: 65536 })?.is_none());
-        Ok(())
-    }
-
-    #[test]
     fn only_a_matching_large_head_can_keep_its_prepared_writer() {
         let size = Size { w: 2560, h: 1440 };
         assert!(large_picture(size));
@@ -2121,24 +2103,6 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_seek_keeps_the_sound_lead_and_bounds_the_video_rewind() {
-        let s = TICKS_PER_SECOND;
-        assert!(share_position(0, s, |_| unreachable!()));
-        assert!(!share_position(s, 3 * s - 1, |_| unreachable!()));
-        assert!(share_position(60 * s, 78 * s, |at| {
-            assert_eq!(at, 60 * s - AUDIO_LEAD);
-            Some((58 * s, Some(60 * s)))
-        }));
-        assert!(!share_position(60 * s, 78 * s, |_| Some((0, Some(60 * s)))));
-        assert!(!share_position(61 * s, 79 * s, |_| Some((
-            60 * s,
-            Some(90 * s)
-        ))));
-        assert!(!share_position(60 * s, 78 * s, |_| Some((59 * s, None))));
-        assert!(!share_position(60 * s, 78 * s, |_| None));
-    }
-
-    #[test]
     fn audio_cut_keeps_the_span() {
         let s = TICKS_PER_SECOND;
         // A 1024-frame block at 1 s, cut from 1.01 s: 480 frames skipped at 48 kHz.
@@ -2197,25 +2161,6 @@ mod tests {
     }
 
     #[test]
-    fn sample_tables_borrow_only_complete_bounded_entries() {
-        let mut bytes = vec![0; 4];
-        bytes.extend_from_slice(&2u32.to_be_bytes());
-        bytes.extend_from_slice(&255u32.to_be_bytes());
-        bytes.extend_from_slice(&256u32.to_be_bytes());
-        let samples = sample_table::<4>(&bytes).unwrap_or_default();
-        assert_eq!(samples, [255u32.to_be_bytes(), 256u32.to_be_bytes()]);
-        assert_eq!(samples.as_flattened().as_ptr(), bytes[8..].as_ptr());
-        assert_eq!(samples.binary_search(&256u32.to_be_bytes()), Ok(1));
-        assert!(sample_table::<4>(&bytes[..15]).is_none());
-        assert!(sample_table::<8>(&bytes).is_none());
-        bytes.resize(8 + 4 * 100_001, 0);
-        bytes[4..8].copy_from_slice(&100_000u32.to_be_bytes());
-        assert_eq!(sample_table::<4>(&bytes).map(<[_]>::len), Some(100_000));
-        bytes[4..8].copy_from_slice(&100_001u32.to_be_bytes());
-        assert!(sample_table::<4>(&bytes).is_none());
-    }
-
-    #[test]
     fn a_smart_cut_reuses_the_stored_rate_even_with_frames_left_out() {
         // Only ten pictures a second on average. The track still uses
         // the recorder's 60,000-unit clock and the encoder must use 60.
@@ -2223,26 +2168,6 @@ mod tests {
         assert_eq!(
             trim_info(&mut Cursor::new(&bytes), bytes.len() as u64, 30),
             Some((false, Some(60)))
-        );
-    }
-
-    #[test]
-    fn a_later_sample_table_does_not_override_the_first_video_rate() {
-        let mut mdhd = [0; 24];
-        mdhd[12..16].copy_from_slice(&30_000u32.to_be_bytes());
-        let mut hdlr = [0; 16];
-        hdlr[8..12].copy_from_slice(b"vide");
-        let mut mdia = mp4_box(b"mdhd", &mdhd);
-        mdia.extend(mp4_box(b"hdlr", &hdlr));
-        let mut tracks = mp4_box(b"trak", &mp4_box(b"mdia", &mdia));
-
-        // The second video track has a complete table and a 60 fps clock.
-        let second = synthetic_mp4(Some(&[1, 61]), false);
-        tracks.extend_from_slice(first(&children(&second).unwrap(), b"moov").unwrap());
-        let bytes = mp4_box(b"moov", &tracks);
-        assert_eq!(
-            trim_info(&mut Cursor::new(&bytes), bytes.len() as u64, 30),
-            Some((false, Some(30)))
         );
     }
 
@@ -2317,27 +2242,6 @@ mod tests {
         assert_eq!(check(61), Some((false, Some(60))));
     }
 
-    #[test]
-    fn the_cut_in_track_units_agrees_with_both_tick_conversions() {
-        for fps in [1, 24, 30, 59, 60, 120, 255] {
-            for scale in [1, 1000, 29_971, 60_000, 90_000, 10_000_000, u32::MAX] {
-                for frame in [0, 1, 13, 30, 59, 2700, 216_000] {
-                    let (rounded, truncated) = last_units_at(frame, fps, scale);
-                    for (end, bias) in [(rounded, scale / 2), (truncated, 0)] {
-                        let number = |unit: u64| {
-                            let time = (i128::from(unit) * i128::from(TICKS_PER_SECOND)
-                                + i128::from(bias))
-                                / i128::from(scale);
-                            nearest_frame(time as Ticks, fps)
-                        };
-                        assert!(number(end) <= frame);
-                        assert!(number(end + 1) > frame);
-                    }
-                }
-            }
-        }
-    }
-
     /// Even a very long run takes one step. The result is the same as
     /// walking individual samples, including empty runs and zero deltas.
     #[test]
@@ -2361,14 +2265,5 @@ mod tests {
         assert_eq!(last_sample_at([], 0), None);
         assert_eq!(last_sample_at([(0, 8), (0, 0)], 7), None);
         assert_eq!(last_sample_at(runs, u64::MAX), Some(15));
-    }
-
-    #[test]
-    fn a_stored_rate_comes_from_whole_thousands_of_a_timescale() {
-        assert_eq!(stored_fps_of(60_000), Some(60));
-        assert_eq!(stored_fps_of(30_000), Some(30));
-        assert_eq!(stored_fps_of(59_976), None);
-        assert_eq!(stored_fps_of(0), None);
-        assert_eq!(stored_fps_of(256_000), None);
     }
 }

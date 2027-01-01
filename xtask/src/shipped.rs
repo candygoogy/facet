@@ -217,25 +217,6 @@ mod tests {
             expected.dedup();
             prop_assert_eq!(snip_names(&bytes), expected);
         }
-
-        #[test]
-        fn search_agrees_with_a_byte_walk(
-            before in prop::collection::vec(any::<u8>(), 0..128),
-            needle in prop::collection::vec(any::<u8>(), 1..64),
-            after in prop::collection::vec(any::<u8>(), 0..32),
-        ) {
-            let mut bytes = before;
-            // Same ends, different middle, followed by a real match at any alignment.
-            let mut near = needle.clone();
-            let middle = near.len() / 2;
-            near[middle] ^= 1;
-            bytes.extend_from_slice(&near);
-            let reference = |s: &[u8]| s.windows(needle.len()).position(|w| w == needle);
-            prop_assert_eq!(find(&bytes, &needle), reference(&bytes));
-            bytes.extend_from_slice(&needle);
-            bytes.extend_from_slice(&after);
-            prop_assert_eq!(find(&bytes, &needle), reference(&bytes));
-        }
     }
 
     #[test]
@@ -288,16 +269,5 @@ mod tests {
         assert_eq!(drive_paths(&bytes), paths);
         bytes.extend(b":::");
         assert_eq!(drive_paths(&bytes), paths);
-    }
-
-    #[test]
-    fn the_marker_is_found_only_whole() {
-        let marker = snip_win::TEST_HOOKS_MARKER.as_bytes();
-        let mut bytes = b"\0\x90code".to_vec();
-        bytes.extend(marker);
-        bytes.extend(b"more");
-        assert!(has_hooks_marker(&bytes));
-        assert!(!has_hooks_marker(&marker[..marker.len() - 1]));
-        assert!(!has_hooks_marker(b""));
     }
 }

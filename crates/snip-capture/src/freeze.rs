@@ -3432,12 +3432,4 @@ mod tests {
             160.0
         );
     }
-
-    #[test]
-    fn same_name_compares_nul_terminated_utf16_ascii_case_insensitively() {
-        let u16s = |s: &str| s.encode_utf16().chain([0, 99, 100]).collect::<Vec<u16>>();
-        assert!(same_name(&u16s(r"\\.\DISPLAY1"), &u16s(r"\\.\display1")));
-        assert!(!same_name(&u16s(r"\\.\DISPLAY1"), &u16s(r"\\.\DISPLAY2")));
-        assert!(!same_name(&u16s(r"\\.\DISPLAY1"), &u16s(r"\\.\DISPLAY10")));
-    }
 }

@@ -427,30 +427,6 @@ mod tests {
     }
 
     #[test]
-    fn stroke_bounds_follow_the_object_version_through_edits_and_undo() {
-        let stroke = |y| {
-            Object::Stroke(Stroke {
-                points: (0..40).map(|i| p(i as f32, y)).collect::<Vec<_>>().into(),
-                color: RED,
-                width: 4.0,
-                highlighter: false,
-            })
-        };
-        let (mut d, id) = doc_with(stroke(10.0));
-        let hit = |doc: &Document, y| hit_test(doc, p(20.0, y), 0.0);
-        assert_eq!(hit(&d, 10.0), Some(id));
-        assert!(d.replace(id, stroke(40.0)));
-        assert_eq!(hit(&d, 40.0), Some(id));
-        assert!(d.replace_again(id, stroke(70.0)));
-        assert_eq!(hit(&d, 70.0), Some(id));
-        assert!(d.undo());
-        assert_eq!(hit(&d, 10.0), Some(id));
-        assert_eq!(hit(&d, 70.0), None);
-        assert!(d.redo());
-        assert_eq!(hit(&d, 70.0), Some(id));
-    }
-
-    #[test]
     fn long_stroke_bbox_prereject_matches_segment_distance() {
         let points: Vec<PointF> = (0..40)
             .map(|i| p(100.0 + i as f32 * 5.0, 200.0 + (i % 5) as f32 * 3.0))

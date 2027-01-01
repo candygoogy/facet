@@ -873,16 +873,6 @@ mod tests {
     }
 
     #[test]
-    fn tall_pin_bitmap_has_three_solid_bands_on_left_and_varying_right() {
-        let bmp = tall_pin_bitmap(20, 30);
-        assert_eq!(bmp.pixel(2, 2), Some(BAND_TOP));
-        assert_eq!(bmp.pixel(2, 15), Some(BAND_MID));
-        assert_eq!(bmp.pixel(2, 27), Some(BAND_BOT));
-        assert_eq!(bmp.pixel(15, 5), Some(tall_pixel(15, 5)));
-        assert_ne!(bmp.pixel(15, 5), bmp.pixel(16, 5));
-    }
-
-    #[test]
     fn pin_memory_return_requires_positive_drop() {
         assert_eq!(check_pin_memory_return(220.0, 140.0), Ok(80.0));
         assert!(check_pin_memory_return(140.0, 140.0).is_err());

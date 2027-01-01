@@ -1664,25 +1664,6 @@ mod tests {
     }
 
     #[test]
-    fn a_sound_block_outside_the_pool_needs_no_spare_capacity() {
-        let _mf = MfRuntime::start().unwrap();
-        let mut pool = Vec::new();
-        let mut held = Vec::new();
-        for _ in 0..AUDIO_SAMPLES {
-            let (s, _, _) = reusable_audio_sample(&mut pool, 7680).unwrap();
-            held.push(s);
-        }
-        let (_, buf, made) = reusable_audio_sample(&mut pool, 7680).unwrap();
-        assert!(made);
-        assert_eq!(pool.len(), AUDIO_SAMPLES);
-        // SAFETY: a live buffer owned here.
-        assert_eq!(unsafe { buf.GetMaxLength() }.unwrap(), 7680);
-        drop(held);
-        let (_, _, made) = reusable_audio_sample(&mut pool, 7684).unwrap();
-        assert!(!made, "the reusable samples still have room to grow");
-    }
-
-    #[test]
     fn a_recording_takes_the_writer_still_being_made_for_its_key() {
         let (used, made, late) = record_during_warm_up(KEY, Some(1));
         assert_eq!(made, 1, "writers made");

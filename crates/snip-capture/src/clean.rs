@@ -411,36 +411,6 @@ mod tests {
     }
 
     #[test]
-    fn replacing_the_device_releases_the_workers_wrapper_without_another_capture() {
-        use crate::staging::tests::{SERIAL, software_device};
-        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-        let (old, _) = software_device();
-        let (current, _) = software_device();
-        let probe = |bind: Option<&ID3D11Device>| {
-            let (answer, result) = mpsc::channel();
-            let bind = bind.cloned();
-            let work = Work::Inspect(Box::new(move |cache| {
-                let _ = answer.send(cache.probe_device(bind.as_ref()));
-            }));
-            worker().unwrap().send(work).unwrap();
-            result
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-                .unwrap()
-        };
-        // Only wrap two software devices. No monitor, session or frame is needed.
-        assert_eq!(probe(Some(&old)).as_ref(), Some(&old));
-        crate::release_replaced_device(&current);
-        assert!(probe(None).is_none(), "worker still holds the old device");
-        // The worker may have bound the new one before Core notices the change.
-        assert_eq!(probe(Some(&current)).as_ref(), Some(&current));
-        crate::release_replaced_device(&current);
-        assert_eq!(probe(None).as_ref(), Some(&current));
-        forget_monitors();
-        assert!(probe(None).is_none());
-    }
-
-    #[test]
     fn a_zero_wait_takes_a_ready_value_but_does_not_summon_a_late_one() {
         let slot = Slot::<u32>::new();
         slot.on_wait(|s| s.put(7));

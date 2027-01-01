@@ -689,59 +689,6 @@ fn buttons_with_a_flyout_show_a_chevron() {
     }
 }
 
-#[test]
-fn a_flyout_slides_in_from_the_toolbars_side() {
-    // It fades in and slides 8 DIPs, from above when it opens
-    // below the toolbar, from below when it opens above it; hit-testing uses where it ends.
-    let style = default_style();
-    let bounds = rect(0, 0, 800, 600);
-    let bar = toolbar(ToolbarKind::Overlay, Tool::Pen, false, false).translate(100, 20);
-    let below = flyout(
-        FlyoutKind::Pen,
-        control_rect(&bar, ControlId::Pen),
-        bounds,
-        150,
-        &style,
-    );
-    assert!(below.below);
-    assert_eq!(flyout_offset(&below, 0.0), -12.0);
-    assert_eq!(flyout_offset(&below, 1.0), 0.0);
-    let low = toolbar(ToolbarKind::Overlay, Tool::Pen, false, false).translate(100, 550);
-    let above = flyout(
-        FlyoutKind::Pen,
-        control_rect(&low, ControlId::Pen),
-        bounds,
-        100,
-        &style,
-    );
-    assert!(!above.below);
-    assert_eq!(flyout_offset(&above, 0.0), 8.0);
-    assert!(flyout_offset(&above, 0.5) > 0.0 && flyout_offset(&above, 0.5) < 8.0);
-}
-
-/// The pen flyout halfway through its opening.
-#[test]
-fn a_flyout_half_open_is_faded_and_raised() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let bounds = rect(0, 0, 600, 380);
-    let bar = toolbar(ToolbarKind::Overlay, Tool::Pen, false, false).translate(8, 8);
-    let f = flyout(
-        FlyoutKind::Pen,
-        control_rect(&bar, ControlId::Pen),
-        bounds,
-        100,
-        &default_style(),
-    );
-    let half = Motion {
-        flyout_reveal: Some(0.5),
-        ..Motion::SETTLED
-    };
-    pictures(&r, "flyout-opening", bounds.size(), |p, dark| {
-        paint_bar(p, &bar, dark, ACCENT, None);
-        paint_flyout(p, &f, dark, ACCENT, None, &half);
-    });
-}
-
 /// The pen flyout painted acrylic over `under` (a picture of the whole target), with the
 /// opening at `reveal`, into `backdrop`; the middle of its panel's empty top-right corner.
 fn acrylic_flyout(

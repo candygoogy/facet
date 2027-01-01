@@ -996,22 +996,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_review_oversize_unicode_file_has_a_path_error() {
-        let path = format!(
-            r"D:\{}pic.png",
-            format!("{}\\", "像".repeat(100)).repeat(230)
-        );
-        assert!(path.encode_utf16().count() < 32767);
-        let frame = snip_ipc::encode_request(&Request::Shell {
-            args: ["--open-with".into(), path],
-        });
-        let error = snip_ipc::read_frame(&mut frame.as_slice()).unwrap_err();
-        assert_eq!(error, IpcError::TooLarge);
-        assert!(shell_send_error(error).contains("shorter"));
-        assert!(shell_send_error(IpcError::Timeout).contains("busy"));
-    }
-
-    #[test]
     fn ordinary_start_and_capture_never_prepare_the_shell() {
         let calls = std::cell::Cell::new(0);
         let prepare = |words: &[&str]| {

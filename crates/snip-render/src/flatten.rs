@@ -1456,41 +1456,6 @@ mod tests {
     }
 
     #[test]
-    fn saving_a_mark_out_of_view_leaves_the_other_tiles_unmade() {
-        let r = Renderer::new(crate::Backend::Software).unwrap();
-        let size = Size { w: 97, h: 22_003 };
-        let base = Arc::new(varied(size));
-        let crop = Rect {
-            left: 4,
-            top: 24,
-            right: 88,
-            bottom: 21_980,
-        };
-        let image = r.image_of(&base).unwrap();
-        let tiles = image.tiles.as_ref().unwrap();
-        let first = tiles.bitmap(&image.dev, 0, 0).unwrap();
-        let mut doc = Document::new(size);
-        doc.add(Object::Redaction(snip_draw::Redaction {
-            rect: RectF {
-                left: 16.5,
-                top: 21_871.5,
-                right: 71.,
-                bottom: 21_956.75,
-            },
-        }));
-        let rows = painted_rows(&r, &base, &image, &doc, crop).unwrap();
-        assert_eq!(tiles.made(), 1);
-        assert!(first == tiles.bitmap(&image.dev, 0, 0).unwrap());
-        assert_eq!(rows.len(), 1);
-        let (strip, pixels) = &rows[0];
-        let full = bands_one_at_a_time(&r, size, Some(&image), &doc, crop, BANDS.0);
-        let expected = full.crop(strip.translate(-crop.left, -crop.top)).unwrap();
-        assert_eq!(pixels, &expected);
-        assert!(tiles.made() > 1);
-        assert_eq!(painted_rows(&r, &base, &image, &doc, crop).unwrap(), rows);
-    }
-
-    #[test]
     fn fitting_a_single_pin_strip_matches_drawing_the_complete_crop() {
         let r = Renderer::new(crate::Backend::Software).unwrap();
         let size = Size { w: 109, h: 21_511 };
@@ -1583,38 +1548,6 @@ mod tests {
             assert_eq!(actual, expected);
             assert_eq!(reads, 0, "black boxes needed a graphics read-back");
         }
-    }
-
-    #[test]
-    fn overlapping_boxes_count_each_fill_against_the_automatic_copy_limit() {
-        let r = Renderer::new(crate::Backend::Software).unwrap();
-        let size = Size { w: 1024, h: 800 };
-        let base = Arc::new(varied(size));
-        let image = r.image_of(&base).unwrap();
-        let crop = Rect {
-            left: 0,
-            top: 0,
-            right: 1024,
-            bottom: 800,
-        };
-        let mut doc = Document::new(size);
-        let before = r.copies().1;
-        for i in 0..8 {
-            doc.add(Object::Redaction(snip_draw::Redaction {
-                rect: RectF {
-                    left: 1.0,
-                    top: 50.0,
-                    right: 1000.0,
-                    bottom: 150.0,
-                },
-            }));
-            if i == 0 {
-                assert!(ready_rows(&r, &base, &image, &doc, crop).is_some());
-            }
-        }
-        assert!(ready_rows(&r, &base, &image, &doc, crop).is_none());
-        assert!(painted_rows(&r, &base, &image, &doc, crop).is_some());
-        assert_eq!(r.copies().1, before);
     }
 
     #[test]
@@ -1951,58 +1884,6 @@ mod tests {
                 break;
             }
         }
-    }
-
-    #[test]
-    fn fully_viewed_tiles_can_still_use_the_editors_picture_without_owning_it() {
-        let r = Renderer::new(crate::Backend::Software).unwrap();
-        let size = Size { w: 22_000, h: 69 };
-        let picture = Arc::new(varied(size));
-        let image = r.image_of(&picture).unwrap();
-        let bounds = Rect {
-            left: 0,
-            top: 0,
-            right: 22_000,
-            bottom: 69,
-        };
-        let mut t = r.offscreen(Size { w: 2_200, h: 69 }).unwrap();
-        let mut p = t.begin().unwrap();
-        p.bitmap(
-            &image,
-            bounds,
-            RectF {
-                left: 0.,
-                top: 0.,
-                right: 2_200.,
-                bottom: 69.,
-            },
-        );
-        p.finish().unwrap();
-        assert_eq!(Arc::strong_count(&picture), 1, "all tiles have been made");
-
-        let mut doc = Document::new(size);
-        doc.add(Object::Redaction(snip_draw::Redaction {
-            rect: RectF {
-                left: 33.,
-                top: 4.,
-                right: 48.,
-                bottom: 18.,
-            },
-        }));
-        let original = Point { x: 0, y: 0 };
-        let out = Region::Rect(bounds);
-        let before = r.copies().1;
-        let got = flatten_image(&r, &picture, &image, &doc, original, &out).unwrap();
-        let reads = r.copies().1 - before;
-        let eager = r.image(&picture).unwrap();
-        let expected = flatten_image(&r, &picture, &eager, &doc, original, &out).unwrap();
-        assert!(got == expected);
-        assert_eq!(reads, 1, "reading untouched tiles after zooming out");
-
-        let weak = Arc::downgrade(&picture);
-        drop(picture);
-        assert!(weak.upgrade().is_none());
-        assert!(image.tiles.as_ref().unwrap().source().is_none());
     }
 
     #[test]

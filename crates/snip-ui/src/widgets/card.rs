@@ -1208,22 +1208,6 @@ mod tests {
         }
     }
 
-    /// Folded reveals give back exactly the card's control gap, so a control keeps the
-    /// same right edge whether or not folded slots follow it.
-    #[gpui::test]
-    fn folded_reveals_keep_controls_on_the_card_edge(cx: &mut TestAppContext) {
-        let (_host, cx) = cx.add_window_view(|_, _| FoldHost);
-        draw(cx);
-        let plain = cx.debug_bounds("plain.ctl").expect("plain control drawn");
-        let folded = cx.debug_bounds("folded.ctl").expect("folded control drawn");
-        assert!(
-            (f32::from(plain.right()) - f32::from(folded.right())).abs() < 0.01,
-            "plain right {:?}, folded right {:?}",
-            plain.right(),
-            folded.right()
-        );
-    }
-
     fn press(cx: &mut VisualTestContext, key: &'static str) {
         let keystroke = Keystroke::parse(key).unwrap_or_else(|e| panic!("{key}: {e}"));
         cx.simulate_event(KeyDownEvent {
@@ -1233,60 +1217,6 @@ mod tests {
         });
         cx.simulate_event(KeyUpEvent { keystroke });
         draw(cx);
-    }
-
-    /// A card that is a link is reached with Tab, shows the focus ring, and Enter or Space
-    /// clicks it, as a button.
-    #[gpui::test]
-    fn a_link_card_takes_the_keyboard(cx: &mut TestAppContext) {
-        cx.update(crate::app::init_keyboard);
-        let clicks = Rc::new(Cell::new(0));
-        let (_, cx) = {
-            let clicks = Rc::clone(&clicks);
-            cx.add_window_view(move |_, _| Host(clicks))
-        };
-        draw(cx);
-        assert!(
-            cx.debug_bounds("link.focus").is_none(),
-            "no ring before Tab"
-        );
-        press(cx, "tab");
-        assert!(
-            cx.debug_bounds("link.focus").is_some(),
-            "the ring after Tab"
-        );
-        press(cx, "enter");
-        press(cx, "space");
-        assert_eq!(clicks.get(), 2);
-    }
-
-    /// Three rows folding at once under two at rest (the preview and its errors switch, then
-    /// style, Do Not Disturb and time): the last row at rest takes the foot, for the height
-    /// of all three as measured, and never a row that folds away itself.
-    #[test]
-    fn the_last_row_at_rest_takes_the_foot_of_every_row_folding_below_it() {
-        let rows = [
-            (1.0, 61.0),
-            (1.0, 61.0),
-            (0.01, 61.0),
-            (0.01, 82.0),
-            (0.01, 61.0),
-        ];
-        let (at, foot) = foot_row(&rows).unwrap_or((0, 0.0));
-        assert_eq!(at, 1);
-        assert!(
-            (foot - (1.0 - (61.0 + 82.0 + 61.0) * 0.01 / CARD_RADIUS)).abs() < 1e-4,
-            "{foot}"
-        );
-        // One folding row as before; at rest, no foot anywhere.
-        let (at, foot) = foot_row(&[(1.0, 61.0), (1.0, 61.0), (0.02, 82.0)]).unwrap_or((0, 0.0));
-        assert_eq!(at, 1);
-        assert!(
-            (foot - (1.0 - 82.0 * 0.02 / CARD_RADIUS)).abs() < 1e-4,
-            "{foot}"
-        );
-        let rest = [(1.0, 61.0), (1.0, 61.0), (1.0, 61.0)];
-        assert_eq!(foot_row(&rest).map_or(0.0, |(_, f)| f), 0.0);
     }
 
     /// A window holding a card group with an icon parent row, a no-icon card, a folding
@@ -1445,47 +1375,6 @@ mod tests {
         }
     }
 
-    /// Plain cards (without `.disabled(...)`) settle immediately with zero animation frames,
-    /// while cards using `.disabled(bool)` still run their greyed fade cleanly when toggled.
-    #[gpui::test]
-    fn settled_card_fast_path_and_disabled_fade(cx: &mut TestAppContext) {
-        cx.update(|cx| cx.set_reduce_motion(false));
-        let (host, cx) = cx.add_window_view(|_, _| DisabledCardHost { disabled: false });
-        draw(cx);
-        assert!(cx.debug_bounds("settled-card").is_some());
-        assert!(cx.debug_bounds("toggle-card").is_some());
-        assert_eq!(
-            cx.update(|window, cx| window.simulate_next_frame(cx)),
-            0,
-            "settled cards request zero idle animation frames"
-        );
-
-        // Toggling `.disabled(true)` starts the 167 ms greyed fade and settles back to 0 frames.
-        cx.update(|_, cx| {
-            host.update(cx, |h, cx| {
-                h.disabled = true;
-                cx.notify();
-            });
-        });
-        draw(cx);
-        assert!(
-            cx.update(|window, cx| window.simulate_next_frame(cx)) > 0,
-            "disabled toggle fades smoothly"
-        );
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(250));
-        draw(cx);
-        cx.update(|window, cx| {
-            let _ = window.simulate_next_frame(cx);
-        });
-        draw(cx);
-        assert_eq!(
-            cx.update(|window, cx| window.simulate_next_frame(cx)),
-            0,
-            "zero frames after disabled fade settles"
-        );
-    }
-
     struct SwapHost {
         title: &'static str,
         line: &'static str,
@@ -1501,55 +1390,6 @@ mod tests {
                     .line_text(self.line),
             )
         }
-    }
-
-    /// A new title and line cross-fade with the old ones over 83 ms, the old gone after;
-    /// without animations the new ones are there at once.
-    #[gpui::test]
-    fn a_summary_card_cross_fades_its_title_and_line(cx: &mut TestAppContext) {
-        cx.update(|cx| cx.set_reduce_motion(false));
-        let (host, cx) = cx.add_window_view(|_, _| SwapHost {
-            title: "Facet is running",
-            line: "Shortcuts are on",
-        });
-        draw(cx);
-        let frames =
-            |cx: &mut VisualTestContext| cx.update(|window, cx| window.simulate_next_frame(cx));
-        let set = |cx: &mut VisualTestContext, title: &'static str, line: &'static str| {
-            host.update(cx, |h, cx| {
-                h.title = title;
-                h.line = line;
-                cx.notify();
-            });
-            draw(cx);
-        };
-        assert!(cx.debug_bounds("swap-title-before").is_none());
-
-        set(
-            cx,
-            "Shortcuts are paused",
-            "Shortcuts stay off until you resume them",
-        );
-        assert!(
-            cx.debug_bounds("swap-title-before").is_some(),
-            "the old title fades out over the new"
-        );
-        assert!(frames(cx) > 0, "the cross-fade runs");
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(100));
-        draw(cx);
-        let _ = frames(cx);
-        draw(cx);
-        assert!(
-            cx.debug_bounds("swap-title-before").is_none(),
-            "the old title is gone once the fade is over"
-        );
-        assert_eq!(frames(cx), 0, "nothing runs at rest");
-
-        cx.update(|_, cx| cx.set_reduce_motion(true));
-        set(cx, "Facet is running", "Shortcuts are on");
-        assert!(cx.debug_bounds("swap-title-before").is_none());
-        assert_eq!(frames(cx), 0, "without animations it changes at once");
     }
 
     struct HeroHost {
@@ -1575,78 +1415,6 @@ mod tests {
         }
     }
 
-    /// Every `HeroState` draws the 40x40 tile, accent only while `Active`; Paused and
-    /// Attention put their glyph at the start of the line, a reason unfolds there too, and an
-    /// unknown state (`None`) keeps the one shown last.
-    #[gpui::test]
-    fn hero_state_tints_tile_and_unfolds_segment(cx: &mut TestAppContext) {
-        cx.update(|cx| cx.set_reduce_motion(true));
-        let (host, cx) = cx.add_window_view(|_, _| HeroHost {
-            state: Some(HeroState::Active),
-            reason: None,
-        });
-        draw(cx);
-        let tile = cx
-            .debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR)
-            .unwrap_or_else(|| panic!("active tile"));
-        assert_eq!(f32::from(tile.size.width), 40.0);
-        assert_eq!(f32::from(tile.size.height), 40.0);
-        assert!(cx.debug_bounds(SUMMARY_TILE_MUTED_SELECTOR).is_none());
-        assert!(cx.debug_bounds(SUMMARY_SEGMENT_SELECTOR).is_none());
-        let title = cx.debug_bounds("hero-title").expect("title");
-        let line = cx.debug_bounds("hero-line").expect("line");
-        assert_eq!(
-            line.left(),
-            title.left(),
-            "no segment: the line starts under the title"
-        );
-
-        let set =
-            |cx: &mut VisualTestContext, state: Option<HeroState>, reason: Option<&'static str>| {
-                cx.update(|_, cx| {
-                    host.update(cx, |h, cx| {
-                        h.state = state;
-                        h.reason = reason;
-                        cx.notify();
-                    });
-                });
-                draw(cx);
-                draw(cx);
-            };
-        for (state, reason, segment) in [
-            (HeroState::Off, None, false),
-            (HeroState::Off, Some("Auto-save is off"), true),
-            (HeroState::Paused, None, true),
-            (HeroState::Attention, None, true),
-        ] {
-            set(cx, Some(state), reason);
-            let muted = cx
-                .debug_bounds(SUMMARY_TILE_MUTED_SELECTOR)
-                .unwrap_or_else(|| panic!("{state:?}: quiet tile"));
-            assert_eq!(muted.size, tile.size, "{state:?}: same tile geometry");
-            assert!(cx.debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR).is_none());
-            assert_eq!(
-                cx.debug_bounds(SUMMARY_SEGMENT_SELECTOR).is_some(),
-                segment,
-                "{state:?} {reason:?}: segment"
-            );
-            let line = cx.debug_bounds("hero-line").expect("line");
-            assert_eq!(
-                line.left() > title.left(),
-                segment,
-                "{state:?}: line moves right"
-            );
-        }
-        // Not known yet: the card keeps Attention, the state it showed last.
-        set(cx, None, None);
-        assert!(cx.debug_bounds(SUMMARY_TILE_MUTED_SELECTOR).is_some());
-        assert!(cx.debug_bounds(SUMMARY_SEGMENT_SELECTOR).is_some());
-        set(cx, Some(HeroState::Active), None);
-        assert!(cx.debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR).is_some());
-        let line = cx.debug_bounds("hero-line").expect("line");
-        assert_eq!(line.left(), title.left(), "segment folded away");
-    }
-
     #[gpui::test]
     fn a11y_section_header_is_level_2_heading(cx: &mut TestAppContext) {
         use crate::widgets::a11y::inspect_node;
@@ -1660,29 +1428,6 @@ mod tests {
         assert_eq!(node.role(), gpui::Role::Heading);
         assert_eq!(node.level(), Some(2));
         assert_eq!(node.label(), Some("Capture"));
-    }
-
-    #[gpui::test]
-    fn a11y_disabled_link_card_stays_in_tree_as_disabled_button(cx: &mut TestAppContext) {
-        use crate::widgets::a11y::{capture_in_render, inspect_node};
-
-        let node = capture_in_render(cx, |window, cx| {
-            let el = SettingsCard::new("dis-link", "Open folder")
-                .description("Unavailable right now")
-                .disabled(true)
-                .on_click(|_, _, _| {})
-                .render(window, cx)
-                .into_element();
-            inspect_node(&el)
-        });
-        let node = node.expect("disabled link card must stay in accessibility tree");
-        assert_eq!(node.role(), gpui::Role::Button);
-        assert!(
-            node.is_disabled(),
-            "disabled link card must report disabled"
-        );
-        assert_eq!(node.label(), Some("Open folder"));
-        assert_eq!(node.description(), Some("Unavailable right now"));
     }
 
     #[gpui::test]

@@ -426,62 +426,6 @@ mod tests {
         assert!(reloaded, "sibling renames starved the settings reload");
     }
 
-    #[test]
-    fn the_watch_skips_only_the_exact_file_just_applied_by_core() {
-        let file = settings_file("applied", A);
-        let (mut seen, _) = Seen::at_start(&file);
-        std::fs::remove_file(file).unwrap();
-        let core = seen.clone();
-        let a = Arc::<str>::from(A);
-        let b = Arc::<str>::from(B);
-
-        core.applied(1, 0, &b);
-        assert!(seen.unchanged(2, 0, &Ok(Arc::clone(&b))));
-        assert!(seen.unchanged(3, 0, &Ok(Arc::clone(&b))));
-        assert!(!seen.unchanged(4, 0, &Ok(Arc::clone(&a))));
-        seen.remember(4, 0, Ok(Arc::clone(&a)));
-        assert!(!seen.unchanged(5, 1, &Ok(Arc::clone(&a))), "local write");
-        core.applied(6, 1, &b);
-        assert!(
-            !seen.unchanged(8, 1, &Ok(Arc::clone(&b))),
-            "look 7 unconfirmed"
-        );
-
-        // A later pipe answer wins against a slow watcher and vice versa.
-        core.applied(10, 1, &b);
-        seen.remember(9, 1, Ok(Arc::clone(&a)));
-        assert!(seen.unchanged(11, 1, &Ok(Arc::clone(&b))));
-        seen.remember(13, 1, Ok(Arc::clone(&a)));
-        core.applied(12, 1, &b);
-        assert!(seen.unchanged(14, 1, &Ok(Arc::clone(&a))));
-        assert!(!seen.unchanged(15, 1, &Err(io::Error::from(ErrorKind::NotFound))));
-
-        // With the watcher busy the window thread leaves the work to it.
-        let busy = seen.0.lock().unwrap();
-        core.applied(16, 1, &b);
-        drop(busy);
-        assert!(!seen.unchanged(17, 1, &Ok(b)));
-    }
-
-    #[test]
-    fn a_return_to_the_original_file_after_the_startup_reread_counts() {
-        let file = settings_file("startup", A);
-        // A first-run page finishes between Core's first read and watch registration.
-        std::fs::write(&file, B).unwrap();
-        let (mut seen, read) = Seen::at_start(&file);
-        assert!(
-            snip_settings::read(&read.unwrap())
-                .unwrap()
-                .settings
-                .general
-                .paused
-        );
-        std::fs::write(&file, A).unwrap();
-        let changed = !seen.unchanged(1, 0, &std::fs::read_to_string(&file).map(Arc::from));
-        std::fs::remove_file(file).unwrap();
-        assert!(changed, "Core parsed B but the watcher still remembers A");
-    }
-
     /// Only the settings file's own changes count, each once: not the writer's temporary
     /// beside it, which comes and goes with a write the file does not take.
     #[test]

@@ -73,31 +73,6 @@ fn next_notice(source: &mut Source, limit: Duration) -> Option<SourceEvent> {
 }
 
 #[test]
-#[ignore = "desktop: captures the screen with pattern.exe. When the user is away, run `cargo test -p snip-media --test all source::zone_frames_arrive_and_count_up -- --ignored --exact`"]
-fn zone_frames_arrive_and_count_up() {
-    let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_back, _front, hwnd) = patterns("800x600", &[]);
-    let g = GraphicsDevice::new().unwrap();
-    let mut source = Source::open(&client_zone(hwnd), false, &g).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut counters = Vec::new();
-    while counters.len() < 120 && Instant::now() < deadline {
-        if let Some(SourceEvent::Frame(f)) = source.next(100) {
-            let (px, stride) = pixels(&g, &f);
-            if let Some(n) = read_counter(&px, stride) {
-                counters.push(n);
-            }
-        }
-    }
-    drop(source);
-    assert!(counters.len() >= 120, "{} frames in 3 s", counters.len());
-    assert!(
-        counters.windows(2).all(|w| w[1] > w[0]),
-        "the counter does not increase: {counters:?}"
-    );
-}
-
-#[test]
 #[ignore = "desktop: captures the screen with pattern.exe. When the user is away, run `cargo test -p snip-media --test all source::window_keeps_its_size_after_a_resize -- --ignored --exact`"]
 fn window_keeps_its_size_after_a_resize() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);

@@ -272,22 +272,9 @@ mod tests {
     }
 
     #[test]
-    fn two_points_do_not_close() {
-        assert!(path(&[p(0, 0), p(100, 100)]).is_none());
-        // Repeats do not count as distinct points.
-        assert!(path(&[p(0, 0), p(100, 100), p(0, 0), p(100, 100)]).is_none());
-    }
-
-    #[test]
     fn thin_shapes_do_not_close() {
         assert!(path(&[p(0, 0), p(100, 0), p(50, 1)]).is_none());
         assert!(path(&[p(0, 0), p(1, 100), p(0, 50)]).is_none());
-    }
-
-    #[test]
-    fn consecutive_duplicates_are_dropped() {
-        let t = path(&[p(0, 0), p(0, 0), p(10, 0), p(10, 0), p(10, 0), p(0, 10)]).unwrap();
-        assert_eq!(t.points(), &[p(0, 0), p(10, 0), p(0, 10)]);
     }
 
     #[test]

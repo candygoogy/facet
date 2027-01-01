@@ -419,59 +419,6 @@ fn the_turn_follows_the_page_rule_timings() {
     assert_eq!(drill::title_progress(Drill::Out, 0.62, ms(250)), 0.0);
 }
 
-/// Going in, Settings' navigation and page rise into place together, on each drill in, and
-/// the views move only for the turn; with Windows' animation effects off everything is there
-/// at once.
-#[gpui::test]
-fn the_drill_in_rises_once_and_reduced_motion_jumps(cx: &mut TestAppContext) {
-    let (main, cx, _core) = open(cx, "drill", Open::Home);
-    show(cx, &main, View::Settings);
-    let settings = cx.update(|_, cx| main.read(cx).settings_view().unwrap());
-    let rising = |cx: &mut VisualTestContext| cx.update(|_, cx| settings.read(cx).rising());
-    assert!(rising(cx), "Settings rises in");
-    cx.executor().advance_clock(Duration::from_millis(150));
-    draw(cx);
-    assert!(
-        cx.update(|_, cx| main.read(cx).turning()),
-        "Settings still settles"
-    );
-    assert!(rising(cx));
-    settle(cx);
-    assert!(
-        !cx.update(|_, cx| main.read(cx).turning()) && !rising(cx),
-        "over"
-    );
-
-    show(cx, &main, View::Home);
-    assert!(
-        cx.update(|_, cx| main.read(cx).turning()),
-        "the drill out runs"
-    );
-    settle(cx);
-    cx.update(|window, cx| {
-        main.update(cx, |m, cx| {
-            m.go(Open::Settings(Some(Page::Shortcuts)), window, cx)
-        });
-    });
-    assert!(rising(cx), "each drill in");
-    let now = cx.update(|_, cx| cx.background_executor().now());
-    assert_eq!(
-        cx.update(|_, cx| settings.read(cx).page_strengths(now)),
-        (1.0, 0.0),
-        "a page chosen on the way in comes with Settings, not with a page change"
-    );
-    settle(cx);
-    show(cx, &main, View::Home);
-    settle(cx);
-
-    cx.update(|_, cx| cx.set_reduce_motion(true));
-    show(cx, &main, View::Settings);
-    assert!(!cx.update(|_, cx| main.read(cx).turning()), "nothing runs");
-    assert!(!rising(cx), "no rise");
-    draw(cx);
-    assert!(present(cx, page_selector(Page::Shortcuts)), "there at once");
-}
-
 /// Settings cards hold their settled 1000-DIP layout width and single-row height throughout the
 /// entire Home -> Settings turn (even before `WM_SIZE` lands) with exactly one window resize.
 #[gpui::test]

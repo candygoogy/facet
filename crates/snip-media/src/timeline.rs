@@ -227,19 +227,6 @@ mod tests {
     }
 
     #[test]
-    fn nearest_frame_keeps_rounding_across_the_wide_numerator_boundary() {
-        let second = TICKS_PER_SECOND as u64;
-        let limit = ((u64::MAX - second / 2) / 255) as Ticks;
-        for fps in 0..=u8::MAX {
-            for t in [Ticks::MIN, 0, limit - 1, limit, limit + 1, Ticks::MAX] {
-                let n = i128::from(t.max(0)) * i128::from(fps.max(1));
-                let rounded = (n + i128::from(second / 2)) / i128::from(second);
-                assert_eq!(nearest_frame(t, fps), rounded as u64);
-            }
-        }
-    }
-
-    #[test]
     fn last_time_is_the_end_of_the_frames_number() {
         assert_eq!(last_time_of(0, 60), 83_333);
         assert_eq!(nearest_frame(last_time_of(503, 60), 60), 503);

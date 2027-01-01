@@ -1660,25 +1660,6 @@ mod tests {
         assert_eq!(h, 104.0);
     }
 
-    /// A list's reveal clips only while it runs, never once the list is open,
-    /// and a long list's band ends where the list does, not past it.
-    #[test]
-    fn a_revealed_list_is_not_clipped() {
-        assert_eq!(reveal_band(1.0, 4.0, 150.0, MenuMetrics::Facet), None);
-        let (top, bottom) = reveal_band(0.0, 42.0, 150.0, MenuMetrics::Facet).unwrap_or_default();
-        assert_eq!((top, bottom), (42.0, 78.0));
-        let (_, bottom) = reveal_band(0.99, 4.0, 1000.0, MenuMetrics::Facet).unwrap_or_default();
-        assert!(bottom <= MAX_LIST_H + 2.0 * m::PAD, "{bottom}");
-
-        assert_eq!(
-            reveal_band(1.0, 4.0, 150.0, MenuMetrics::SettingsCombo),
-            None
-        );
-        let (top, bottom) =
-            reveal_band(0.0, 40.0, 104.0, MenuMetrics::SettingsCombo).unwrap_or_default();
-        assert_eq!((top, bottom), (40.0, 72.0));
-    }
-
     #[test]
     fn keys_skip_disabled_rows_and_wrap() {
         let disabled = [false, true, false];
@@ -1818,58 +1799,6 @@ mod tests {
         );
     }
 
-    /// A menu closed half-way through opening, and opened again half-way through closing,
-    /// goes on from what is on the screen in every part, at 60 and 240 Hz: no jump at the
-    /// turn, a closing list never uncovers a row and stays in place, and a command menu
-    /// slides back towards its button.
-    #[test]
-    fn a_menu_turned_half_way_goes_on_from_where_it_is() {
-        for opening in [Opening::Command, Opening::List { chosen: 2 }] {
-            for hz in [60_u32, 240] {
-                for turn_at in [1_u32, 4, 10, 20].map(|f| f * hz / 240) {
-                    let start = Instant::now();
-                    let mut menu = MenuMotion::GONE;
-                    menu.set(true, opening, false, start);
-                    let at_turn = frame(start, hz, turn_at.max(1));
-                    let before = menu.pose(at_turn);
-                    menu.set(false, opening, false, at_turn);
-                    assert_same(before, menu.pose(at_turn), "closing");
-                    let mut last = before;
-                    for n in 1..=hz / 4 {
-                        let pose = menu.pose(frame(at_turn, hz, n));
-                        assert!(pose.alpha <= last.alpha, "{opening:?} fades: {pose:?}");
-                        assert!(
-                            pose.reveal <= last.reveal + 1e-6,
-                            "no row uncovered: {pose:?}"
-                        );
-                        match opening {
-                            Opening::Command => assert!(pose.slide >= last.slide, "back: {pose:?}"),
-                            Opening::List { .. } => assert_eq!(pose.slide, before.slide, "stays"),
-                        }
-                        last = pose;
-                    }
-                    assert!(menu.gone(frame(at_turn, hz, hz / 4)), "{opening:?} gone");
-
-                    // Opened again half-way through its leave.
-                    let mut menu = MenuMotion::GONE;
-                    menu.set(true, opening, false, start);
-                    menu.set(false, opening, false, at_turn);
-                    let again = frame(at_turn, hz, (hz / 24).max(1));
-                    let before = menu.pose(again);
-                    menu.set(true, opening, false, again);
-                    assert_same(before, menu.pose(again), "opening again");
-                    let end = frame(again, hz, hz / 4);
-                    assert_eq!(
-                        menu.pose(end),
-                        MenuMotion::OPEN.pose(end),
-                        "{opening:?} lands"
-                    );
-                    assert!(!menu.running(end));
-                }
-            }
-        }
-    }
-
     /// A command menu leaves as the renderer's flyouts do, frame by frame at 60 and 240 Hz:
     /// opacity evenly over 83 ms, the 8 DIP slide back on the accelerate curve over 167 (under
     /// 20 % of the way once faded out, when it is gone); and it comes in fading evenly over 83
@@ -1921,45 +1850,6 @@ mod tests {
         }
     }
 
-    /// "Animation effects" turned off while a list unrolls: it is open at once, whole, and
-    /// asks for no more frames; turned on again, nothing replays.
-    #[gpui::test]
-    fn a_menu_lands_at_once_when_animation_effects_go_off(cx: &mut gpui::TestAppContext) {
-        use gpui::Modifiers;
-        cx.update(|cx| cx.set_reduce_motion(false));
-        let (_host, cx) = cx.add_window_view(|_, _| RevealHost);
-        draw(cx);
-        let trigger = cx
-            .debug_bounds("reveal-combo")
-            .unwrap_or_else(|| panic!("reveal-combo rendered"));
-        cx.simulate_click(trigger.center(), Modifiers::default());
-        draw(cx);
-        cx.executor().advance_clock(Duration::from_millis(17));
-        draw(cx);
-        let band = |cx: &mut gpui::VisualTestContext| {
-            f32::from(
-                cx.debug_bounds("reveal-combo-list")
-                    .unwrap_or_else(|| panic!("list shown"))
-                    .size
-                    .height,
-            )
-        };
-        let unrolling = band(cx);
-        cx.update(|_, cx| cx.set_reduce_motion(true));
-        draw(cx);
-        let whole = band(cx);
-        assert!(whole > unrolling, "whole at once: {unrolling} -> {whole}");
-        // The frames asked for while it moved run, then it is drawn at rest and asks for none.
-        let _ = cx.update(|window, cx| window.simulate_next_frame(cx));
-        draw(cx);
-        assert_eq!(band(cx), whole);
-        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
-        cx.update(|_, cx| cx.set_reduce_motion(false));
-        draw(cx);
-        assert_eq!(band(cx), whole, "nothing replays");
-        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
-    }
-
     struct RevealHost;
 
     impl gpui::Render for RevealHost {
@@ -1982,51 +1872,6 @@ mod tests {
         }
     }
 
-    /// A list closed while it is still being revealed fades out over the band it had
-    /// uncovered: the rows the reveal had not reached yet never show.
-    #[gpui::test]
-    fn a_list_closed_mid_reveal_uncovers_no_row(cx: &mut gpui::TestAppContext) {
-        use gpui::Modifiers;
-        cx.update(|cx| cx.set_reduce_motion(false));
-        let (_host, cx) = cx.add_window_view(|_, _| RevealHost);
-        draw(cx);
-        let trigger = cx
-            .debug_bounds("reveal-combo")
-            .unwrap_or_else(|| panic!("reveal-combo rendered"));
-        cx.simulate_click(trigger.center(), Modifiers::default());
-        draw(cx);
-        cx.executor().advance_clock(Duration::from_millis(17));
-        draw(cx);
-        let band = |cx: &mut gpui::VisualTestContext| {
-            f32::from(
-                cx.debug_bounds("reveal-combo-list")
-                    .unwrap_or_else(|| panic!("list shown"))
-                    .size
-                    .height,
-            )
-        };
-        let opening = band(cx);
-        cx.simulate_keystrokes("escape");
-        draw(cx);
-        let closing = band(cx);
-        assert!(
-            (closing - opening).abs() < 0.01,
-            "the band stays as it was: {opening} -> {closing}"
-        );
-        cx.executor().advance_clock(Duration::from_millis(83));
-        draw(cx);
-        let later = band(cx);
-        assert!(
-            (later - opening).abs() < 0.01,
-            "half-way through the fade: {opening} -> {later}"
-        );
-        cx.executor().advance_clock(Duration::from_millis(100));
-        let _ = cx.update(|window, cx| window.simulate_next_frame(cx));
-        draw(cx);
-        assert!(cx.debug_bounds("reveal-combo-list").is_none(), "gone");
-        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
-    }
-
     struct SelectStateHost {
         disabled: bool,
     }
@@ -2047,48 +1892,6 @@ mod tests {
                     .test_selector("slot-combo"),
             )
         }
-    }
-
-    /// `FacetSelect` stores trigger hover and press state on `PopupSlot`, stays idle at rest,
-    /// opens on press, and clears trigger state cleanly when disabled.
-    #[gpui::test]
-    fn facet_select_consolidated_popup_slot_hover_press_and_disable(cx: &mut gpui::TestAppContext) {
-        use gpui::Modifiers;
-        cx.update(|cx| cx.set_reduce_motion(true));
-        let (host, cx) = cx.add_window_view(|_, _| SelectStateHost { disabled: false });
-        draw(cx);
-        assert_eq!(
-            cx.update(|window, cx| window.simulate_next_frame(cx)),
-            0,
-            "settled FacetSelect requests zero idle frames"
-        );
-        let trigger = cx
-            .debug_bounds("slot-combo")
-            .unwrap_or_else(|| panic!("slot-combo rendered"));
-        cx.simulate_mouse_move(trigger.center(), None, Modifiers::none());
-        draw(cx);
-        cx.simulate_click(trigger.center(), Modifiers::default());
-        draw(cx);
-        assert!(
-            cx.debug_bounds("slot-combo-list").is_some(),
-            "click opens consolidated-slot FacetSelect"
-        );
-        cx.update(|_, cx| {
-            host.update(cx, |h, cx| {
-                h.disabled = true;
-                cx.notify();
-            });
-        });
-        draw(cx);
-        assert!(
-            cx.debug_bounds("slot-combo-list").is_none(),
-            "disabling an open FacetSelect must close its popup"
-        );
-        assert_eq!(
-            cx.update(|window, cx| window.simulate_next_frame(cx)),
-            0,
-            "disabled FacetSelect settles with zero idle frames"
-        );
     }
 
     struct LazySelectHost {

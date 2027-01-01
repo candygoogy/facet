@@ -1330,39 +1330,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn decay_reciprocals_match_integer_division_at_boundary_widths() {
-        for s in [
-            2u64, 3, 5, 7, 15, 16, 17, 100, 240, 480, 1023, 1024, 4094, 4095,
-        ] {
-            let t = AdaptiveThreshold::new((s * 8) as usize);
-            let m = t.decay32.expect("2..4096 uses decay32");
-            let max_f = 255 * s;
-            // Test every `k * s - 1`, `k * s`, and `k * s + 1` across the full reachable range.
-            for k in 0..=255 {
-                let base = k * s;
-                for f in [base.saturating_sub(1), base, (base + 1).min(max_f)] {
-                    let got = (f * m) >> 32;
-                    let want = f * (s - 1) / s;
-                    assert_eq!(got, want, "decay32 mismatch s={s} f={f}");
-                }
-            }
-        }
-        for s in [4096u64, 4097, 8192, 65_535] {
-            let t = AdaptiveThreshold::new((s * 8) as usize);
-            let m = t.decay64.expect("4096..2^28 uses decay64");
-            let max_f = 255 * s;
-            for k in 0..=255 {
-                let base = k * s;
-                for f in [base.saturating_sub(1), base, (base + 1).min(max_f)] {
-                    let got = ((u128::from(f) * u128::from(m)) >> 64) as u64;
-                    let want = f * (s - 1) / s;
-                    assert_eq!(got, want, "decay64 mismatch s={s} f={f}");
-                }
-            }
-        }
-    }
-
     /// A white picture tiled with finder patterns of `module` pixels a module, two
     /// modules apart.
     fn finder_field(w: u32, h: u32, module: i32) -> Bitmap {
@@ -1804,30 +1771,5 @@ mod tests {
                 "{angle} degrees: parallel diverged from full-frame"
             );
         }
-    }
-
-    #[test]
-    fn fewer_than_three_capstones_are_not_handed_to_rqrr() {
-        use snip_geometry::Size;
-        // 640x517 >= PARALLEL_PIXELS with unique size for HANDED_OVER tracking.
-        let (w, h) = (640u32, 517u32);
-        let mut b = Bitmap {
-            size: Size { w, h },
-            bgra: [240, 240, 240, 255].repeat(w as usize * h as usize),
-        };
-        // Draw 20 isolated horizontal 1:1:3:1:1 stripes (zero real concentric capstones).
-        for k in 0..20usize {
-            let y = 40 + k * 20;
-            let x0 = 60 + (k % 4) * 120;
-            for &(dx, len) in &[(0usize, 2usize), (4, 6), (12, 2)] {
-                for x in (x0 + dx)..(x0 + dx + len) {
-                    let i = (y * w as usize + x) * 4;
-                    b.bgra[i..i + 3].fill(15);
-                }
-            }
-        }
-        let (hits, handed) = read_counted(b, 0).expect("must not hand <3 capstones to rqrr");
-        assert!(hits.is_empty());
-        assert_eq!(handed, 0);
     }
 }

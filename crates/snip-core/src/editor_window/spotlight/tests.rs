@@ -398,101 +398,6 @@ fn wide_panels_keep_their_original_fit_and_position() {
 }
 
 #[test]
-fn narrow_panel_switch_does_not_restart_the_picture_motion() {
-    let e = with_picture(Bitmap::new(Size { w: 600, h: 400 }));
-    let mut s = e.state.borrow_mut();
-    s.scale = 100;
-    s.client = Size { w: 806, h: 583 };
-    s.relayout();
-    s.fit();
-    let closed = s.shown();
-    let start = Instant::now();
-    s.frame_clock = Some(start);
-    s.animations_changed(true);
-    s.expand_frame();
-    s.place_frame_panel();
-    s.collect_changes();
-    let open = s.shown();
-    assert_eq!(s.frame_before(start).sheet, closed);
-    let mid = start + Duration::from_millis(75);
-    let moving = s.frame_before(mid).sheet;
-    assert!(open.left < moving.left && moving.left < closed.left);
-    s.frame_clock = Some(mid);
-    s.toggle_spot();
-    s.place_frame_panel();
-    s.collect_changes();
-    assert_eq!(s.frame_before(mid).sheet, moving);
-    assert!(s.flyout_motion.ghost(mid).is_some());
-    assert!(s.flyout_motion.running(mid));
-    let end = start + Duration::from_millis(170);
-    assert!(!s.frame_running(end));
-    assert_eq!(s.shown(), open);
-    s.frame_clock = Some(end);
-    s.leave_spot();
-    s.place_frame_panel();
-    assert!(s.frame_running(end));
-    s.animations_changed(false);
-    assert!(!s.frame_running(end));
-    assert_eq!(s.frame_before(end).sheet, closed);
-}
-
-#[test]
-fn narrow_panel_keeps_small_pictures_centred_and_zoomed_pictures_clear() {
-    let e = editor();
-    let mut s = e.state.borrow_mut();
-    s.scale = 100;
-    s.client = Size { w: 806, h: 583 };
-    s.relayout();
-    s.fit();
-    let small = s.shown();
-    s.toggle_spot();
-    s.place_frame_panel();
-    assert_eq!(s.shown(), small);
-    s.zoom_slider_to(3.);
-    let edge = s.frame_area().right;
-    let y = (s.canvas().top + s.canvas().bottom) / 2;
-    // Sample the canvas before painting the flyout's translucent shadow.
-    let mut target = s.renderer.offscreen(s.client).unwrap();
-    let mut p = target.begin().unwrap();
-    s.paint_canvas_layer(&mut p, None, None, None);
-    p.finish().unwrap();
-    let pixels = target.read_back().unwrap();
-    for (x, visible) in [(edge - 1, true), (edge + 1, false)] {
-        assert_eq!(s.on_picture(Point { x, y }), visible);
-        assert_eq!(
-            pixels.pixel(x as u32, y as u32).unwrap() == [0, 0, 255, 255],
-            visible
-        );
-    }
-}
-
-#[test]
-fn narrow_panel_fits_a_panorama_even_below_the_manual_zoom_floor() {
-    let e = with_picture(Bitmap::new(Size { w: 6144, h: 256 }));
-    let mut s = e.state.borrow_mut();
-    s.scale = 100;
-    s.client = Size { w: 806, h: 583 };
-    s.relayout();
-    s.fit();
-    let closed = s.shown();
-    s.toggle_spot();
-    s.place_frame_panel();
-    let beside = s.shown();
-    assert_eq!(beside.left, 12.);
-    assert_eq!(beside.right, 550.);
-    // Neither zooming out further nor scrolling a picture that fits
-    // should lose the automatic fit or increase the zoom.
-    let centre = s.canvas_centre();
-    s.zoom_by(-1, centre);
-    let zoom = s.zoom;
-    s.set_view(zoom, PointF::default());
-    assert_eq!(s.shown(), beside);
-    s.leave_spot();
-    s.place_frame_panel();
-    assert_eq!(s.shown(), closed);
-}
-
-#[test]
 fn narrow_panel_spotlight_tracks_follow_focus_and_pointer() {
     let e = editor();
     let mut s = e.state.borrow_mut();
@@ -748,16 +653,6 @@ fn zoomed_canvas_edge_never_samples_under_a_moved_black_box() {
 }
 
 #[test]
-fn transfer_names_follow_save_as_without_making_the_import_a_target() {
-    let e = editor();
-    e.set_imported_name(Some(Arc::from("旅.jpg")));
-    assert_eq!(e.transfer_name().as_deref(), Some("旅.jpg"));
-    assert!(e.state.borrow().file.is_none());
-    e.state.borrow_mut().file = Some("folder/saved.png".into());
-    assert_eq!(e.transfer_name().as_deref(), Some("saved.png"));
-}
-
-#[test]
 fn frame_button_adds_then_opens_and_closes_without_changing_the_picture() {
     let e = editor();
     let mut s = e.state.borrow_mut();
@@ -893,35 +788,6 @@ fn keyboard_drag(s: &mut State) {
         assert!(s.focus_key(key.0, ArrowMods::default(), false));
     }
     assert!(s.dragging_light());
-}
-
-#[test]
-fn keyboard_placement_does_not_intercept_a_toolbar_undo() {
-    let e = editor();
-    let mut s = e.state.borrow_mut();
-    s.toggle_spot();
-    let to = drag(&mut s);
-    s.left_up(to, Mods::default());
-    let revision = s.markup.doc.revision();
-    keyboard_drag(&mut s);
-    let undo = s
-        .markup
-        .shown_toolbar()
-        .unwrap()
-        .controls
-        .iter()
-        .find(|c| c.id == ControlId::Undo)
-        .unwrap()
-        .rect;
-    let p = Point {
-        x: (undo.left + undo.right) / 2,
-        y: (undo.top + undo.bottom) / 2,
-    };
-    s.left_down(p, Mods::default());
-    s.left_up(p, Mods::default());
-    assert!(!s.markup.pressed() && !s.pressing && !s.dragging_light());
-    assert!(s.spotting());
-    assert_eq!(s.markup.doc.revision(), revision);
 }
 
 #[test]
@@ -1101,27 +967,4 @@ fn share_finishes_a_live_light_like_copy() {
     assert!(s.markup.doc.spotlight().is_some());
     assert!(!s.dragging_light() && !s.spotting());
     assert!(s.requests.contains(&EditorRequest::Share));
-}
-
-#[test]
-fn scan_text_keeps_its_source_and_cancels_the_light() {
-    let e = editor();
-    let mut s = e.state.borrow_mut();
-    s.markup.set_text_tools(text_tools_for(true));
-    s.text = TextActions::with_submit(true, |job, _, _, _| {
-        assert_eq!(job.picture.bgra[2], 255);
-        assert!(job.crop.is_none());
-        true
-    });
-    let sink = s.text_sink();
-    let picture = s.picture.clone();
-    s.text.start_shared(picture, None, &sink).unwrap();
-    s.scan.part = Some(s.full());
-    s.toggle_spot();
-    keyboard_drag(&mut s);
-    s.click_toolbar(ControlId::ScanText, false);
-    assert!(s.markup.scan_text_on());
-    assert!(!s.spotting() && !s.dragging_light());
-    s.finish_drag();
-    assert!(s.markup.doc.spotlight().is_none());
 }

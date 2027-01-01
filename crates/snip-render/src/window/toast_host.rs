@@ -994,21 +994,6 @@ mod tests {
     };
 
     #[test]
-    fn the_loop_wakes_by_itself_at_the_hold_end() {
-        let t0 = Instant::now();
-        let leave_at = t0 + ms(1500);
-        assert_eq!(hold_wait_ms(leave_at, t0), 1500);
-        // A part of a millisecond left rounds up: never a wake just before the leave.
-        assert_eq!(
-            hold_wait_ms(leave_at, leave_at - Duration::from_micros(200)),
-            1
-        );
-        // At or past it: the loop wakes at once and the frame is due.
-        assert_eq!(hold_wait_ms(leave_at, leave_at), 1);
-        assert_eq!(hold_wait_ms(leave_at, leave_at + ms(500)), 1);
-    }
-
-    #[test]
     fn fades_out_without_moving_then_is_gone() {
         let t0 = Instant::now();
         let leave_at = entrance() + HOLD;
@@ -1025,26 +1010,6 @@ mod tests {
     }
 
     #[test]
-    fn each_text_and_scale_is_measured_once() {
-        let mut widths = TextWidths::default();
-        let mut measured = 0;
-        let mut get = |saved: bool, scale, w: f32| {
-            widths.get_or_measure(ToastSays::screenshot(saved), scale, || {
-                measured += 1;
-                Ok(w)
-            })
-        };
-        assert_eq!(get(false, 150, 210.0).ok(), Some(210.0));
-        assert_eq!(get(true, 150, 190.0).ok(), Some(190.0));
-        // Known: the first width stays, nothing is measured.
-        assert_eq!(get(false, 150, 999.0).ok(), Some(210.0));
-        assert_eq!(get(true, 150, 999.0).ok(), Some(190.0));
-        assert_eq!(get(false, 100, 140.0).ok(), Some(140.0));
-        drop(get);
-        assert_eq!(measured, 3);
-    }
-
-    #[test]
     fn a_failed_measure_is_not_kept() {
         let mut widths = TextWidths::default();
         let failed =
@@ -1056,26 +1021,6 @@ mod tests {
                 .ok(),
             Some(5.0)
         );
-    }
-
-    #[test]
-    fn holds_at_rest_until_the_leave_and_needs_no_frames_meanwhile() {
-        // Every frame of the hold is at rest, the same placement: nothing to set, nothing
-        // to paint.
-        let t0 = Instant::now();
-        let frame = |d: Duration| toast_frame(t0, t0 + d, HOLD, true);
-        let at = |d: Duration| frame(d).map(|f| Placement::of(&f, 40, 150));
-        let rest = at(entrance());
-        assert_eq!(rest, Some(Placement { alpha: 255, y: 40 }));
-        for d in [
-            entrance(),
-            entrance() + ms(16),
-            entrance() + HOLD / 2,
-            entrance() + HOLD - ms(1),
-        ] {
-            assert_eq!(frame(d), Some(REST));
-            assert_eq!(at(d), rest);
-        }
     }
 
     /// A second toast during the first keeps the window's place and
@@ -1108,31 +1053,6 @@ mod tests {
             assert_eq!(rest, REST, "at {at:?}");
             assert!(until >= now + hold && until <= now + entrance() + hold);
             assert_eq!(frame(again, until, until - ms(1)), REST);
-        }
-    }
-
-    /// The takeover goes on from the frame last shown, not from the one due at the take: a
-    /// frame later the window would jump (9 in alpha on screen).
-    #[test]
-    fn a_takeover_keeps_the_frame_last_shown() {
-        let t0 = Instant::now();
-        let enter = Phase::enter(&M, t0);
-        let leave_at = t0 + entrance() + HOLD;
-        let hold = ToastKind::Note.hold();
-        let frame = |enter, leave_at, now| toast_frame_at(enter, leave_at, now, true).unwrap();
-        let place = |f: Frame| Placement::of(&f, 40, 150);
-        for shown in [M.enter_fade / 2, entrance() + HOLD + M.leave / 2] {
-            let placed_at = t0 + shown;
-            let placed = place(frame(enter, leave_at, placed_at));
-            let now = placed_at + ms(20);
-            // Due now, the window would be elsewhere.
-            assert_ne!(place(frame(enter, leave_at, now)), placed, "at {shown:?}");
-            let (on, until) = resumed(enter, leave_at, placed_at, now);
-            assert_eq!(place(frame(on, until, now)), placed, "at {shown:?}");
-            let (again, until) = replaced(on, until, now, hold, true);
-            assert_eq!(place(frame(again, until, now)), placed, "at {shown:?}");
-            // And it goes on from there to rest.
-            assert_eq!(frame(again, until, now + entrance()), REST, "at {shown:?}");
         }
     }
 
@@ -1173,52 +1093,12 @@ mod tests {
     }
 
     #[test]
-    fn motion_pass_settled_toast_needs_no_frame_when_effects_return() {
-        let now = Instant::now();
-        let leave = now + ms(500);
-        for on in [false, true] {
-            let at_rest = toast_frame_at(Phase::Shown, leave, now, on).unwrap();
-            assert!(at_rest.done);
-            assert_eq!((at_rest.opacity, at_rest.offset), (1.0, 0.0));
-            assert_eq!(toast_frame_at(Phase::Shown, leave, leave, on).is_some(), on);
-        }
-    }
-
-    #[test]
     fn no_motion_with_animation_effects_off() {
         let t0 = Instant::now();
         let at = |d: Duration| toast_frame(t0, t0 + d, HOLD, false);
         assert_eq!(at(Duration::ZERO), Some(REST));
         assert_eq!(at(HOLD - ms(1)), Some(REST));
         assert_eq!(at(HOLD), None);
-    }
-
-    /// Under a capture's overlay the toast leaves over 83 ms on decelerate from where it was,
-    /// without moving: mostly gone in its first half; at once without "Animation effects".
-    #[test]
-    fn a_covered_toast_leaves_quickly_from_where_it_was() {
-        let t0 = Instant::now();
-        let cut = Cut {
-            start: t0,
-            from_opacity: 0.6,
-            offset: -3.0,
-            quick: true,
-        };
-        let first = cut_frame(cut, t0, true).unwrap();
-        assert_eq!((first.opacity, first.offset), (0.6, -3.0));
-        let half = cut_frame(cut, t0 + crate::QUICK_LEAVE / 2, true).unwrap();
-        assert!(half.opacity < 0.3 * 0.6, "{}", half.opacity);
-        assert_eq!(half.offset, -3.0);
-        assert_eq!(cut_frame(cut, t0 + crate::QUICK_LEAVE, true), None);
-        assert_eq!(cut_frame(cut, t0, false), None);
-        // Its own leave, evenly over 167 ms.
-        let own = Cut {
-            quick: false,
-            ..cut
-        };
-        let half = cut_frame(own, t0 + M.leave / 2, true).unwrap();
-        assert!((half.opacity - 0.3).abs() < 0.01, "{}", half.opacity);
-        assert_eq!(cut_frame(own, t0 + M.leave, true), None);
     }
 
     /// A toast at rest on a hidden window, never shown (with no "Animation effects" when

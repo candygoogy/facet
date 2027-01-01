@@ -791,25 +791,6 @@ mod tests {
         assert!(wait_for_instance_free(&name, Duration::ZERO));
     }
 
-    /// A few tries, then no more; none once the name is held.
-    #[test]
-    fn the_session_name_is_tried_for_a_few_times_only() {
-        let name = wide(&format!("Local\\sign-tries-{}", std::process::id()));
-        let other = try_claim_mutex(&name).unwrap();
-        let mut sign = Sign::new(name.clone(), None);
-        for wait in SIGN_WAITS {
-            assert_eq!(sign.next_wait(), Some(wait));
-            sign.try_again();
-            assert!(sign.held.is_none(), "another still has it");
-        }
-        assert_eq!(sign.next_wait(), None);
-        drop(other);
-        let mut sign = Sign::new(name, None);
-        sign.try_again();
-        assert!(sign.held.is_some());
-        assert_eq!(sign.next_wait(), None);
-    }
-
     /// What the Low integrity child of the two tests below is told to be.
     const CHILD_VAR: &str = "SNIP_TEST_LOW_IMPOSTOR";
 

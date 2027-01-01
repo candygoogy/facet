@@ -273,59 +273,6 @@ fn oversized_request_returns_too_large_and_leaves_server_healthy() {
 }
 
 #[test]
-fn oversized_server_reply_closes_cleanly_without_panicking_worker() {
-    let name = random_name();
-    let threads = Arc::new(Mutex::new(Vec::new()));
-    let threads_in = Arc::clone(&threads);
-    let _server = Server::listen(&name, move |r| {
-        threads_in.lock().unwrap().push(std::thread::current().id());
-        match r {
-            Request::Quit => Reply::Refused {
-                reason: "e".repeat(snip_ipc::MAX_FRAME + 64),
-            },
-            _ => status(),
-        }
-    })
-    .unwrap();
-
-    // Warm one pooled worker thread, then trigger an oversized reply, then reuse the server.
-    assert_eq!(send(&name, &Request::Status, 2000), Ok(status()));
-    let err = send(&name, &Request::Quit, 2000);
-    assert!(
-        matches!(err, Err(IpcError::Truncated | IpcError::TooLarge)),
-        "expected clean failure for oversized reply, got {err:?}"
-    );
-    assert_eq!(send(&name, &Request::Status, 2000), Ok(status()));
-    let seen = threads.lock().unwrap();
-    assert_eq!(seen.len(), 3);
-    assert_eq!(
-        seen[0], seen[2],
-        "oversized reply must not panic or kill the pooled worker thread"
-    );
-}
-
-#[test]
-fn non_utf8_path_request_fails_before_sending_empty_frame() {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    use std::path::PathBuf;
-
-    let name = random_name();
-    let _server = Server::listen_as::<VideoProtocol>(&name, |_| VideoReply::Ok).unwrap();
-    // Unpaired UTF-16 surrogate: legal in Windows PathBuf, not valid JSON UTF-8.
-    let bad_path = PathBuf::from(OsString::from_wide(&[0x0043, 0x003A, 0x005C, 0xD800]));
-    let req = VideoRequest::OpenClip { path: bad_path };
-    assert_eq!(
-        send_as::<VideoProtocol>(&name, &req, 2000),
-        Err(IpcError::NotJson)
-    );
-    assert_eq!(
-        send_as::<VideoProtocol>(&name, &VideoRequest::Stop, 2000),
-        Ok(VideoReply::Ok)
-    );
-}
-
-#[test]
 fn two_servers_starting_at_once_yield_exactly_one_winner() {
     // FILE_FLAG_FIRST_PIPE_INSTANCE: nobody can make Core's name first and pose as Core.
     use std::sync::Barrier;

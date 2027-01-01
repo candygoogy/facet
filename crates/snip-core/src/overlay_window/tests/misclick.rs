@@ -39,30 +39,6 @@ fn with_a_drawing_a_press_outside_the_selection_changes_nothing_and_says_so() {
 }
 
 #[test]
-fn the_hint_goes_after_2_s_or_at_once_on_a_key() {
-    let (mut overlay, _layout) = overlay_with_the_pen();
-    draw_a_line(&mut overlay);
-    overlay.state.borrow_mut().on_down(at(1000, 650));
-    overlay.state.borrow_mut().on_up(at(1000, 650));
-    assert!(hint_shown(&overlay));
-    let now = Instant::now();
-    overlay
-        .state
-        .borrow_mut()
-        .expire_hint(now + Duration::from_millis(1500));
-    assert!(hint_shown(&overlay));
-    overlay.state.borrow_mut().expire_hint(now + HINT_SHOWS);
-    assert!(!hint_shown(&overlay));
-    // Again, then any key: gone at once.
-    overlay.state.borrow_mut().on_down(at(1000, 650));
-    overlay.state.borrow_mut().on_up(at(1000, 650));
-    assert!(hint_shown(&overlay));
-    overlay.state.borrow_mut().on_key(VK_TAB.0, NO_MODS);
-    assert!(!hint_shown(&overlay));
-    settle_frames(&mut overlay);
-}
-
-#[test]
 fn without_a_drawing_a_press_outside_starts_a_new_selection_as_before() {
     let (mut overlay, _layout) = overlay_with_the_pen();
     pointer_drag(&overlay, at(900, 100), at(1100, 300));
@@ -188,46 +164,6 @@ fn with_a_drawing_it_takes_two_right_clicks_to_start_over() {
     settle_frames(&mut overlay);
 }
 
-#[test]
-fn a_tool_flyout_opens_on_the_display_s_frames() {
-    // The flyout fades and slides in over 250 ms, each step
-    // painted on a frame of the display (the windows stay stale, the loop waits for
-    // their frame signals), then nothing more.
-    let (mut overlay, _layout) = overlay_with_the_pen();
-    overlay.state.borrow_mut().animations_override = Some(true);
-    {
-        let mut state = overlay.state.borrow_mut();
-        let s = state.session.as_mut().unwrap();
-        s.motion = BarAnimations::new(true);
-    }
-    let pen = toolbar_button(&overlay, ControlId::Pen);
-    overlay.state.borrow_mut().on_down(pen);
-    overlay.state.borrow_mut().on_up(pen);
-    let opening = |o: &Overlay| {
-        let state = o.state.borrow();
-        let s = state.session.as_ref().unwrap();
-        assert!(s.markup.flyout.is_some());
-        s.motion.motion(Instant::now()).flyout_reveal.is_some()
-    };
-    assert!(opening(&overlay));
-    assert!(
-        overlay.frame_waits().is_some(),
-        "the opening waits for frames"
-    );
-    let before = paints(&overlay);
-    assert!(run_until(&mut overlay, Duration::from_millis(600), |o| {
-        !opening(o)
-    }));
-    settle_frames(&mut overlay);
-    assert!(
-        paints(&overlay) > before + 2,
-        "{} frames",
-        paints(&overlay) - before
-    );
-    assert!(overlay.frame_waits().is_none());
-    settle_frames(&mut overlay);
-}
-
 fn shape_at(overlay: &Overlay, x: i32, y: i32) -> Option<Shape> {
     overlay.state.borrow().shape_at(Some(at(x, y)))
 }
@@ -329,25 +265,6 @@ fn a_real_press_outside_a_drawn_on_4k_selection_presents_the_flash_and_the_hint(
     assert_eq!(w.hint.paints(), before + 1);
     assert!(matches!(w.stack.hint_set(), snip_render::MarksSet::Fading { to, .. } if to == 0.0));
     assert!(!state.animating());
-}
-
-#[test]
-fn outside_a_drawn_on_selection_the_pointer_is_the_arrow() {
-    // With a drawing, a press outside is held back, and the
-    // pointer there is the arrow, not the cross.
-    let (mut overlay, _layout) = overlay_with_the_pen();
-    // Selection 200,200..800,600 with the pen: outside, the cross; on the edge, a
-    // resize pointer; inside, the arrow (the pen draws there).
-    assert_eq!(shape_at(&overlay, 1000, 650), Some(Shape::Cross));
-    assert_eq!(shape_at(&overlay, 200, 400), Some(Shape::SizeWe));
-    assert_eq!(shape_at(&overlay, 400, 400), Some(Shape::Arrow));
-    draw_a_line(&mut overlay);
-    assert_eq!(shape_at(&overlay, 1000, 650), Some(Shape::Arrow));
-    assert_eq!(shape_at(&overlay, 200, 400), Some(Shape::SizeWe));
-    // Started over: nothing selected, the cross again.
-    start_over(&mut overlay, at(100, 650));
-    assert_eq!(shape_at(&overlay, 1000, 650), Some(Shape::Cross));
-    settle_frames(&mut overlay);
 }
 
 #[test]

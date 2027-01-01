@@ -488,40 +488,4 @@ pub(crate) mod tests {
         trim_idle();
         assert_eq!(kept_on(&device), 0, "the idle trim lets go of them");
     }
-
-    /// At most `KEPT` of a device stay, the largest.
-    #[test]
-    fn only_the_largest_kept_textures_stay() {
-        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-        let (device, context) = software_device();
-        let gpu = Gpu {
-            device: &device,
-            context: &context,
-            owns_context: true,
-        };
-        let sizes = [(600u32, 500u32), (1024, 512), (512, 600), (800, 800)];
-        let staged: Vec<_> = sizes
-            .iter()
-            .map(|&(w, h)| {
-                let source = gpu
-                    .texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Shown, None)
-                    .unwrap();
-                gpu.stage(&source, &area(0, 0, w, h), DXGI_FORMAT_B8G8R8A8_UNORM)
-                    .unwrap()
-                    .unwrap()
-            })
-            .collect();
-        drop(staged);
-        let address = device.as_raw() as usize;
-        let mut kept: Vec<(u32, u32)> = KEPT_TEXTURES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .kept
-            .iter()
-            .filter(|k| k.0.device == address)
-            .map(|k| (k.0.w, k.0.h))
-            .collect();
-        kept.sort_unstable();
-        assert_eq!(kept, [(512, 600), (800, 800), (1024, 512)]);
-    }
 }

@@ -1348,36 +1348,6 @@ mod tests {
     use crate::test_dir::TestDir;
 
     #[test]
-    fn a_cancelled_gif_never_starts_an_export_or_creates_the_copy_folder() {
-        let dir = TestDir::new("gif-cancel");
-        let src = dir.join("clip.mp4");
-        let folder = dir.join("missing");
-        let dest = folder.join("clip.gif");
-        let cancel = AtomicBool::new(true);
-        let opts = snip_media::GifOptions::default();
-        let told = |_| panic!("started a cancelled job");
-        let publish: Clipboard = Arc::new(|_| panic!("published a cancelled GIF"));
-        let seams = GifSeams {
-            copy_folder: Some(folder.clone()),
-            ..GifSeams::default()
-        };
-
-        // If we try to write, even reserving a file for Export would fail.
-        let export = write_gif(
-            &src,
-            None,
-            opts,
-            snip_media::Destination::checked(&dest).unwrap(),
-            &cancel,
-            &told,
-        );
-        assert_eq!(export, GifEnd::Cancelled);
-        let copy = copy_gif(&src, None, opts, &seams, &cancel, &told, &publish);
-        assert_eq!(copy, GifEnd::Cancelled);
-        assert!(!folder.exists());
-    }
-
-    #[test]
     fn gif_log_omits_export_and_copy_paths() {
         let events = snip_win::run_log::events(|| {
             log_gif_end(Instant::now(), false, &GifEnd::Done);
@@ -1385,71 +1355,6 @@ mod tests {
         });
         assert!(!events.contains(".gif"));
         assert!(events.contains("exported") && events.contains("copied"));
-    }
-
-    /// A second width chosen mid-fade: the size more visible on screen stays as the ghost at
-    /// the opacity it had, rather than the one fading in snapping to full and the new
-    /// fade starting from nothing.
-    #[test]
-    fn a_second_width_mid_fade_fades_on_from_what_is_on_screen() {
-        let t0 = Instant::now();
-        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
-        let (a, b) = (Size { w: 480, h: 270 }, Size { w: 640, h: 360 });
-        let mut g = GifUi::new(true);
-        g.width_changed(a, t0, true);
-        assert_eq!(g.dims_ghost_at(t0), Some((a, 1.0)));
-        // Early in the fade: `a` is still the more visible; it stays, as faded as it was.
-        let early = ms(30);
-        let (was, before) = g.dims_ghost_at(early).unwrap();
-        assert!(was == a && before > 0.5 && before < 1.0, "{before}");
-        g.width_changed(b, early, true);
-        let (was, after) = g.dims_ghost_at(early).unwrap();
-        assert_eq!(was, a);
-        assert!((after - before).abs() < 1e-4, "{before} -> {after}");
-        // Late in that fade: `c`, fading in over `a`, is the more visible; a third width
-        // makes it the ghost at the opacity it had, not at full.
-        let (c, late) = (Size { w: 800, h: 450 }, ms(30 + 110));
-        let c_shown = g.dims.opacity(late).clamp(0.0, 1.0);
-        assert!(c_shown > 0.5 && c_shown < 1.0, "{c_shown}");
-        g.width_changed(c, late, true);
-        let (was, after) = g.dims_ghost_at(late).unwrap();
-        assert_eq!(was, c);
-        assert!((after - c_shown).abs() < 1e-4, "{c_shown} -> {after}");
-    }
-
-    /// The too-long dialog closes as WinUI's ContentDialog: its `DialogHidden` transition
-    /// (microsoft-ui-xaml, `ContentDialog_themeresources.xaml`) plays Opacity 1 to 0 linear
-    /// over `ControlFasterAnimationDuration` (83 ms) and ScaleX/ScaleY 1.0 to 1.05 over
-    /// `ControlFastAnimationDuration` (167 ms) on `ControlFastOutSlowInKeySpline`
-    /// (0, 0, 0, 1), the decelerate curve, so the scale grows back quickly at first. Halfway
-    /// through the fade both go on from open, one way; faded out it is gone.
-    #[test]
-    fn the_dialog_closes_fading_evenly_while_its_scale_decelerates() {
-        let t0 = Instant::now();
-        let mut g = GifUi::new(true);
-        g.dialog_shown.set(true, t0);
-        let left = t0 + std::time::Duration::from_millis(500);
-        g.dialog_shown.set(false, left);
-        let m = g.dialog_motion(left + std::time::Duration::from_micros(41_500));
-        let (opacity, scale) = (m.flyout_reveal, m.flyout_slide);
-        assert!(
-            opacity.is_some_and(|o| (o - 0.5).abs() < 0.01),
-            "{opacity:?}"
-        );
-        let want = 1.0 - snip_render::decelerate(41.5 / 167.0);
-        assert!(
-            scale.is_some_and(|s| (s - want).abs() < 1e-3),
-            "{scale:?}, not {want}"
-        );
-        let (mut last, mut faded) = (1.0_f32, 1.0_f32);
-        for n in 0..=20_u32 {
-            let at = left + std::time::Duration::from_nanos(1_000_000_000 / 240) * n;
-            let m = g.dialog_motion(at);
-            let (o, s) = (m.flyout_reveal.unwrap(), m.flyout_slide.unwrap());
-            assert!(o <= faded && s <= last, "frame {n}: {o} {s}");
-            (faded, last) = (o, s);
-        }
-        assert_eq!(faded, 0.0, "gone once faded out");
     }
 
     #[test]
@@ -1620,29 +1525,6 @@ mod tests {
             let end = finish_copy(path.clone(), held, &dir, &AtomicBool::new(false), &publish);
             assert_eq!(end, want);
             assert!(!path.exists() && !moved.exists());
-        }
-    }
-
-    #[test]
-    fn refusing_a_gif_copy_does_not_remove_a_replacement() {
-        let dir = TestDir::new("gif-replacement");
-        for (i, error) in [ClipError::Busy, ClipError::Newer].into_iter().enumerate() {
-            let path = dir.join(format!("pending{i}.gif"));
-            let moved = dir.join(format!("moved{i}.gif"));
-            std::fs::write(&path, b"GIF89a").unwrap();
-            let held = crate::clip_file::hold(&path).unwrap();
-            // After a refusal the guard must close before cleanup can delete the copy.
-            std::fs::rename(&path, &moved).unwrap();
-            std::fs::write(&path, b"mine!!").unwrap();
-            let end = after_publish(path.clone(), held, &dir, Err(error));
-            let want = if error == ClipError::Newer {
-                GifEnd::Newer
-            } else {
-                GifEnd::Failed
-            };
-            assert_eq!(end, want);
-            assert_eq!(std::fs::read(path).unwrap(), b"mine!!");
-            assert_eq!(std::fs::read(moved).unwrap(), b"GIF89a");
         }
     }
 

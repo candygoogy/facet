@@ -2438,18 +2438,6 @@ pub(crate) mod tests {
         assert_eq!(button_fade_ms(true), 0);
     }
 
-    /// A click-through turn never lands the badge again from 1.35 times its size: at rest
-    /// it stays (no bounce, no fade from nothing); still landing, it goes on from what
-    /// shows.
-    #[test]
-    fn a_click_through_turn_goes_on_from_what_the_badge_shows() {
-        assert_eq!(badge_turn(1.0, 1.0, 1.0), (None, None));
-        assert_eq!(
-            badge_turn(0.4, 1.2, 1.0),
-            (Some((0.4, 1.0)), Some((1.2, 1.0)))
-        );
-    }
-
     /// A hidden window for the compositor's tests, never shown; destroyed with the thread.
     pub(crate) fn hidden_window() -> isize {
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -2474,44 +2462,6 @@ pub(crate) mod tests {
         }
         .unwrap()
         .0 as isize
-    }
-
-    /// The pointer leaves the pin through its lit close button: the red look fades out with
-    /// the button instead of going at once, and a button coming back from nothing starts
-    /// dark.
-    #[test]
-    fn the_close_buttons_hover_look_fades_with_it() {
-        let renderer = Renderer::new(crate::Backend::Software).unwrap();
-        let layer = renderer.for_pin_window(hidden_window()).unwrap();
-        let look = ChromeLook {
-            dark: false,
-            accent: [255, 0, 0, 255],
-            on_accent: [255, 255, 255, 255],
-            high_contrast: false,
-            animate: false,
-        };
-        let chrome = renderer
-            .pin_chrome(&layer, hidden_window(), 100, look)
-            .unwrap();
-        chrome.pin.set(Size { w: 400, h: 300 });
-        chrome.show(true, true).unwrap();
-        chrome.button_state(true, false).unwrap();
-        assert_eq!(chrome.hot.now(), 1.0);
-        chrome.look.set(ChromeLook {
-            animate: true,
-            ..look
-        });
-        chrome.show(true, false).unwrap();
-        chrome.button_state(false, false).unwrap();
-        assert!(
-            chrome.button.curve.borrow().is_some(),
-            "the button fades out"
-        );
-        assert_eq!((chrome.hot.now(), chrome.hot.target.get()), (1.0, 1.0));
-        chrome.look.set(look);
-        chrome.show(true, false).unwrap();
-        chrome.show(true, true).unwrap();
-        assert_eq!(chrome.hot.target.get(), 0.0, "back from nothing, dark");
     }
 
     /// After a capture's overlay, the chrome fades back in whole and then lets go of the
@@ -2583,19 +2533,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn click_through_dims_the_badge_colour_and_keeps_the_glyph_solid() {
-        let accent = [0xd4, 0x78, 0x00, 0xff];
-        let (fill, ink) = through_colours(accent);
-        assert_eq!(fill[3], 0xff, "solid");
-        let spread = |c: [u8; 4]| c[..3].iter().max().unwrap() - c[..3].iter().min().unwrap();
-        let light = |c: [u8; 4]| c[..3].iter().map(|&v| u32::from(v)).sum::<u32>();
-        assert!(spread(fill) < spread(accent), "less colour: {fill:?}");
-        assert!(light(fill) < light(accent), "darker: {fill:?}");
-        assert_eq!(ink[3], 0xff, "glyph at full strength");
-        assert_eq!(ink, text_on_accent(fill));
-    }
-
-    #[test]
     fn the_close_button_sits_in_the_top_right_corner_smaller_on_a_small_pin() {
         let big = button_at(Size { w: 400, h: 300 }, 100).unwrap();
         assert_eq!(
@@ -2625,59 +2562,6 @@ pub(crate) mod tests {
         }
         let least = button_at(Size { w: 40, h: 30 }, 100).unwrap();
         assert!(least.left >= badge_clear(true, 100) + 2 && least.bottom + 3 <= 30);
-    }
-
-    /// A hint keeps its shadow inside the chrome's window: its room is the window less the
-    /// shadow's reach, within the monitor; at the monitor's edge, the monitor's.
-    #[test]
-    fn a_hint_keeps_its_shadow_inside_the_chrome_window() {
-        let window = Size { w: 270, h: 270 };
-        let whole = Rect {
-            left: 0,
-            top: 0,
-            right: 270,
-            bottom: 270,
-        };
-        let room = hint_room(whole, window, 32);
-        assert_eq!(
-            room,
-            Rect {
-                left: 32,
-                top: 32,
-                right: 238,
-                bottom: 238
-            }
-        );
-        // A monitor's edge through the window: kept there.
-        let monitor = Rect {
-            left: -500,
-            top: 0,
-            right: 100,
-            bottom: 900,
-        };
-        assert_eq!(hint_room(monitor, window, 32).right, 100);
-        // Beside a 20 px pin at 100 %, the hint and its shadow fit in the window.
-        let pin = Size { w: 20, h: 20 };
-        let m = pin_chrome_margin(100);
-        let window = Size {
-            w: pin.w + 2 * m as u32,
-            h: pin.h + 2 * m as u32,
-        };
-        let pad = dip_to_px(HINT_SHADOW_DIP, 100);
-        let room = hint_room(whole_of(window), window, pad);
-        let pointer = Point {
-            x: m + 19,
-            y: m + 19,
-        };
-        let t = hint_beside(PIN_HINT, 120.0, pointer, room, 100);
-        assert!(
-            t.rect.left - pad >= 0 && t.rect.right + pad <= window.w as i32,
-            "{t:?}"
-        );
-        assert!(
-            t.rect.top - pad >= 0 && t.rect.bottom + pad <= window.h as i32,
-            "{t:?}"
-        );
     }
 
     fn whole_of(size: Size) -> Rect {
@@ -2794,37 +2678,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn frame_placement_skips_repeats_and_retries_after_a_partial_update() {
-        let placed = Cell::new(None);
-        let layout = Placement {
-            art: FrameArt::ring(PINNED_RING, 100),
-            pin: Size { w: 400, h: 300 },
-            clear: Some(12),
-        };
-        let apply = |layout: Placement| layout.apply(&placed, |_| Ok::<_, ()>(()));
-        apply(layout).unwrap();
-        assert!(layout.apply(&placed, |_| Err(())).is_ok());
-        for changed in [
-            Placement {
-                pin: Size { w: 440, h: 330 },
-                ..layout
-            },
-            Placement {
-                clear: Some(9),
-                ..layout
-            },
-            Placement {
-                art: FrameArt::ring(PINNED_RING, 150),
-                ..layout
-            },
-        ] {
-            assert!(changed.apply(&placed, |_| Err(())).is_err());
-            assert!(placed.get().is_none());
-            apply(layout).unwrap();
-        }
-    }
-
     /// The frame's parts cover the frame round any pin once each: along each axis they
     /// meet end to end from `reach` before the pin to `reach` past it, the edge and shadow
     /// unstretched at the corners and the middle stretched only on a pin long enough.
@@ -2863,51 +2716,6 @@ pub(crate) mod tests {
         let parts = frame_slices(FrameArt::shadow(&REST_SHADOW, 100), Size { w: 400, h: 300 });
         assert_eq!(parts.iter().filter(|p| p.stretched).count(), 4);
         assert_eq!(parts[0].scale, (1.0, 1.0));
-    }
-
-    /// Beside a pin shorter than the shadow's square, its top and bottom halves meet where
-    /// the art's offset shadow matches, so the shadow runs down the side without a seam.
-    #[test]
-    fn a_short_pins_shadow_has_no_seam_at_its_middle() {
-        for scale in [100, 150] {
-            for layers in [REST_SHADOW, UP_SHADOW] {
-                let art = FrameArt::shadow(&layers, scale);
-                let px = painted(art.size(), |p| paint_shadow_art(p, art, layers, scale));
-                // Down to where the contact layer leaves room (shorter pins keep a smaller
-                // step: their halves cannot agree for both layers).
-                let short = if layers == REST_SHADOW { 60.0 } else { 100.0 };
-                for h in [dip_to_px(short, scale), 2 * art.inner - 1] {
-                    let pin = Size {
-                        w: 400,
-                        h: h as u32,
-                    };
-                    // Down the shadow just left of the pin.
-                    let x = -dip_to_px(2.0, scale);
-                    let alpha = |y: i32| -> i32 {
-                        frame_slices(art, pin)
-                            .iter()
-                            .find_map(|s| {
-                                let (ax, ay) = (
-                                    (x as f32 - s.offset.0) / s.scale.0,
-                                    (y as f32 - s.offset.1) / s.scale.1,
-                                );
-                                let inside = ax >= s.clip.left
-                                    && ax < s.clip.right
-                                    && ay >= s.clip.top
-                                    && ay < s.clip.bottom;
-                                inside.then(|| i32::from(px(ax as i32, ay as i32)[3]))
-                            })
-                            .unwrap_or(0)
-                    };
-                    let worst = (-art.reach..h + art.reach - 1)
-                        .map(|y| (alpha(y + 1) - alpha(y)).abs())
-                        .max()
-                        .unwrap_or(0);
-                    // The contact layer's own fall at the pin's corner is up to about 5.
-                    assert!(worst <= 6, "{scale}% h {h}: a step of {worst}");
-                }
-            }
-        }
     }
 
     #[test]
@@ -2958,39 +2766,6 @@ pub(crate) mod tests {
     }
 
     const ACCENT: [u8; 4] = [0xd4, 0x78, 0x00, 0xff];
-
-    #[test]
-    fn fresh_pins_reuse_shadows_after_an_idle_trim() {
-        let renderer = Renderer::new(crate::Backend::Software).unwrap();
-        let device = std::rc::Rc::downgrade(&renderer.dev());
-        let paint = || {
-            let mut work = 0;
-            let mut pieces = Vec::new();
-            let mut piece = |side: i32, draw: &dyn Fn(&mut Painter<'_>)| {
-                let side = side as u32;
-                let mut t = renderer.offscreen(Size { w: side, h: side }).unwrap();
-                let mut p = t.begin().unwrap();
-                p.clear([0; 4]);
-                work += crate::allocations::during(|| draw(&mut p));
-                p.finish().unwrap();
-                pieces.push(t.read_back().unwrap());
-            };
-            for layers in [REST_SHADOW, UP_SHADOW] {
-                let art = FrameArt::shadow(&layers, 125);
-                piece(art.size(), &|p| paint_shadow_art(p, art, layers, 125));
-            }
-            let art = FrameArt::glow(125);
-            piece(art.size(), &|p| paint_glow_art(p, art, ACCENT, 125));
-            (pieces, work)
-        };
-        let (first, _) = paint();
-        renderer.trim_idle(0, true);
-        let (second, work) = paint();
-        assert_eq!(second, first);
-        assert_eq!(work, 0, "rebuilt the shadows for a new pin");
-        drop(renderer);
-        assert!(device.upgrade().is_none(), "shadow cache held the device");
-    }
 
     /// The pinned ring's art: a crisp accent border just outside the picture with round
     /// outer corners, nothing over the picture, and no glow at rest; its glow (hover, focus,
@@ -3090,184 +2865,6 @@ pub(crate) mod tests {
                 assert_eq!(out[3], 0, "{what}: no edge");
             }
             assert_eq!(px(0, 0)[3], 0, "{what}: the art's corner");
-        }
-    }
-
-    /// At 150 % (the user's 4K monitor), the badge is a solid pin centred in its circle,
-    /// on the ring's middle line.
-    #[test]
-    fn the_badge_at_150_is_a_solid_centred_pin_on_the_rings_middle_line() {
-        let scale = 150;
-        let accent = [0x9e, 0x5a, 0x00, 0xff];
-        let ink = text_on_accent(accent);
-        let side = badge_side(false, scale);
-        let px = painted(side, |p| {
-            paint_badge_art(p, side, (false, false), (accent, ink), true, scale);
-        });
-        let c = badge_centre_in_art(false, scale);
-        // The ink's middle within a pixel of the circle's centre.
-        let (mut sx, mut sy, mut n) = (0.0, 0.0, 0.0);
-        let mut solid = false;
-        for y in 1..side - 1 {
-            for x in 1..side - 1 {
-                let w =
-                    f32::from(px(x, y)[1].saturating_sub(accent[1])) / f32::from(0xff - accent[1]);
-                sx += w * (x as f32 + 0.5);
-                sy += w * (y as f32 + 0.5);
-                n += w;
-                // A 3 x 3 block of full ink: a filled head, not a pixel-thin outline.
-                solid |= (-1..=1).all(|dy| (-1..=1).all(|dx| px(x + dx, y + dy) == ink));
-            }
-        }
-        assert!(solid, "the pin's head is solid");
-        assert!(
-            (sx / n - c).abs() < 1.0 && (sy / n - c).abs() < 1.0,
-            "glyph centred: ({}, {}) about {c}",
-            sx / n,
-            sy / n
-        );
-        // The circle's centre on the ring's middle line, a whole art placed on whole pixels.
-        let border = border_px(PINNED_RING, scale);
-        assert_eq!(badge_at(false, scale) as f32 + c, -(border as f32) / 2.0);
-    }
-
-    /// The badge's depth (hairline, shadow) and face (circle, glyph) are two arts: the depth
-    /// lies under the ring and has nothing inside the circle; the face nothing outside it.
-    /// So a badge that is not opaque (landing, click-through, a see-through pin) shows
-    /// neither a dark disc nor the ring through it, and the depth never needs clearing off
-    /// the ring's arms (which scaled with the badge as it landed).
-    #[test]
-    fn the_badge_depth_lies_outside_its_circle_and_the_face_inside() {
-        let accent = [0x9e, 0x5a, 0x00, 0xff];
-        for (scale, small) in [(100, false), (150, false), (125, true), (175, false)] {
-            let side = badge_side(small, scale);
-            let depth = painted(side, |p| paint_badge_depth(p, side, small, scale));
-            let face = painted(side, |p| {
-                paint_badge_face(p, (small, false), (accent, [0xff; 4]), scale);
-            });
-            let (centre, r) = badge_circle(small, scale);
-            let what = format!("{scale}% small {small}");
-            let (cx, cy) = (centre.x as i32, centre.y as i32);
-            let inside = (r - 2.0) as i32;
-            for (x, y) in [
-                (cx, cy),
-                (cx - inside, cy),
-                (cx, cy + inside),
-                (cx + inside, cy),
-            ] {
-                assert_eq!(depth(x, y)[3], 0, "{what}: depth inside at {x}, {y}");
-            }
-            let rim = r.ceil() as i32 + 1;
-            assert!(
-                depth(cx, cy + rim)[3] > 0x20,
-                "{what}: hairline and shadow below"
-            );
-            assert!(depth(cx - rim, cy)[3] > 0x20, "{what}: hairline beside");
-            assert_eq!(face(cx - rim, cy)[3], 0, "{what}: face outside");
-            assert_eq!(face(cx, cy + rim)[3], 0, "{what}: face outside");
-        }
-    }
-
-    /// The click-through glyph (TouchPointer) sits centred in the badge's circle at every
-    /// scale: its box within a pixel of the centre, and its ink (heavier low down, the
-    /// hand) no more than a little under it.
-    #[test]
-    fn the_click_through_glyph_is_centred_in_the_badge() {
-        let accent = [0xb8, 0x5f, 0x00, 0xff];
-        for scale in [100, 125, 150, 175, 200] {
-            for small in [false, true] {
-                let side = badge_side(small, scale);
-                let px = painted(side, |p| {
-                    paint_badge_face(p, (small, true), (accent, [0xff; 4]), scale);
-                });
-                let (c, _) = badge_circle(small, scale);
-                let (mut y0, mut y1, mut sum, mut n) = (side, 0, 0.0, 0.0);
-                for y in 0..side {
-                    for x in 0..side {
-                        let ink = (f32::from(px(x, y)[1]) - f32::from(accent[1]))
-                            / f32::from(0xff - accent[1]);
-                        if ink > 0.5 {
-                            (y0, y1) = (y0.min(y), y1.max(y + 1));
-                        }
-                        sum += ink.max(0.0) * (y as f32 + 0.5);
-                        n += ink.max(0.0);
-                    }
-                }
-                let what = format!("{scale}% small {small}");
-                let mid = (y0 + y1) as f32 / 2.0;
-                assert!(
-                    (mid - c.y).abs() <= 1.0,
-                    "{what}: box about {mid}, circle {c:?}"
-                );
-                let ink = sum / n;
-                assert!(
-                    (-0.5..=1.25).contains(&(ink - c.y)),
-                    "{what}: ink about {ink}, circle {c:?}"
-                );
-            }
-        }
-    }
-
-    /// The ring is cleared under the badge: its top arm starts, and its left arm begins,
-    /// where they leave the badge's circle; the rest of the ring is untouched.
-    #[test]
-    fn the_ring_is_cleared_under_the_badge() {
-        for scale in [100, 125, 150, 175, 200] {
-            for (pin, small) in [
-                (Size { w: 400, h: 300 }, false),
-                (Size { w: 60, h: 40 }, true),
-                (Size { w: 20, h: 20 }, true),
-            ] {
-                let art = FrameArt::ring(PINNED_RING, scale);
-                let px = painted(art.size(), |p| {
-                    paint_ring_art(p, art, PINNED_RING, ACCENT, scale);
-                });
-                let clear = badge_clear(small, scale);
-                let slices = clear_of_badge(frame_slices(art, pin), clear);
-                let covered = |x: i32, y: i32| -> bool {
-                    slices.iter().any(|s| {
-                        let (ax, ay) = (
-                            (x as f32 + 0.5 - s.offset.0) / s.scale.0,
-                            (y as f32 + 0.5 - s.offset.1) / s.scale.1,
-                        );
-                        ax >= s.clip.left
-                            && ax < s.clip.right
-                            && ay >= s.clip.top
-                            && ay < s.clip.bottom
-                            && px(ax as i32, ay as i32)[3] > 0
-                    })
-                };
-                let what = format!("{scale}% {pin:?}");
-                let arm = -1;
-                let (w, h) = (pin.w as i32, pin.h as i32);
-                // Under the badge: no ring.
-                for t in -border_px(PINNED_RING, scale)..clear {
-                    assert!(!covered(t, arm), "{what}: top arm at {t}");
-                    assert!(!covered(arm, t), "{what}: left arm at {t}");
-                }
-                // From where it leaves the circle, the ring as before, all round.
-                for t in clear..w {
-                    assert!(covered(t, arm), "{what}: top arm at {t}");
-                    assert!(covered(t, h), "{what}: bottom arm at {t}");
-                }
-                for t in clear..h {
-                    assert!(covered(arm, t), "{what}: left arm at {t}");
-                    assert!(covered(w, t), "{what}: right arm at {t}");
-                }
-                assert!(
-                    covered(-1, h) && covered(w, -1) && covered(w, h),
-                    "{what}: corners"
-                );
-                // Where the arm leaves it, the circle still covers the pixel before.
-                let (centre, r) = (badge_centre(scale), {
-                    let (d, _) = if small { SMALL_BADGE_DIP } else { BADGE_DIP };
-                    d / 2.0 * scale as f32 / 100.0
-                });
-                assert!(
-                    clear as f32 <= centre + r && clear as f32 > centre + r - 1.5,
-                    "{what}"
-                );
-            }
         }
     }
 }

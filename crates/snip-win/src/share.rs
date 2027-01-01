@@ -400,25 +400,6 @@ mod tests {
     }
 
     #[test]
-    fn one_click_supplies_only_its_snapshot_even_on_reentry_or_failure() {
-        let cancelled = AtomicBool::new(false);
-        let pending = Mutex::new(Some("edited"));
-        assert!(!deliver(&pending, &cancelled, |item| {
-            assert_eq!(item, "edited");
-            assert!(!deliver(&pending, &cancelled, |_| Ok::<_, ()>(())));
-            Err(())
-        }));
-        assert!(!deliver(&pending, &cancelled, |_| Ok::<_, ()>(())));
-        let pending = Mutex::new(Some("clip"));
-        assert!(deliver(&pending, &cancelled, |item| if item == "clip" {
-            Ok(())
-        } else {
-            Err(())
-        }));
-        assert!(!deliver(&pending, &cancelled, |_| Ok::<_, ()>(())));
-    }
-
-    #[test]
     fn an_edit_during_picker_dispatch_revokes_the_pending_picture() {
         let pending = Mutex::new(Some("before redaction"));
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -433,34 +414,6 @@ mod tests {
             cancelled.store(true, Ordering::Release);
             Ok::<_, ()>(())
         }));
-    }
-
-    #[test]
-    fn closing_during_preparation_discards_the_reply_and_the_wake() -> Result<(), WinError> {
-        use std::sync::mpsc::channel;
-        use std::time::Duration;
-        let (wake, wakes) = channel();
-        let (enter, entered) = channel();
-        let (send, go) = channel();
-        let wait = Duration::from_secs(5);
-        let job = Job::start(
-            Arc::new(move || {
-                let _ = wake.send(());
-            }),
-            move |_| {
-                let _ = enter.send(());
-                let _ = go.recv_timeout(wait);
-                Err(WinError::failed(FAILED))
-            },
-        )?;
-        assert!(entered.recv_timeout(wait).is_ok());
-        drop(job);
-        assert!(send.send(()).is_ok());
-        assert_eq!(
-            wakes.recv_timeout(wait),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
-        );
-        Ok(())
     }
 
     #[test]

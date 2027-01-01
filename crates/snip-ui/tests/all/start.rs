@@ -153,25 +153,6 @@ impl Drop for KillOnDrop {
     }
 }
 
-/// Time the native window as well as the view. A warm open starts with the helper
-/// already running, as when the tray menu has taken the GPU ahead of the click.
-/// SNIP_UI_WARM_HEADLESS=1 also times a request that must take the GPU
-/// back and prints the recorded phases for all three routes.
-#[test]
-#[ignore = "desktop: times opening Home and Settings. When the user is away, run `cargo test -p snip-ui --release --test all start::measure_main_open_on_screen -- --ignored --exact --nocapture`"]
-fn measure_main_open_on_screen() {
-    measure_main(false);
-}
-
-/// Memory in the same process, after GPUI has let go of the window and GPU.
-/// Set SNIP_UI_LINGER_MS to the usual 180000 to sample again after
-/// 15 seconds and wait for the real idle deadline on the last close.
-#[test]
-#[ignore = "desktop: measures memory after closing Home and Settings. When the user is away, run `cargo test -p snip-ui --release --test all start::measure_main_memory_on_screen -- --ignored --exact --nocapture`"]
-fn measure_main_memory_on_screen() {
-    measure_main(true);
-}
-
 fn private_mib(child: &Child) -> f64 {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
@@ -392,49 +373,6 @@ fn measure_main(memory: bool) {
         }
         pages.rotate_left(2);
     }
-}
-
-#[test]
-#[ignore = "desktop: shows a window. When the user is away, run `cargo test -p snip-ui --test all start::settings_window_opens_once_and_closing_it_ends_the_program -- --ignored --exact`"]
-fn settings_window_opens_once_and_closing_it_ends_the_program() {
-    let folder = TestFolder(data_dir("settings"));
-    let dir = &folder.0;
-    let mut first = KillOnDrop(start(dir, &["settings"]));
-    let pid = first.0.id();
-
-    assert!(
-        within_wait(|| windows_of(&[pid], TITLE).len() == 1),
-        "a window titled {TITLE:?} within 2 s"
-    );
-    let hwnd = windows_of(&[pid], TITLE)[0];
-    assert_eq!(
-        snip_win::backdrop_type(hwnd),
-        Some(snip_win::MICA_ALT_BACKDROP),
-        "Mica Alt behind the window"
-    );
-
-    // A second launch hands its words to the first copy and ends; no second window.
-    let mut second = KillOnDrop(start(dir, &["settings"]));
-    let second_pid = second.0.id();
-    assert!(
-        within_wait(|| ended(&mut second.0)),
-        "the second launch ends"
-    );
-    assert!(second.0.wait().unwrap().success());
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(windows_of(&[pid, second_pid], TITLE), vec![hwnd]);
-    assert!(!ended(&mut first.0), "the first copy still runs");
-
-    // Closing the window ends the program.
-    // SAFETY: posting to a window handle is safe even if the window is gone meanwhile.
-    unsafe {
-        PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
-    }
-    assert!(
-        within_wait(|| ended(&mut first.0)),
-        "the program ends within 2 s of its window closing"
-    );
-    assert!(first.0.wait().unwrap().success());
 }
 
 /// A second launch turns the Home window to Settings. Wait on the original

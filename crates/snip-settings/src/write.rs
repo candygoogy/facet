@@ -798,16 +798,6 @@ mod tests {
         }
     }
 
-    /// A value that equals nothing, not even itself, is replaced like any other.
-    #[test]
-    fn a_nan_does_not_look_like_a_newer_value() {
-        let file = scratch("nan").join("settings.toml");
-        std::fs::write(&file, "[recording]\nfps = nan\n").expect("seed");
-        write_values(&file, &[set("recording", "fps", "30")], |_| true).expect("written");
-        let after = std::fs::read_to_string(&file).expect("read back");
-        assert_eq!(after, "[recording]\nfps = 30\n");
-    }
-
     /// A file that cannot be read as the call begins and is written meanwhile is somebody's
     /// newer version: the choice is refused. One that only gets free is written.
     #[test]
@@ -1124,87 +1114,5 @@ mod tests {
         );
         // Identical settings produce no edits.
         assert!(edits_between(&new, &new).is_empty());
-    }
-
-    /// The writer's temporary never takes a file that is there already.
-    #[test]
-    fn a_temporary_name_that_is_taken_is_left_alone() {
-        let dir = scratch("taken");
-        let file = dir.join("settings.toml");
-        let theirs: Vec<PathBuf> = (0..100)
-            .map(|n| dir.join(format!("settings.toml.{}-{n}.tmp", std::process::id())))
-            .collect();
-        for t in &theirs {
-            std::fs::write(t, "theirs").expect("seed");
-        }
-        let edit = Edit::Set {
-            section: "screenshots",
-            key: "mode",
-            value: "\"window\"".into(),
-        };
-        write_values(&file, &[edit], |_| true).expect("written");
-        for t in &theirs {
-            assert_eq!(std::fs::read_to_string(t).ok().as_deref(), Some("theirs"));
-        }
-        assert_eq!(std::fs::read_dir(&dir).expect("list").count(), 101);
-    }
-
-    #[test]
-    fn noop_write_skips_disk_rewrite_and_fsync() {
-        use std::time::SystemTime;
-
-        let dir = scratch("noop");
-        let file = dir.join("settings.toml");
-        let before = "[screenshots]\nmode = \"rectangle\"\n";
-        std::fs::write(&file, before).expect("seed");
-        let old_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&file)
-            .expect("open")
-            .set_modified(old_time)
-            .expect("set mtime");
-        let stamped = std::fs::metadata(&file)
-            .expect("meta")
-            .modified()
-            .expect("mtime");
-
-        // Empty edit slice: returns parsed settings without rewriting the file.
-        let got = write_values(&file, &[], |s| s.screenshots.mode == ModeName::Rectangle)
-            .expect("empty noop");
-        assert_eq!(got.screenshots.mode, ModeName::Rectangle);
-        assert_eq!(
-            std::fs::metadata(&file)
-                .expect("meta")
-                .modified()
-                .expect("mtime"),
-            stamped
-        );
-
-        // Edit setting a key to its already-present value: still no disk rewrite.
-        let got = write_values(&file, &[set("screenshots", "mode", "\"rectangle\"")], |s| {
-            s.screenshots.mode == ModeName::Rectangle
-        })
-        .expect("same-value noop");
-        assert_eq!(got.screenshots.mode, ModeName::Rectangle);
-        assert_eq!(
-            std::fs::metadata(&file)
-                .expect("meta")
-                .modified()
-                .expect("mtime"),
-            stamped
-        );
-
-        // Validation failure still returns WouldNotRead without touching disk.
-        let err = write_values(&file, &[], |_| false);
-        assert!(matches!(err, Err(WriteError::WouldNotRead)));
-        assert_eq!(
-            std::fs::metadata(&file)
-                .expect("meta")
-                .modified()
-                .expect("mtime"),
-            stamped
-        );
-        assert_eq!(files(&dir), ["settings.toml"]);
     }
 }

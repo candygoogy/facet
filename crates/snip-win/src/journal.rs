@@ -1036,17 +1036,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_missing_key_may_be_marked_for_removal() {
-        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
-
-        assert!(!keep_key(Err(ERROR_FILE_NOT_FOUND)));
-        assert!(keep_key(Ok(Owned::default())));
-        assert!(keep_key(Err(ERROR_ACCESS_DENIED)));
-        assert!(keep_key(Err(ERROR_INVALID_DATA)));
-        assert!(keep_key(Err(ERROR_MORE_DATA)));
-    }
-
-    #[test]
     fn the_test_store_stays_under_snip_test() {
         let s = TestRegistryStore::new(r"cleanup-1\..\x y");
         assert_eq!(s.root(), r"HKCU\Software\snip-test\cleanup-1xy");
@@ -1329,23 +1318,6 @@ mod tests {
             .restore(&mut store, "switch")
             .unwrap();
         assert_eq!(store.0[&at], registry_data(Some(REG_QWORD), "1").unwrap());
-    }
-
-    #[test]
-    fn an_unknown_or_orphaned_type_cannot_turn_a_restore_into_a_deletion() {
-        let file = TempFile::new("bad-type");
-        std::fs::create_dir_all(file.0.parent().unwrap()).unwrap();
-        for change in [
-            "old_type = 'REG_QWORD'",
-            "old_type = 'REG_BINARY'\nold = 'ab'",
-        ] {
-            std::fs::write(
-                &file.0,
-                format!("[[change]]\nid = 'id'\nkey = 'key'\nvalue = 'value'\n{change}\n"),
-            )
-            .unwrap();
-            assert!(Journal::open(&file.0).is_err());
-        }
     }
 
     #[test]

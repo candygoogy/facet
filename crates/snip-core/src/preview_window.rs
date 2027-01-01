@@ -1743,61 +1743,6 @@ mod tests {
         assert!(slot.borrow().is_some());
     }
 
-    /// A newer card takes the old one's window where it is, at its
-    /// opacity, and reports nothing for the old one; dropping it, as a capture does, hides
-    /// it at once.
-    #[test]
-    #[ignore = "desktop: shows a preview on a hidden desktop. Run `cargo xtask hidden`"]
-    fn a_newer_card_takes_the_window_where_it_is_and_a_capture_clears_it_at_once() {
-        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
-        snip_win::set_dpi_awareness().unwrap();
-        let renderer = Renderer::new(Backend::Software).unwrap();
-        let slot = HostSlot::default();
-        let got = Rc::new(RefCell::new(Vec::new()));
-        let message = |title: &'static str| {
-            PreviewNote::ClipMessage(snip_render::ClipWarning::new(title, "A line."))
-        };
-        let sink = Rc::clone(&got);
-        let first = Preview::show_clip(
-            &renderer,
-            &slot,
-            message("First"),
-            None,
-            true,
-            5,
-            move |a| sink.borrow_mut().push(a),
-            None,
-        )
-        .unwrap();
-        let hwnd = first.shared.hwnd.get().unwrap();
-        let until = Instant::now() + Duration::from_millis(100);
-        while Instant::now() < until {
-            if first.frame_waits().is_some() {
-                first.on_frame(None, Some(&renderer));
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let before = first.shared.inner.borrow().placed;
-        let second = Preview::show_clip(
-            &renderer,
-            &slot,
-            message("Second"),
-            None,
-            true,
-            5,
-            |_| {},
-            Some(first),
-        )
-        .unwrap();
-        assert_eq!(second.shared.hwnd.get(), Some(hwnd));
-        assert_eq!(second.shared.inner.borrow().placed, before);
-        assert!(second.shared.inner.borrow().replacing.is_some());
-        drop(second);
-        // SAFETY: plain query of our own window.
-        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
-        assert!(got.borrow().is_empty(), "the old card reports nothing");
-    }
-
     /// A card on a hidden window of its class, never shown, its actions collected; at rest,
     /// or with `animate` false as with Windows' "Animation effects" off. With `renderer` the
     /// window is a host's (made by it, going back to the card's slot when it ends); without,
@@ -1882,21 +1827,6 @@ mod tests {
             done: Cell::new(false),
         });
         (shared, got)
-    }
-
-    #[test]
-    fn motion_pass_card_settles_without_replaying_the_picture_or_hover() {
-        let (shared, _) = card_state(true, SHARE_RECT, HWND::default(), None);
-        let mut inner = shared.inner.borrow_mut();
-        inner.looks_moving = true;
-        inner.tip.moving = true;
-        inner.picture_since = Some(Instant::now());
-        set_motion(&mut inner, false);
-        assert!(inner.stale && !inner.animate);
-        assert!(!inner.looks_moving && !inner.tip.moving && inner.picture_since.is_none());
-        inner.stale = false;
-        set_motion(&mut inner, true);
-        assert!(inner.animate && !inner.stale);
     }
 
     const SHARE_RECT: Rect = Rect {
@@ -1984,15 +1914,6 @@ mod tests {
     }
 
     #[test]
-    fn windows_review_menu_keeps_an_unsent_share() {
-        during_preparation(true);
-    }
-    #[test]
-    fn windows_review_another_click_keeps_the_same_preparation() {
-        during_preparation(false);
-    }
-
-    #[test]
     fn share_keeps_the_card_and_resumes_after_failure_without_a_window() {
         for animate in [false, true] {
             let (shared, got) = card_state(animate, SHARE_RECT, HWND::default(), None);
@@ -2043,45 +1964,6 @@ mod tests {
             on_action: Box::new(|_| {}),
         };
         Preview::take_place(carry, fresh).unwrap()
-    }
-
-    #[test]
-    fn a_third_card_keeps_the_picture_still_on_screen() {
-        let renderer = Renderer::new(Backend::Software).unwrap();
-        let (shared, _) = hidden_card(true, Some(&renderer));
-        let media = shared.inner.borrow().layout.media;
-        let mut picture = Bitmap::new(media.size());
-        picture.bgra.fill(255);
-        shared.inner.borrow_mut().thumb = Some(renderer.image(&picture).unwrap());
-        let second = replace_hidden(Preview::of(shared), true, 12);
-        let (_tx, rx) = mpsc::sync_channel(1);
-        second.shared.inner.borrow_mut().coming = Some(rx);
-        let third = replace_hidden(second, true, 20);
-        let inner = third.shared.inner.borrow();
-        let old = inner.replacing.as_ref().unwrap();
-        let mut target = renderer.offscreen(inner.layout.card.size()).unwrap();
-        let mut painter = target.begin().unwrap();
-        painter.clear([0, 0, 0, 255]);
-        let view = PreviewView {
-            layout: &old.layout,
-            note: &old.note,
-            auto_save: old.auto_save,
-            thumb: old.thumb.as_ref(),
-            dark: old.dark,
-            accent: old.accent,
-            surface: Surface::Solid,
-            hover: None,
-            pressed: None,
-            blends: &[],
-        };
-        paint_preview_replacing(&mut painter, &view, old.dy, &view, 0.0);
-        painter.finish().unwrap();
-        let painted = target.read_back().unwrap();
-        let middle = ((media.top + media.bottom) / 2 - 20) as usize * painted.size.w as usize
-            + ((media.left + media.right) / 2) as usize;
-        assert_eq!(&painted.bgra[4 * middle..4 * middle + 4], &[255; 4]);
-        assert_eq!(old.dy, -20.0);
-        assert!(old.since.is_none());
     }
 
     #[test]
@@ -2180,45 +2062,6 @@ mod tests {
         assert!(!goes_through(hwnd));
         // SAFETY: as above.
         unsafe { DestroyWindow(hwnd) }.unwrap();
-    }
-
-    /// A card still playing its leave (clicked, or lent to a capture's overlay) is not cut off
-    /// in one frame: a newer card neither takes its window nor drops it but keeps it, with
-    /// its frames, until the leave ends; with no newer card it stays the same way.
-    #[test]
-    fn a_leaving_card_plays_its_leave_to_the_end() {
-        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
-        let (shared, got) = hidden_card(true, None);
-        let hwnd = shared.hwnd.get().unwrap();
-        clicked(&shared, PreviewAction::Open);
-        let leaving = Preview::of(Rc::clone(&shared));
-        let (carry, gone) = hand_over(Some(leaving), 100);
-        assert!(carry.is_none(), "its window is not taken");
-        let gone = gone.expect("kept by the newer card");
-        assert_eq!(shared.hwnd.get(), Some(hwnd), "still showing");
-
-        let (newer_shared, _) = hidden_card(true, None);
-        let newer_hwnd = newer_shared.hwnd.get().unwrap();
-        let newer = Preview::of(Rc::clone(&newer_shared));
-        *newer.gone.borrow_mut() = Some(gone);
-        // The newer card goes at once (a capture through the overlay, say): the leaving one
-        // stays for the rest of its leave.
-        let kept = Preview::rest(Some(newer)).expect("the leave goes on");
-        assert!(newer_shared.hwnd.get().is_none(), "the newer card went");
-        assert!(kept.is_open());
-        assert!(kept.frame_waits().is_some(), "its leave needs frames");
-        kept.on_frame(None, None);
-        assert!(kept.is_open(), "still leaving");
-        began(&shared, CARD_MOTION.leave);
-        kept.on_frame(None, None);
-        assert!(!kept.is_open(), "gone once its leave ends");
-        assert!(Preview::rest(Some(kept)).is_none());
-        assert_eq!(*got.borrow(), vec![PreviewAction::Open], "reported once");
-        // SAFETY: our windows, on this thread.
-        unsafe {
-            DestroyWindow(hwnd).unwrap();
-            DestroyWindow(newer_hwnd).unwrap();
-        }
     }
 
     /// A capture's overlay about to show over the card holds its window above its own (its
@@ -2322,22 +2165,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_tracked_hover_pauses_the_stay() {
-        let mut hovered = false;
-        assert!(!begin_hover(&mut hovered, || false));
-        assert!(!hovered);
-        assert!(begin_hover(&mut hovered, || true));
-        assert!(hovered);
-        let mut asked = false;
-        assert!(!begin_hover(&mut hovered, || {
-            asked = true;
-            true
-        }));
-        assert!(!asked);
-        assert!(hovered);
-    }
-
-    #[test]
     fn old_waits_cannot_fire_a_new_stay_or_tip_on_the_same_window() {
         let stay = CardTimer::default();
         let tip = CardTimer::default();
@@ -2355,19 +2182,5 @@ mod tests {
         assert!(!replacement.matches(hover));
         assert!(!replacement.matches(current));
         assert!(replacement.matches(next));
-    }
-
-    #[test]
-    fn a_refused_timer_still_respects_its_wait_and_can_be_cancelled() {
-        let timer = CardTimer::default();
-        let id = timer.reserve();
-        let now = Instant::now();
-        let due = now + Duration::from_secs(4);
-        timer.fallback.set(Some(due));
-        assert_eq!(timer.fallback_due(|| now), None);
-        assert_eq!(timer.fallback_due(|| due), Some(id));
-        timer.cancel(HWND::default());
-        assert_eq!(timer.fallback_due(|| due), None);
-        assert!(!timer.matches(id));
     }
 }

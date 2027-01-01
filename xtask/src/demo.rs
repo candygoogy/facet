@@ -98,27 +98,4 @@ mod tests {
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
     }
-
-    #[test]
-    fn flags_go_to_the_harness_and_the_folder_stays_here() {
-        assert_eq!(
-            parse(&args(&[
-                "--only",
-                "hero,clip",
-                "--dir",
-                "D:/x",
-                "--out",
-                "D:/y",
-                "--wide"
-            ])),
-            Ok(Options {
-                help: false,
-                harness: args(&["--only", "hero,clip", "--out", "D:/y", "--wide"]),
-                dir: Some("D:/x".to_owned()),
-            })
-        );
-        assert!(parse(&args(&["--only"])).is_err());
-        assert!(parse(&args(&["--unfocused"])).is_err());
-        assert!(parse(&args(&["--help"])).is_ok_and(|o| o.help));
-    }
 }

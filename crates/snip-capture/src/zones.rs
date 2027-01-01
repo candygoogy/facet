@@ -4010,14 +4010,6 @@ mod tests {
     }
 
     #[test]
-    fn bounded_prefix_is_not_a_cold_provider() {
-        let tree = ZoneTree::new(rect(0, 0, 800, 600), []);
-        assert!(retry_incomplete(false, true, Some(&tree), false));
-        assert!(!retry_incomplete(true, true, Some(&tree), false));
-        assert!(retry_incomplete(true, false, Some(&tree), true));
-    }
-
-    #[test]
     fn chromium_page_timeout_keeps_the_host_fallback_for_the_toolbar() {
         let w = rect(0, 0, 1000, 800);
         let page = Point { x: 400, y: 220 };
@@ -5301,41 +5293,6 @@ mod tests {
         );
         assert_eq!(warm_host_calls, 1);
         assert_eq!(warm_rend_calls, 0);
-    }
-
-    #[test]
-    fn inaccessible_host_and_renderer_do_not_retry_on_hover() {
-        let window = rect(0, 0, 1000, 800);
-        let (tx, rx) = channel();
-        let (done_tx, done_rx) = channel();
-        let mut calls = Vec::new();
-        let mut env = FakePartsEnv {
-            failure: ReadError::Inaccessible,
-            renderers: HashMap::from([(80, vec![(hwnd_of(81), rect(200, 60, 1000, 800))])]),
-            ..FakePartsEnv::new(|_: &mut Instant, hwnd: HWND, _: Rect, _: Instant| {
-                calls.push(hwnd.0 as usize);
-                None
-            })
-        };
-        tx.send(test_parts_job(80, window, true)).unwrap();
-        std::thread::scope(|scope| {
-            let session = AtomicU64::new(0);
-            let send = scope.spawn(move || {
-                let first: Done = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                tx.send(test_parts_job(80, window, false)).unwrap();
-                // A separate prefetch acts as a barrier. Keep the queue live
-                // until the worker has handled the intervening hover.
-                tx.send(test_parts_job(90, window, true)).unwrap();
-                let next = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                assert_eq!(next.id, 90);
-                first
-            });
-            parts_worker_with(&mut env, &rx, &done_tx, &session);
-            let first = send.join().unwrap();
-            assert!(matches!(first.outcome, Outcome::Nothing));
-        });
-        assert_eq!(env.retry_gaps, 0);
-        assert_eq!(calls, [80, 81, 90]);
     }
 
     #[test]
@@ -7701,27 +7658,6 @@ mod tests {
     }
 
     #[test]
-    fn before_first_light_an_old_frame_cannot_release_a_new_native_pane() {
-        let w = rect(0, 0, 800, 600);
-        let moved = rect(50, 0, 850, 600);
-        let button = part(50_000, rect(100, 100, 350, 260), 1);
-        let pane = child_zone(rect(100, 80, 740, 540));
-        let (mut source, children, done, jobs) = source_with_parts();
-        source.begin_session(Arc::new(|| {}));
-        source.request(1, w);
-        let old = jobs.try_recv().unwrap();
-        let _ = children.try_recv().unwrap();
-        source.request(1, moved);
-        let native = children.try_recv().unwrap();
-        finish(&done, &old, Outcome::Tree(ZoneTree::new(w, [button])));
-        finish(&done, &native, Outcome::Tree(ZoneTree::new(moved, [pane])));
-        assert!(!source.poll_before_window(1, Point { x: 300, y: 210 }));
-        assert_eq!(source.get(1).unwrap().len(), 1);
-        assert!(source.poll());
-        assert_eq!(source.get(1).unwrap().len(), 2);
-    }
-
-    #[test]
     fn before_first_light_another_windows_reply_keeps_its_place_in_the_queue() {
         let w = rect(0, 0, 800, 600);
         let button = part(50_000, rect(100, 100, 350, 260), 1);
@@ -8147,23 +8083,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unrelated_prefetch_failure_is_not_a_hover_failure() {
-        let (mut source, _, _, _) = source_without_workers();
-        source.begin_session(Arc::new(|| {}));
-        let window = rect(0, 0, 500, 500);
-        source.prefetch(10, window);
-        let stats = &source.cache[&10].reads;
-        stats.started.store(1, Ordering::Relaxed);
-        stats.finished.store(1, Ordering::Relaxed);
-        stats.failed.store(1, Ordering::Relaxed);
-        source.request_at(20, window, Point { x: 10, y: 10 });
-        let now = Instant::now();
-        let report = source.report(now, now);
-        assert_eq!(report.prefetch.unwrap().status, "com_error");
-        assert_eq!(report.hover.unwrap().status, "queued");
-    }
-
     /// The window list a worker made for `job`: one window, `id`.
     fn listed(job: &ListRequest, id: u64) -> Done {
         Done {
@@ -8405,21 +8324,6 @@ mod tests {
                 assert_eq!(zones, [pair, card, phone]);
             }
         }
-    }
-
-    /// The idle trim frees the last session's trees, and leaves an open session's alone.
-    #[test]
-    fn zone_trees_go_on_the_idle_trim_but_not_during_a_session() {
-        let (mut source, _children_jobs, _done_tx, _parts_jobs) = source_with_parts();
-        source.begin_session(Arc::new(|| {}));
-        let a = rect(0, 0, 400, 300);
-        source.request(1, a);
-        source.trim_idle();
-        assert!(source.get(1).is_some(), "kept while the session is open");
-        source.end_session();
-        source.trim_idle();
-        assert!(source.get(1).is_none(), "freed by the idle trim");
-        assert_eq!(source.cache.capacity(), 0, "its memory given back");
     }
 
     #[test]

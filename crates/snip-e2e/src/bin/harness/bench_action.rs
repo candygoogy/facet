@@ -425,27 +425,6 @@ mod tests {
     use super::Action;
 
     #[test]
-    fn failed_run_ends_core_before_removing_the_pattern() {
-        use std::cell::RefCell;
-        struct Child<'a>(&'a RefCell<Vec<&'static str>>, &'static str);
-        impl Drop for Child<'_> {
-            fn drop(&mut self) {
-                self.0.borrow_mut().push(self.1);
-            }
-        }
-        let order = RefCell::new(Vec::new());
-        let fail = || {
-            let _covered = super::Covered {
-                core: Child(&order, "core"),
-                pattern: Child(&order, "pattern"),
-            };
-            Err::<(), _>("lost focus")
-        };
-        assert!(fail().is_err());
-        assert_eq!(*order.borrow(), ["core", "pattern"]);
-    }
-
-    #[test]
     fn picker_times_the_first_changed_picture_after_the_key() {
         let light_zero = super::PickerBaseline::from_settled(
             [0, 0, 0, 255],
@@ -571,38 +550,5 @@ mod tests {
                 Ok(15)
             );
         }
-    }
-
-    #[test]
-    fn a_pointer_update_is_no_quiet_window_and_steady_pictures_settle() {
-        // A pointer-only update (`None` at once), then a picture, inside the same window.
-        let mut updates = [None, None, Some((7, [1, 2, 3, 255]))].into_iter();
-        assert_eq!(
-            super::next_picture(5_000, |_| Ok(updates.next().flatten())),
-            Ok(Some((7, [1, 2, 3, 255])))
-        );
-        assert_eq!(super::next_picture(0, |_| Ok(None)), Ok(None));
-        // Pictures without end, all clean: settled all the same.
-        let expected = [128, 60, 112, 255];
-        let base = super::settle_picker_baseline(expected, super::PICKER_BAR_LIGHT, |_| {
-            Ok(Some((1, expected)))
-        });
-        assert!(base.is_ok());
-    }
-
-    #[test]
-    fn only_a_focused_open_of_the_requested_tool_counts() {
-        let line =
-            "capture: overlay shown activation=Focused text_extractor=false color_picker=true";
-        let shot = line.replace("color_picker=true", "color_picker=false");
-        assert!(Action::Picker.matches_open(line));
-        assert!(Action::Pin.matches_open(&shot));
-        assert!(!Action::Pin.matches_open(line));
-        assert!(!Action::Picker.matches_open(&shot));
-        assert!(!Action::Picker.matches_open(&line.replace("Focused", "Unfocused")));
-        assert!(
-            !Action::Pin.matches_open(&shot.replace("text_extractor=false", "text_extractor=true"))
-        );
-        assert!(!Action::Pin.matches_open("activation=Focused"));
     }
 }

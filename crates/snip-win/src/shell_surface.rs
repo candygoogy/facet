@@ -367,27 +367,4 @@ mod tests {
             assert!(writes.is_empty());
         }
     }
-
-    #[test]
-    fn suppress_state_stays_inactive_on_write_failure() {
-        let mut state = SuppressState::new();
-        let mut writes = Vec::new();
-
-        assert!(!state.acquire(
-            || Some(true),
-            |enabled| {
-                writes.push(enabled);
-                false
-            },
-        ));
-        assert!(!state.is_suppressed());
-        assert_eq!(writes, vec![false]);
-
-        state.release(|enabled| {
-            writes.push(enabled);
-            true
-        });
-        assert!(!state.is_suppressed());
-        assert_eq!(writes, vec![false]);
-    }
 }

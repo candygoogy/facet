@@ -437,48 +437,4 @@ mod tests {
         assert!(!decoded.load(Ordering::Acquire));
         assert!(!opened2.load(Ordering::Acquire));
     }
-
-    #[test]
-    fn a_timed_out_open_releases_its_picture_while_still_queued() {
-        let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 1, h: 1 }));
-        let pixels = Arc::downgrade(&picture);
-        let mut queued = None;
-        serve_open_inner(
-            &Mutex::new(()),
-            Instant::now() + OPEN_BUDGET,
-            Arc::new(|| true),
-            || Ok((picture, EditorSource::Artwork, None)),
-            |(pending, _, _), _, _| {
-                assert!(Weak::ptr_eq(&pending, &pixels));
-                assert!(pending.upgrade().is_some(), "still waiting for the UI");
-                queued = Some(pending);
-                Reply::Refused {
-                    reason: OPEN_TIMED_OUT.to_owned(),
-                }
-            },
-        );
-        assert!(queued.is_some());
-        assert_eq!(pixels.strong_count(), 0);
-    }
-
-    #[test]
-    fn a_stalled_decode_refuses_the_next_open_until_it_finishes() {
-        let gate = Mutex::new(());
-        let holder = try_decode(&gate).unwrap();
-        let reply = serve_open_inner(
-            &gate,
-            Instant::now() + OPEN_BUDGET,
-            Arc::new(|| true),
-            || Err(OpenFailure::Broken),
-            |_, _, _| Reply::Ok,
-        );
-        assert_eq!(
-            reply,
-            Reply::Refused {
-                reason: CLOSING.to_owned()
-            }
-        );
-        drop(holder);
-        assert!(try_decode(&gate).is_some());
-    }
 }

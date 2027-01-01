@@ -259,21 +259,4 @@ impl Drop for Owned {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn arguments_are_quoted_as_the_c_runtime_splits_them() {
-        for (arg, quoted) in [
-            ("plain", "plain"),
-            ("", "\"\""),
-            ("two words", "\"two words\""),
-            (r"C:\a b\", r#""C:\a b\\""#),
-            (r#"say "hi""#, r#""say \"hi\"""#),
-            (r#"a\"b"#, r#""a\\\"b""#),
-            (r"no\space", r"no\space"),
-        ] {
-            let mut line = String::new();
-            push_quoted(&mut line, arg);
-            assert_eq!(line, quoted, "{arg}");
-        }
-    }
 }

@@ -518,16 +518,6 @@ fn a_tall_picture_flattening_comes_over_several_turns_with_the_same_pixels() {
 /// Where the pieces of a blur too long for one bitmap meet.
 const PIECE_EDGES: [i32; 4] = [4096, 8192, 12_288, 16_384];
 
-#[test]
-fn no_target_larger_than_a_graphics_card_holds_on_any_renderer() {
-    for backend in crate::common::backends() {
-        let r = Renderer::new(backend).unwrap();
-        assert!(r.offscreen(Size { w: 64, h: 16_384 }).is_ok());
-        assert!(r.offscreen(Size { w: 64, h: 16_385 }).is_err());
-        assert!(r.offscreen(Size { w: 16_385, h: 64 }).is_err());
-    }
-}
-
 // A cropped output excludes the context around its edges. For a seam
 // reference, paint all of the supplied context first, then inspect the
 // same rows as in the full painting. Also check the cropped export

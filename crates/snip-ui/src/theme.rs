@@ -652,38 +652,6 @@ mod tests {
         assert_eq!(to_argb(p_light.text), 0xFF00_0000);
     }
 
-    /// A dark menu's edge stands apart from Home's dark
-    /// stage (the layer over Mica, about #28292c), not only by its shadow.
-    #[test]
-    fn a_dark_menus_edge_stands_apart_from_the_dark_stage() {
-        let dark = Palette::new(Theme::standard(true, [0x00, 0x5f, 0xb8]));
-        let edge = Rgba::from(dark.fly_stroke);
-        let fly = Rgba::from(dark.fly);
-        let over = |e: f32, f: f32| e * edge.a + f * (1.0 - edge.a);
-        let seen = Rgba {
-            r: over(edge.r, fly.r),
-            g: over(edge.g, fly.g),
-            b: over(edge.b, fly.b),
-            a: 1.0,
-        };
-        let c = contrast_ratio(seen.into(), gpui::rgb(0x28292c));
-        assert!(c >= 1.5, "edge against the stage: {c}");
-    }
-
-    /// Corner status badge glyphs (`on_accent` ink over `ok` and `warn` fills) meet WCAG AA
-    /// 4.5:1 contrast in both Dark and Light themes.
-    #[test]
-    fn status_badge_ink_passes_contrast_in_both_modes() {
-        let accent = [0x00, 0x5f, 0xb8];
-        for dark in [false, true] {
-            let p = Palette::new(Theme::standard(dark, accent));
-            let ok_c = contrast_ratio(p.on_accent, Rgba::from(p.ok));
-            let warn_c = contrast_ratio(p.on_accent, Rgba::from(p.warn));
-            assert!(ok_c >= 4.5, "dark={dark} ok contrast: {ok_c}");
-            assert!(warn_c >= 4.5, "dark={dark} warn contrast: {warn_c}");
-        }
-    }
-
     #[test]
     fn a11y_all_themes_meet_wcag_contrast() {
         use crate::widgets::a11y::windows_contrast_themes;

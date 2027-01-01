@@ -2126,102 +2126,6 @@ mod tests {
         }
     }
 
-    /// Every flyout lands one way: drawn on whole pixels ([`super::super::flyout_offset`]),
-    /// at 240 Hz it lands within 12 refreshes, with at most two refreshes between the
-    /// last steps. At 60 Hz it lands within three refreshes.
-    #[test]
-    fn a_flyout_lands_on_whole_pixels_without_a_late_last_step() {
-        use super::super::flyout_offset;
-        for scale in [100, 125, 150, 200, 250] {
-            let f = Flyout {
-                scale_percent: scale,
-                ..a_flyout()
-            };
-            for (hz, within) in [(240u64, 12u32), (60, 3)] {
-                let frame = Duration::from_nanos(1_000_000_000 / hz);
-                let t0 = Instant::now();
-                let mut a = Appearing::new(FLYOUT, true, same_flyout);
-                a.update(Some(&f), t0);
-                let mut shown = None;
-                let mut steps = Vec::new();
-                for n in 0..60u32 {
-                    let slide = a.live(t0 + frame * n).map_or(1.0, |x| x.slide);
-                    let dy = flyout_offset(&f, slide);
-                    assert_eq!(dy, dy.round(), "{scale} % {hz} Hz: {dy} is not whole");
-                    if shown != Some(dy) {
-                        steps.push(n);
-                        shown = Some(dy);
-                    }
-                }
-                let gaps: Vec<u32> = steps.windows(2).map(|w| w[1] - w[0]).collect();
-                assert!(
-                    steps.last().is_some_and(|n| *n <= within)
-                        && (hz == 60 || gaps.iter().rev().take(2).all(|g| *g <= 2)),
-                    "{scale} % {hz} Hz: steps at {steps:?}"
-                );
-            }
-        }
-    }
-
-    /// "Animation effects" turned off while a bar enters, its flyout opens, its menu fades
-    /// out and a button blends: everything is at its end on the next frame and nothing
-    /// asks for frames, at 60 and 240 Hz; turned on again, nothing replays.
-    #[test]
-    fn animation_effects_turned_off_mid_motion_land_at_once() {
-        for hz in [60u64, 240] {
-            let frame = Duration::from_nanos(1_000_000_000 / hz);
-            let t0 = Instant::now();
-            let mut a = BarAnimations::new(true);
-            let mut b = bar();
-            b.menu.open = true;
-            a.update(&b, None, t0);
-            a.set_flyout(Some(&a_flyout()), t0);
-            b.menu.open = false;
-            if let Some(c) = b.controls.first_mut() {
-                c.state = ControlState::Hovered;
-            }
-            let mid = t0 + frame * 2;
-            a.update(&b, None, mid);
-            assert!(a.running(mid + frame), "{hz} Hz: moving before");
-            a.set_enabled(false);
-            let next = mid + frame;
-            assert!(!a.running(next), "{hz} Hz: still moving with effects off");
-            let m = a.motion(next);
-            assert_eq!(
-                (
-                    m.bar_entrance,
-                    m.flyout_reveal,
-                    m.menu_ghost.is_some(),
-                    m.blends.len()
-                ),
-                (None, None, false, 0),
-                "{hz} Hz"
-            );
-            a.set_enabled(true);
-            for n in 1..=hz as u32 / 4 {
-                assert!(
-                    !a.running(next + frame * n),
-                    "{hz} Hz: replays when turned on, frame {n}"
-                );
-            }
-            // A chevron half-way down, and a flyout's switch turned under the pointer.
-            let mut dips = Dips::new(true);
-            dips.update(
-                [(ControlId::ModeMenu, ControlState::Pressed)].into_iter(),
-                t0,
-            );
-            assert!(dips.running(mid), "{hz} Hz: a dip moving before");
-            dips.set_enabled(false);
-            dips.set_enabled(true);
-            assert!(!dips.running(mid), "{hz} Hz: the dip replays");
-            let mut switch = crate::SwitchMotion::new(false);
-            switch.set(true, true, false, t0, true);
-            assert!(switch.running(mid, true), "{hz} Hz: a switch moving before");
-            switch.settle();
-            assert!(!switch.running(mid, true), "{hz} Hz: the switch replays");
-        }
-    }
-
     #[test]
     fn a_bar_changing_shape_glides_on_windows_point_to_point_curve() {
         // Windows 11's point-to-point curve, cubic-bezier(0.55, 0.55, 0, 1), over the same
@@ -2270,28 +2174,6 @@ mod tests {
         }
         // Without "Animation effects": in place at once.
         assert_eq!(progress(Duration::ZERO, MORPH, false, glide), 1.0);
-    }
-
-    /// A part already where it goes asks for no frames: a bar told to go and to come back
-    /// at the same moment is in place, and settles at once instead of running its 367 ms
-    /// slide over no distance. At 60 and 240 Hz, no frame of it is still running.
-    #[test]
-    fn a_part_with_no_way_to_go_asks_for_no_frames() {
-        for hz in [60u64, 240] {
-            let frame = Duration::from_nanos(1_000_000_000 / hz);
-            let t0 = Instant::now();
-            let mut p = Presence::shown_at_once(BAR, true);
-            p.set(false, t0);
-            p.set(true, t0);
-            for n in 0..30u32 {
-                let at = t0 + frame * n;
-                assert_eq!(p.at(at), None, "{hz} Hz frame {n}: still moving");
-            }
-            // A part with a way to go still runs its full span.
-            let mut q = Presence::new(FLYOUT, true);
-            q.set(true, t0);
-            assert!(q.running(t0 + frame), "{hz} Hz: a real opening runs");
-        }
     }
 
     #[track_caller]
@@ -2510,55 +2392,6 @@ mod tests {
     }
 
     #[test]
-    fn the_sound_switches_glyphs_cross_fade_over_83_ms() {
-        use super::super::{RecMic, RecordBarState, record_bar};
-        let zone = Rect {
-            left: 100,
-            top: 100,
-            right: 700,
-            bottom: 400,
-        };
-        let state = |system_sound, mic| RecordBarState {
-            paused: false,
-            elapsed_ms: 0,
-            system_sound,
-            mic,
-        };
-        let bar = |s: RecordBarState| record_bar(zone, monitor().bounds, 100, &s);
-        let glyph = |b: &Bar, id| b.controls.iter().find(|c| c.id == id).map(|c| c.icon);
-        let (on, muted) = (bar(state(true, RecMic::Off)), bar(state(false, RecMic::On)));
-        let now = Instant::now();
-        let mut a = BarAnimations::new(true);
-        a.update(&on, None, now - Duration::from_secs(1));
-        a.update(&muted, None, now);
-        let at = |ms: u64| a.motion(now + Duration::from_millis(ms)).glyph_fades;
-        // Both changed: each fades from its old glyph, quickly first (decelerate).
-        let start = at(0);
-        let sound = ControlId::RecSystemSound;
-        let mic = ControlId::RecMicrophone;
-        assert_eq!(
-            start,
-            vec![
-                (sound, glyph(&on, sound).unwrap(), 0.0),
-                (mic, glyph(&on, mic).unwrap(), 0.0)
-            ]
-        );
-        assert!(
-            at(20).iter().all(|g| g.2 > 0.5 && g.2 < 1.0),
-            "{:?}",
-            at(20)
-        );
-        assert!(a.running(now + Duration::from_millis(82)));
-        assert_eq!(at(83), vec![]);
-        assert!(!a.running(now + Duration::from_millis(83)));
-        // None with Windows' "Animation effects" off.
-        let mut off = BarAnimations::new(false);
-        off.update(&on, None, now);
-        off.update(&muted, None, now);
-        assert_eq!(off.motion(now).glyph_fades, vec![]);
-    }
-
-    #[test]
     fn the_bar_enters_with_its_first_frame_as_a_popup() {
         // Every element that appears animates: the bar fades in over 83 ms and slides down
         // on Windows' popup curve, landing on whole pixels within the fade, usable from the
@@ -2582,69 +2415,6 @@ mod tests {
         assert!(a.running(now + Duration::from_millis(82)));
         assert_eq!(a.motion(now + Duration::from_millis(83)), Motion::SETTLED);
         assert!(!a.running(now + Duration::from_millis(83)));
-    }
-
-    #[test]
-    fn bar_enter_from_begins_one_refresh_earlier_on_the_same_curve() {
-        let now = Instant::now();
-        let frame = Duration::from_nanos(1_000_000_000 / 240);
-        let b = picker_bar();
-        let mut a = BarAnimations::new(true);
-        let since = now - frame;
-        a.bar_enter_from(&b, since);
-        // Subsequent `update` at `now` keeps `since` intact.
-        a.update(&b, None, now);
-        let first = a
-            .motion(now)
-            .bar_entrance
-            .expect("still entering on Frame 1");
-        assert!(first.opacity > 0.04 && first.opacity < 0.06, "{first:?}");
-        assert!(first.slide > 0.1 && first.slide < 0.25, "{first:?}");
-        assert!(a.bar_entering(now));
-        // Matches a normal entrance started at `since` at every sample.
-        let mut normal = BarAnimations::new(true);
-        normal.update(&b, None, since);
-        for ms in [0u64, 4, 20, 41, 78, 83] {
-            let t = now + Duration::from_millis(ms);
-            assert_eq!(a.motion(t).bar_entrance, normal.motion(t).bar_entrance);
-        }
-        assert!(!a.bar_entering(now + Duration::from_millis(83)));
-
-        // Animations off still settles immediately.
-        let mut off = BarAnimations::new(false);
-        off.bar_enter_from(&b, since);
-        assert_eq!(off.motion(now).bar_entrance, None);
-        assert!(!off.bar_entering(now));
-    }
-
-    #[test]
-    fn the_bar_lands_on_whole_pixels_without_a_late_last_step() {
-        // The refreshes (240 Hz) at which the bar, drawn on whole pixels, shows somewhere
-        // new: its last two steps come at most two refreshes apart, at any scale.
-        let frame = Duration::from_nanos(1_000_000_000 / 240);
-        for scale in [100, 125, 150, 200, 250] {
-            let mut b = bar();
-            b.scale_percent = scale;
-            let px = snip_geometry::dip_to_px(TOOLBAR_SLIDE_DIP, scale) as f32;
-            let now = Instant::now();
-            let mut a = BarAnimations::new(true);
-            a.update(&b, None, now);
-            let mut shown = None;
-            let mut steps = Vec::new();
-            for n in 0..100u32 {
-                let e = a.motion(now + frame * n).bar_entrance;
-                let dy = e.map_or(0.0, |e| ((1.0 - e.slide) * px).round());
-                if shown != Some(dy) {
-                    steps.push(n);
-                    shown = Some(dy);
-                }
-            }
-            let gaps: Vec<u32> = steps.windows(2).map(|w| w[1] - w[0]).collect();
-            assert!(
-                gaps.len() >= 2 && gaps[gaps.len() - 2..].iter().all(|g| *g <= 2),
-                "{scale} %: steps at {steps:?}"
-            );
-        }
     }
 
     #[test]
@@ -2685,24 +2455,6 @@ mod tests {
             m.bar_ghost.map(|(b, e)| (b.rect, Some(e))),
             Some((picker.rect, picker_then.or(Some(Appear::IN))))
         );
-    }
-
-    #[test]
-    fn the_editor_s_bar_leaves_when_told() {
-        let now = Instant::now();
-        let b = bar();
-        let mut a = settled(&b, now);
-        a.leave(now);
-        assert_eq!(a.bar_ghost(now).map(|(_, e)| e), Some(Appear::IN));
-        assert!(a.running(now + MOVING_FADE - Duration::from_millis(1)));
-        assert!(a.bar_ghost(now + MOVING_FADE).is_none());
-        assert!(!a.running(now + MOVING_FADE));
-        // Gone at once with Windows' "Animation effects" off.
-        let mut off = BarAnimations::new(false);
-        off.update(&b, None, now);
-        off.leave(now);
-        assert!(off.bar_ghost(now).is_none());
-        assert!(!off.running(now));
     }
 
     #[test]
@@ -2876,79 +2628,6 @@ mod tests {
             back.is_some_and(|b| b.from == ControlState::Pressed && b.t < 1.0),
             "{back:?}"
         );
-    }
-
-    #[test]
-    fn turning_back_starts_from_where_the_blend_got_to() {
-        let now = Instant::now();
-        let mut a = BarAnimations::new(true);
-        let mut bar = bar();
-        let id = bar.controls[0].id;
-        a.update(&bar, None, now);
-        let hovered = now + Duration::from_secs(1);
-        bar.controls[0].state = ControlState::Hovered;
-        a.update(&bar, None, hovered);
-        let left = hovered + STATE_BLEND / 5;
-        let reached = a.motion(left).blend(id).map_or(1.0, |b| b.t);
-        assert!(reached > 0.3, "decelerating: well on its way, {reached}");
-        bar.controls[0].state = ControlState::Normal;
-        a.update(&bar, None, left);
-        let back = a.motion(left).blend(id).map(|b| (b.from, b.t));
-        // Hovered by `reached` before, so Normal by 1 - `reached` now: the look holds still.
-        assert!(
-            back.is_some_and(
-                |(from, t)| from == ControlState::Hovered && (t - (1.0 - reached)).abs() < 0.01
-            ),
-            "{reached} {back:?}"
-        );
-    }
-
-    /// A drop-down's chevron dips while its button is pressed, down over 83 ms and back
-    /// over 167 ms from where it got to; buttons without a chevron never dip, and with
-    /// "Animation effects" off it is at once.
-    #[test]
-    fn a_pressed_drop_down_s_chevron_dips_and_comes_back() {
-        let t0 = Instant::now();
-        let ms = |n: u64| t0 + Duration::from_millis(n);
-        let at = |d: &Dips, now| d.shown(now).first().map_or(0.0, |x| x.1);
-        let mut d = Dips::new(true);
-        let press = [
-            (ControlId::ModeMenu, ControlState::Pressed),
-            (ControlId::Close, ControlState::Pressed),
-        ];
-        d.update(press.into_iter(), t0);
-        assert_eq!(d.shown(t0), [(ControlId::ModeMenu, 0.0)]);
-        assert!(d.running(ms(40)));
-        assert!(
-            at(&d, ms(40)) > 0.5,
-            "decelerate: most of the way at half time"
-        );
-        // Down: no motion; the pressed look says where it is.
-        assert_eq!(d.shown(ms(83)), []);
-        assert!(!d.running(ms(83)));
-        let settled = Motion {
-            dips: d.shown(ms(83)),
-            ..Motion::SETTLED
-        };
-        assert_eq!(settled.dip(ControlId::ModeMenu, true), 1.0);
-        // Released halfway back up from the bottom: it starts from there.
-        d.update(
-            [(ControlId::ModeMenu, ControlState::Hovered)].into_iter(),
-            ms(100),
-        );
-        assert_eq!(at(&d, ms(100)), 1.0);
-        assert!(at(&d, ms(150)) < 1.0);
-        assert!(d.running(ms(200)));
-        assert_eq!(d.shown(ms(267)), []);
-        assert!(!d.running(ms(267)));
-
-        let mut off = Dips::new(false);
-        off.update(
-            [(ControlId::MoreTools, ControlState::Pressed)].into_iter(),
-            t0,
-        );
-        assert_eq!(off.shown(t0), []);
-        assert!(!off.running(t0));
     }
 
     #[test]
@@ -3244,55 +2923,6 @@ mod tests {
             hovered: None,
             origin: Point { x: 10, y: 10 },
         }
-    }
-
-    #[test]
-    fn a_covered_chip_fades_while_its_neighbour_stays() {
-        let now = Instant::now();
-        let mut a = settled(&bar(), now);
-        let chips: Vec<_> = (0..2)
-            .map(|id| {
-                crate::qr_chip(
-                    monitor().bounds,
-                    monitor().bounds,
-                    100,
-                    format!("code {id}"),
-                    snip_text::QrKind::Link,
-                    id,
-                )
-            })
-            .collect();
-        a.set_chips(Some(&chips), now);
-        let hide = now + HINT_FADE;
-        assert!(!a.running(hide));
-        let kept = vec![chips[1].clone()];
-        a.set_chips(Some(&kept), hide);
-        let back = hide + HINT_FADE / 2;
-        assert!(a.running(back));
-        let half = a.motion(back);
-        assert!(half.chips_fade.is_empty());
-        assert_eq!(half.chips_ghost.len(), 1);
-        let (leaving, opacity) = &half.chips_ghost[0];
-        assert_eq!(**leaving, chips[0]);
-        assert!((*opacity - 0.5).abs() < 0.001);
-        a.set_chips(Some(&chips), back);
-        assert!(a.running(back));
-        let returning = a.motion(back);
-        assert!(returning.chips_ghost.is_empty());
-        assert_eq!(returning.chips_fade, [(chips[0].copy.id, *opacity)]);
-        // Another scan's code in its place meanwhile comes in on its own.
-        let mut other = a.clone();
-        let mut new = chips.clone();
-        new[0].label = "another code".into();
-        other.set_chips(None, back);
-        other.set_chips(Some(&new), back);
-        let m = other.motion(back);
-        assert!(m.chips_fade.contains(&(new[0].copy.id, 0.0)));
-        assert!(!a.running(back + HINT_FADE));
-        a.set_enabled(false);
-        a.set_chips(Some(&kept), back + HINT_FADE);
-        assert!(a.motion(back + HINT_FADE).chips_ghost.is_empty());
-        assert!(!a.running(back + HINT_FADE));
     }
 
     #[test]

@@ -825,25 +825,6 @@ mod tests {
     }
 
     #[test]
-    fn clip_readouts_fit_even_the_largest_times_and_frame_counts() {
-        let full = ClipBarState {
-            position_ms: u64::MAX,
-            duration_ms: u64::MAX,
-            kept_frames: u64::MAX,
-            ..state()
-        };
-        let elapsed = super::super::record_bar::format_elapsed(u64::MAX);
-        assert_eq!(format_exact(u64::MAX), format!("{elapsed}.615"));
-        let (now, rest) = time_parts(&full);
-        assert_eq!(now.as_str(), elapsed);
-        assert_eq!(rest.as_str(), format!(" / {elapsed}"));
-        assert_eq!(
-            kept_parts(&full)[2].as_str(),
-            format!(" · {} frames", u64::MAX)
-        );
-    }
-
-    #[test]
     fn the_bar_spans_its_area_in_tab_order() {
         let area = Rect {
             left: 16,

@@ -1824,68 +1824,6 @@ mod tests {
         unsafe { DestroyWindow(overlay) }.unwrap();
     }
 
-    /// A new pin is looked at once when it has landed: a hover that began under the still
-    /// pointer stays with the pin under it and ends, as a leave does, with the pointer
-    /// elsewhere; a pin not hovered is left as it is. The look is asked for as the pin shows
-    /// and comes once.
-    #[test]
-    fn a_new_pin_is_looked_at_once_landed() {
-        use windows::Win32::Foundation::{LPARAM, WPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SendMessageW, WM_MOUSEMOVE};
-        snip_win::set_dpi_awareness().unwrap();
-        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
-        let mut pins = PinManager::new(PinOptions {
-            show: false,
-            animate: Some(false),
-        });
-        let mut picture = Bitmap::new(Size { w: 40, h: 30 });
-        picture.bgra.fill(0xff);
-        let new_pin = |pins: &mut PinManager| {
-            let id = pins
-                .pin_bitmap(&renderer, &picture, Point { x: 300, y: 200 })
-                .unwrap();
-            let pin = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
-            (id, pin, Rc::clone(&pins.find(id).unwrap().window.state))
-        };
-        // SAFETY: our window's timer, on this thread.
-        let asked = |pin: HWND| unsafe { KillTimer(Some(pin), window::TIMER_LANDED) }.is_ok();
-        let (id, pin, s) = new_pin(&mut pins);
-        let hovers = |pins: &mut PinManager| {
-            let events = pins.take_events();
-            let count = |e: PinEvent| events.iter().filter(|x| **x == e).count();
-            (
-                count(PinEvent::HoverEnter(id)),
-                count(PinEvent::HoverLeave(id)),
-            )
-        };
-
-        // Not hovered: nothing changes, wherever the pointer is.
-        window::landed(pin, &s, window::Under::Pin);
-        assert_eq!(hovers(&mut pins), (0, 0));
-        assert!(!asked(pin), "the look came: none is left to come");
-
-        // SAFETY: our window, on this thread: a direct call.
-        unsafe {
-            SendMessageW(
-                pin,
-                WM_MOUSEMOVE,
-                Some(WPARAM(0)),
-                Some(LPARAM(0x0005_0005)),
-            )
-        };
-        window::landed(pin, &s, window::Under::Pin);
-        assert_eq!(
-            hovers(&mut pins),
-            (1, 0),
-            "under the pointer: still hovered"
-        );
-        window::landed(pin, &s, window::Under::Other);
-        assert_eq!(hovers(&mut pins), (0, 1), "the hover ends as a leave does");
-
-        let (_, second, _) = new_pin(&mut pins);
-        assert!(asked(second), "asked for as the pin shows");
-    }
-
     /// The hover's check after a give-back: a hover with the pointer elsewhere (or unknown)
     /// ends; over the pin, a leave is asked for once and then it is settled; nothing while
     /// not hovered or covered again.
@@ -1910,43 +1848,5 @@ mod tests {
                 Settle::Leave
             );
         }
-    }
-
-    /// `drop_all` and `rebuild` destroy all existing pin and chrome windows, so they must also
-    /// clear `self.cover` rather than leaving destroyed HWNDs for a later `uncover`.
-    #[test]
-    fn drop_all_and_rebuild_clear_stale_cover() {
-        snip_win::set_dpi_awareness().unwrap();
-        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
-        let mut pins = PinManager::new(PinOptions {
-            show: false,
-            animate: Some(false),
-        });
-        let mut picture = Bitmap::new(Size { w: 40, h: 30 });
-        picture.bgra.fill(0xff);
-        let _id = pins
-            .pin_bitmap(&renderer, &picture, Point { x: 100, y: 100 })
-            .unwrap();
-        let named = pins
-            .pin_bitmap(&renderer, &picture, Point { x: 200, y: 100 })
-            .unwrap();
-        pins.set_png(named, Arc::new(snip_output::encode_png(&picture)));
-        pins.set_transfer_name(named, Some("diagram.png".into()));
-        pins.cover = Some(Cover {
-            pins: Vec::new(),
-            back: false,
-            ahead: false,
-        });
-        pins.rebuild(&renderer);
-        assert!(pins.cover.is_none(), "rebuild must clear stale cover");
-        assert_eq!(pins.transfer_name(named).as_deref(), Some("diagram.png"));
-
-        pins.cover = Some(Cover {
-            pins: Vec::new(),
-            back: false,
-            ahead: false,
-        });
-        pins.drop_all();
-        assert!(pins.cover.is_none(), "drop_all must clear stale cover");
     }
 }

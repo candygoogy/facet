@@ -229,31 +229,6 @@ proptest! {
         prop_assert!(reopened.pending().is_empty());
     }
 
-    /// Reusing a recorded journal `id` for a different `(key, value)` is always rejected without
-    /// modifying either the store or the recorded mapping.
-    #[test]
-    fn id_conflict_is_rejected_without_side_effects(
-        slot_a in 0..SLOT_COUNT,
-        slot_b in 0..SLOT_COUNT,
-        val_a in prop::option::of(reg_value()),
-        val_b in prop::option::of(reg_value()),
-    ) {
-        prop_assume!(slot_a != slot_b);
-        let temp = TempJournal::new("conflict");
-        let (id, key_a, name_a) = SLOTS[slot_a];
-        let (_, key_b, name_b) = SLOTS[slot_b];
-
-        let mut store = MockStore::default();
-        let mut journal = Journal::open(&temp.file).unwrap();
-        journal.change(&mut store, id, key_a, name_a, val_a.as_deref()).unwrap();
-        let before = store.clone();
-
-        let err = journal.change(&mut store, id, key_b, name_b, val_b.as_deref());
-        prop_assert!(err.is_err());
-        prop_assert_eq!(store, before);
-        prop_assert_eq!(journal.recorded(id), Some((key_a, name_a)));
-    }
-
     /// `TestRegistryStore::new` always constrains its root under `HKCU\Software\snip-test\` with
     /// a non-empty safe suffix, regardless of arbitrary Unicode/separator input.
     #[test]

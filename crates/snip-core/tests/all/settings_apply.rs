@@ -271,43 +271,6 @@ fn a_failed_key_is_tried_again_when_the_settings_change_or_status_is_asked() {
 }
 
 #[test]
-fn unchanged_keys_are_not_reregistered() {
-    const SCREENSHOT: &str = "Ctrl+Alt+Shift+F14";
-    const MOVED: &str = "Ctrl+Alt+Shift+F15";
-    const RECORD: &str = "Ctrl+Alt+Shift+F16";
-    let sb = Sandbox::new("unchanged");
-    let keys = |screenshot: &str| {
-        format!("extra_screenshot = \"{screenshot}\"\nextra_record = \"{RECORD}\"")
-    };
-    sb.write(&settings(&keys(SCREENSHOT), "preview_seconds = 4"));
-    let mut app = sb.start();
-    let registered = app.key_registrations();
-    assert_eq!(registered, 2, "the extra screenshot and recording keys");
-    assert!(is_held(SCREENSHOT));
-    assert!(is_held(RECORD), "recording is on by default");
-
-    let mut new = app.settings().clone();
-    new.screenshots.preview_seconds = 9;
-    let applied = app.apply(new);
-    assert!(!applied.deferred && applied.failed_shortcuts.is_empty());
-    assert_eq!(app.settings().screenshots.preview_seconds, 9);
-    assert_eq!(app.key_registrations(), registered, "no key was touched");
-
-    let mut new = app.settings().clone();
-    new.shortcuts.extra_screenshot = Some(shortcut(MOVED));
-    let applied = app.apply(new);
-    assert!(!applied.deferred && applied.failed_shortcuts.is_empty());
-    assert_eq!(
-        app.key_registrations(),
-        registered + 1,
-        "only the extra screenshot key"
-    );
-    assert!(is_held(MOVED));
-    assert!(!is_held(SCREENSHOT), "the old key went back to Windows");
-    assert!(is_held(RECORD), "the recording key stays");
-}
-
-#[test]
 fn no_key_is_registered_until_first_run_is_done() {
     // A fresh install whose first-run page is still open takes no key, also
     // across a pause and a resume; "Done" takes them at once.

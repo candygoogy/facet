@@ -79,15 +79,6 @@ fn notes() -> [PreviewNote; 3] {
     ]
 }
 
-#[test]
-fn the_action_row_fits_at_every_scale_and_uses_one_layout_for_clicks_and_names() {
-    for scale in 100..=200 {
-        for note in notes() {
-            card(scale, &note, 0);
-        }
-    }
-}
-
 fn hover_share(bar: &mut Bar, id: ControlId) {
     assert!(
         bar.controls

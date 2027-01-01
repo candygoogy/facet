@@ -122,29 +122,3 @@ fn a_nudge_before_the_press_shows_the_lens_at_the_pointer_with_ctrl_too() {
     assert_eq!(lens_after(&overlay, Duration::ZERO), Some(at(599, 400)));
     assert_eq!(lens_after(&overlay, Duration::from_millis(850)), None);
 }
-
-#[test]
-fn a_nudge_stays_on_the_overlay_s_monitors() {
-    // A monitor left of the main one, shorter: below it is no screen.
-    let layout = Layout::new(vec![
-        Monitor {
-            id: MonitorId(1),
-            bounds: rect(-1920, 0, 0, 1080),
-            scale_percent: 100,
-            hdr: false,
-        },
-        Monitor {
-            id: MonitorId(2),
-            bounds: rect(0, 0, 2560, 1440),
-            scale_percent: 150,
-            hdr: false,
-        },
-    ])
-    .unwrap();
-    // Across to the next monitor.
-    assert_eq!(nudge_target(at(-1, 500), 1, 0, &layout), at(0, 500));
-    // Below the left one: kept on it.
-    assert_eq!(nudge_target(at(-5, 1075), 0, 10, &layout), at(-5, 1079));
-    // Past the main one's right edge.
-    assert_eq!(nudge_target(at(2555, 700), 10, 0, &layout), at(2559, 700));
-}

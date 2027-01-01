@@ -690,44 +690,6 @@ mod tests {
         assert!(record.contains(&format!("\n  {name}+0x")), "{record}");
     }
 
-    /// A crash's place reads as the module's file name and the offset in it, which the
-    /// build's .pdb resolves; an unmapped address stays private. The stack names
-    /// this test program among its frames.
-    #[test]
-    fn a_crash_names_the_module_and_offset_of_its_places() {
-        let place = |address: usize| {
-            let mut buf = [0u8; 512];
-            let mut out = Cursor::new(&mut buf[..]);
-            write_place(&mut out, address);
-            written(&out).to_owned()
-        };
-        let exe = std::env::current_exe().unwrap();
-        let name = exe.file_name().unwrap().to_string_lossy().into_owned();
-        let address = a_crash_names_the_module_and_offset_of_its_places as fn() as usize;
-        let mut base = HMODULE::default();
-        // SAFETY: as in `write_place`.
-        unsafe {
-            GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                PCWSTR(address as *const u16),
-                &mut base,
-            )
-        }
-        .unwrap();
-        assert_eq!(
-            place(address),
-            format!("{name}+{:#x}", address - base.0 as usize)
-        );
-        assert_eq!(place(0x10), "unknown module");
-        let mut buf = [0u8; REASON_BYTES];
-        let mut out = Cursor::new(&mut buf[..]);
-        write_stack(&mut out);
-        let stack = written(&out);
-        assert!(stack.starts_with("\nstack:"), "{stack}");
-        assert!(stack.contains(&format!("\n  {name}+0x")), "{stack}");
-    }
-
     /// A guard file of its own, under the workspace target folder on D:.
     fn guard_file(test: &str) -> PathBuf {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))

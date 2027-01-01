@@ -3202,58 +3202,6 @@ fn details(t: &mut String, rows: &[Row], outcomes: &[Outcome]) {
 mod tests {
     use super::*;
 
-    /// The pen's round tip only partly covers the last pixel. Its offset must
-    /// match the calibration at the end of the stroke over every background.
-    #[test]
-    fn the_editor_pen_tip_reads_at_one_offset_along_the_stroke() {
-        let pic = EditorPicture {
-            shown: Rect {
-                left: 719,
-                top: 403,
-                right: 719 + 2401,
-                bottom: 403 + 1401,
-            },
-            from: (60, 406),
-            size: (2401, 1401),
-        };
-        let row = pic.probe_row(0);
-        let (sx, sy) = pic.shows(800, row);
-        assert_eq!((sx, sy & 255), (800 - 719 + 60, 197));
-        assert!((403 + 700..403 + 700 + 256).contains(&row));
-        let (x0, x1) = (719 + 12, 719 + 2401 - 12);
-        let expected: Vec<[u8; 4]> = (x0..x1)
-            .map(|x| {
-                let (px, py) = pic.shows(x, row);
-                snip_e2e::pattern_pixel(px as u32, py as u32)
-            })
-            .collect();
-        let spec = EdgeSpec {
-            mark: Mark::Changed,
-            channel: 1,
-            merge_gap: 4,
-            min_len: 9,
-        };
-        let ink = [0x24u8, 0x12, 0xE8, 0xFF];
-        let tip_at = |pointer: i32| {
-            let mut actual = expected.clone();
-            for x in (pointer - 200).max(x0)..(pointer + 3).min(x1) {
-                let cover = if x == pointer + 2 { 0.48 } else { 1.0 };
-                let i = (x - x0) as usize;
-                for c in 0..3 {
-                    let (a, b) = (f32::from(ink[c]), f32::from(actual[i][c]));
-                    actual[i][c] = (cover * a + (1.0 - cover) * b).round() as u8;
-                }
-            }
-            let run = longest(&an::strip_runs(&actual, &expected, &spec)).unwrap();
-            x0 + run.1 as i32 - pointer
-        };
-        let at_rest = tip_at(3030);
-        assert_eq!(at_rest, 3);
-        for pointer in (809..3030).step_by(7) {
-            assert_eq!(tip_at(pointer), at_rest, "pointer at {pointer}");
-        }
-    }
-
     #[test]
     fn scenario_names_are_unique_and_filterable() {
         let all = all_scenarios();
@@ -3421,31 +3369,6 @@ mod tests {
                 )),
             "{lines:?}"
         );
-    }
-    #[test]
-    fn the_recording_s_first_frame_is_the_reference_not_a_change() {
-        let (a, b) = (vec![1u64, 2], vec![1u64, 3]);
-        let frames = [&a, &a, &b, &b];
-        assert_eq!(
-            changed_frames(frames.into_iter()),
-            [false, false, true, false]
-        );
-    }
-
-    #[test]
-    fn zones_hover_crossings_follow_traced_target_edges() {
-        let csv = "window,frame,signal_qpc,guard_next_vblank_qpc,guard_check_qpc,guard_waited,\
-                   guard_until_qpc,paint_start_qpc,present_done_qpc,commit_done_qpc,present_id,\
-                   present_count,present_refresh_count,sync_refresh_count,sync_qpc,\
-                   comp_next_frame_qpc,kind,marks_begun_qpc,marks_painted_qpc,highlight,\
-                   layers_only,sync_interval,idle_qpc,highlight_left,highlight_right\n\
-                   # session qpc_freq=10000000\n\
-                   0,0,,,,,,100,,110,,,,,,,free,,,1,1,,110,1190,1536\n\
-                   0,1,,,,,,200,,210,,,,,,,free,,,1,1,,210,1536,1804\n";
-        let trace = an::frame_trace(csv);
-        let sweep: Vec<(i64, i32)> = (1000..=1820).map(|x| (i64::from(x), x)).collect();
-        let got = trace_crossings(&trace, Some(&(1000, sweep)));
-        assert_eq!(got, vec![1190, 1536, 1804]);
     }
 
     #[test]

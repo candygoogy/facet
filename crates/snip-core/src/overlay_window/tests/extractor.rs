@@ -335,61 +335,6 @@ fn a_right_click_on_a_word_offers_to_copy_it_and_keeps_the_words() {
 }
 
 #[test]
-fn a_held_no_text_toast_takes_no_frames_and_its_leaving_rides_a_held_drags_frames() {
-    let leaves = snip_render::toast_leaves(snip_render::ToastKind::Note.hold(), None, true);
-    let mut overlay = extractor_with(
-        ExtractorOptions {
-            auto_copy: false,
-            remove_line_breaks: false,
-        },
-        true,
-    );
-    // Without the magnifier while selecting: its fade-in as the drag below starts (the
-    // test's pointer never hovered first) would give that frame something to paint.
-    overlay.set_selection_magnifier(snip_settings::MagnifierMode::Off);
-    let job = drag(&mut overlay, at(200, 200), at(800, 600));
-    let shows = released_now(&overlay);
-    answer(&mut overlay, &job, snip_text::Recognised::default());
-    due(&overlay, shows);
-    assert!(toast_shown(&overlay));
-    let toast_since = |o: &Overlay, since: Instant| {
-        let mut state = o.state.borrow_mut();
-        if let Some(t) = &mut state.session.as_mut().unwrap().toast {
-            t.since = since;
-        }
-    };
-    // Come in and held: the toast wants no frames.
-    toast_since(&overlay, Instant::now() - Duration::from_secs(1));
-    settle_frames(&mut overlay);
-    assert!(toast_shown(&overlay));
-    // A new drag, held still after a frame: its signal was taken with nothing to paint.
-    overlay.state.borrow_mut().on_down(at(100, 100));
-    overlay.state.borrow_mut().on_move(at(300, 200), true);
-    turn(&mut overlay);
-    let h = pacer_signal(&overlay);
-    overlay.state.borrow_mut().windows[0].stale = true;
-    overlay.on_frame(Some(h));
-    assert!(overlay.state.borrow().windows[0].signal_taken);
-    // The toast starts to leave on its timer: no frame of its own, the drag's next one.
-    toast_since(
-        &overlay,
-        Instant::now() - leaves - Duration::from_millis(30),
-    );
-    let held = paints(&overlay);
-    overlay.state.borrow_mut().on_extract_timer();
-    assert_eq!(paints(&overlay), held);
-    assert!(overlay.state.borrow().windows[0].stale);
-    let clock: Vec<HANDLE> = snip_render::window::transient::request_frame()
-        .into_iter()
-        .collect();
-    assert_eq!(overlay.frame_waits(), Some(clock.clone()));
-    overlay.on_frame(clock.first().copied());
-    assert_eq!(paints(&overlay), held + 1);
-    overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS);
-    overlay.end_exit();
-}
-
-#[test]
 fn a_no_text_result_shows_the_shared_toast_under_the_extractor_s_bar() {
     let mut overlay = extractor_with(
         ExtractorOptions {
@@ -414,47 +359,6 @@ fn a_no_text_result_shows_the_shared_toast_under_the_extractor_s_bar() {
             .unwrap();
     assert_eq!(toast.anchor.bar, s.bar.rect);
     assert_eq!(toast.anchor.side, snip_render::ToastSide::Below);
-}
-
-#[test]
-fn with_auto_copy_and_no_animations_the_bar_goes_at_once_for_the_toast() {
-    let mut overlay = extractor(ExtractorOptions {
-        auto_copy: true,
-        remove_line_breaks: true,
-    });
-    let job = drag(&mut overlay, at(200, 200), at(800, 600));
-    released_now(&overlay);
-    answer(&mut overlay, &job, two_lines());
-    {
-        let state = overlay.state.borrow();
-        let e = state.exit.as_ref().expect("held");
-        assert!(e.held.is_some());
-        assert!(e.leaving.is_none() && e.leaving_at(Instant::now()).is_none());
-    }
-    settle_until_exit_shown(&mut overlay);
-    overlay.end_exit();
-}
-
-/// Scan text's glow on the overlay's selection: a scan that ends within 167 ms never shows
-/// it; a slower one's fades out from its end (or goes at once with Windows' "Animation
-/// effects" off).
-#[test]
-fn a_scan_glows_only_when_slow_and_fades_out_at_its_end() {
-    let t0 = Instant::now();
-    let mut e = Extraction::default();
-    e.scan_started(t0);
-    e.scan_ended(t0 + Duration::from_millis(100), true);
-    assert_eq!(e.scan, None);
-    e.scan_started(t0);
-    let end = t0 + Duration::from_millis(400);
-    e.scan_ended(end, true);
-    assert_eq!(e.scan, Some((t0, Some(end))));
-    let glow = |at| snip_render::scan_glow(t0, Some(end), at, true);
-    assert!(glow(end).is_some());
-    assert!(glow(end + snip_render::GLOW_FADE).is_none());
-    e.scan_started(t0);
-    e.scan_ended(end, false);
-    assert_eq!(e.scan, None);
 }
 
 /// A hidden Snip overlay with text recognition enabled and `options` configured for

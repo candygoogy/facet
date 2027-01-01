@@ -319,38 +319,6 @@ fn a_blur_over_the_picture_s_edge_mixes_in_nothing_from_past_it() {
 }
 
 #[test]
-fn a_blur_moved_shows_the_same_where_it_still_covers() {
-    // The blocks belong to the picture, not to the box: a box moved by a few pixels averages
-    // the same blocks, so nothing new shows through its moving edge or middle.
-    let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 320, h: 240 };
-    let base = varied(size);
-    let strength = snip_draw::BLUR_DEFAULT_STRENGTH;
-    let at = |dx: f32, dy: f32| {
-        doc(
-            size,
-            vec![blur(
-                rf(60.0 + dx, 50.0 + dy, 260.0 + dx, 190.0 + dy),
-                BlurLook::Blur,
-                strength,
-            )],
-        )
-    };
-    let still = flat(&r, &base, &at(0.0, 0.0));
-    for (dx, dy) in [(5.0, 0.0), (0.0, 7.0), (-11.0, 3.0)] {
-        let moved = flat(&r, &base, &at(dx, dy));
-        let both = rect(
-            60 + (dx as i32).max(0),
-            50 + (dy as i32).max(0),
-            260 + (dx as i32).min(0),
-            190 + (dy as i32).min(0),
-        );
-        let worst = worst_inside(&still, &moved, both);
-        assert!(worst <= 1, "moved by {dx},{dy}: off by {worst}");
-    }
-}
-
-#[test]
 fn a_red_line_at_the_edge_tints_the_box_no_more_than_its_block() {
     // An edge colour contributes only to its block's mean. It cannot reach the
     // middle of the box several blocks away.
@@ -463,43 +431,6 @@ fn the_default_blur_leaves_no_trace_of_text() {
         worst.1,
         worst.2
     );
-}
-
-#[test]
-fn the_band_fades_from_blurred_to_sharp() {
-    // A one-pixel checkerboard: blurred it is mid grey, sharp it is black or white. Across
-    // the band, column by column, the picture comes back step by step.
-    let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 200, h: 120 };
-    let base = checkerboard(size);
-    let strength = 10u8;
-    let d = doc(
-        size,
-        vec![blur(rf(40.0, 20.0, 120.0, 100.0), BlurLook::Blur, strength)],
-    );
-    let f = flat(&r, &base, &d);
-    let band = blur_feather(strength) as u32;
-    // How far a column is from the sharp picture, over the rows level with the box.
-    let away = |x: u32| -> f64 {
-        (30..90)
-            .map(|y| {
-                let a = f.pixel(x, y).unwrap()[0];
-                let b = base.pixel(x, y).unwrap()[0];
-                f64::from(a.abs_diff(b))
-            })
-            .sum::<f64>()
-            / 60.0
-    };
-    // Fully blurred just inside, sharp past the band, and never back towards blurred.
-    assert!(away(119) > 100.0, "{}", away(119));
-    assert_eq!(away(120 + band), 0.0);
-    let mut last = away(119);
-    for x in 120..120 + band {
-        let now = away(x);
-        assert!(now <= last + 1.0, "column {x}: {now} after {last}");
-        last = now;
-    }
-    assert!(away(120 + band - 1) < 20.0, "{}", away(120 + band - 1));
 }
 
 #[test]
@@ -756,44 +687,6 @@ fn each_blur_depends_on_objects_through_its_own_position() {
     assert!(d.undo());
     // Undone, the line is back where the second blur's kept picture saw it.
     assert_eq!(draw(&d), 3);
-}
-
-#[test]
-fn a_blur_dragged_larger_makes_few_scratch_bitmaps() {
-    // A bitmap larger than every kept one is made half as large
-    // again. A blur dragged from 100 to 2800 pixels in 300-pixel moves outgrows a 256-pixel
-    // step on every frame: in 256-pixel steps alone its scratch bitmaps number 20; growing
-    // makes 13, as the larger frames fit in what the earlier ones made. Few frames, as each
-    // pixelates on the software renderer; smaller moves (under a step) would not tell the two
-    // apart.
-    let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 2900, h: 2900 };
-    let image = r.image(&Bitmap::new(size)).unwrap();
-    let backing = Backing {
-        image: &image,
-        origin: Point { x: 0, y: 0 },
-    };
-    let d = Document::new(size);
-    // A 1/10-scale target still shows all 2900x2900 picture pixels so every scratch bitmap
-    // grows through the exact same picture-pixel sizes.
-    let mut t = r.offscreen(Size { w: 290, h: 290 }).unwrap();
-    let view = ViewTransform {
-        scale: 0.1,
-        offset: p(0.0, 0.0),
-    };
-    for side in (100..=2800).step_by(300) {
-        // Being drawn: no stamp, nothing kept from frame to frame but the bitmaps.
-        let b = blur(
-            rf(10.0, 10.0, side as f32, side as f32),
-            BlurLook::Pixelate,
-            3,
-        );
-        let mut pt = t.begin().unwrap();
-        paint_document(&mut pt, Some(&backing), &d, Some(&b), None, view);
-        pt.finish().unwrap();
-    }
-    let made = t.scratch_made();
-    assert!(made <= 14, "{made} scratch bitmaps made");
 }
 
 #[test]

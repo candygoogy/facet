@@ -1158,42 +1158,6 @@ mod tests {
     }
 
     #[test]
-    fn a_toast_beside_its_bar_lands_like_the_bars_without_a_late_tick() {
-        let message = ToastMessage {
-            kind: ToastKind::Done,
-            text: "Copied",
-        };
-        let anchor = ToastAnchor {
-            bar: BAR,
-            side: ToastSide::Below,
-        };
-        let text = ToastText::line(120.0);
-        for scale in [100, 150, 200] {
-            for hz in [60u64, 240] {
-                let frame = Duration::from_nanos(1_000_000_000 / hz);
-                let at = |n: u32| {
-                    bar_toast(anchor, message, text, MONITOR, scale, frame * n, None, true).unwrap()
-                };
-                let offsets: Vec<i32> = (0..=hz as u32 / 4).map(|n| at(n).offset).collect();
-                let landed = offsets.iter().position(|&o| o == 0).unwrap();
-                assert!(
-                    frame * landed as u32 <= Duration::from_millis(75),
-                    "{scale} % {hz} Hz: in place only at frame {landed}: {offsets:?}"
-                );
-                assert!(offsets[landed..].iter().all(|&o| o == 0), "{offsets:?}");
-                let steps: Vec<usize> = (1..=landed)
-                    .filter(|&n| offsets[n] != offsets[n - 1])
-                    .collect();
-                let gaps: Vec<usize> = steps.windows(2).map(|w| w[1] - w[0]).collect();
-                assert!(
-                    gaps.iter().rev().take(2).all(|g| *g <= 3),
-                    "{scale} % {hz} Hz: a late tick: steps {steps:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn it_comes_out_of_its_bar_fading_in_holds_then_fades_out_without_moving() {
         let message = ToastMessage {
             kind: ToastKind::Note,

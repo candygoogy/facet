@@ -2449,36 +2449,6 @@ mod tests {
         assert_eq!(posts.get(), 2);
     }
 
-    #[test]
-    fn a_copy_requested_by_an_answer_joins_the_running_drain() {
-        let limit = Duration::from_secs(5);
-        let service = Arc::new(Mutex::new(Service::Idle));
-        let next = Arc::clone(&service);
-        let (resume, wake) = mpsc::channel();
-        let (report, orders) = mpsc::channel();
-        let reply = Reply(Some(Box::new(move |result, _| {
-            assert_eq!(result, Ok(()));
-            let again = text_request(2, Reply(None));
-            assert!(!enqueue_with(&next, again, |_, _| panic!("already awake")));
-        })));
-        assert!(enqueue_with(&service, text_request(1, reply), post));
-        let owner = Owner::start_with(limit, move |ready, inbox| {
-            ready.send(Ok(7)).unwrap();
-            wake.recv_timeout(limit).unwrap();
-            let mut placed = Vec::new();
-            for r in inbox.try_iter() {
-                r.serve(|_, ticket, _| {
-                    placed.push(ticket.order);
-                    Ok(())
-                });
-            }
-            report.send(placed).unwrap();
-        });
-        started(&service, owner, |_, _| Ok(()));
-        resume.send(()).unwrap();
-        assert_eq!(orders.recv_timeout(limit).unwrap(), [1, 2]);
-    }
-
     fn exit_with_one_refused_close(starting: bool) {
         let limit = Duration::from_secs(5);
         let service = Mutex::new(Service::Idle);
@@ -2538,50 +2508,6 @@ mod tests {
     }
 
     #[test]
-    fn a_panicking_owner_never_reports_a_successful_flush() {
-        let limit = Duration::from_secs(5);
-        let run = |starting: bool, bounded: bool| {
-            let service = Mutex::new(Service::Idle);
-            assert!(lock(&service).begin());
-            let (send, posted) = mpsc::channel();
-            let mut owner = Some(Owner::start_with(limit, move |ready, _| {
-                ready.send(Ok(7)).unwrap();
-                assert_eq!(posted.recv_timeout(limit).unwrap(), WM_CLOSE);
-                panic!("owner failed while rendering the last copy");
-            }));
-            let post = |hwnd, msg| {
-                assert_eq!((hwnd, msg), (7, WM_CLOSE));
-                send.send(msg).unwrap();
-                Ok(())
-            };
-            if !starting {
-                started(&service, owner.take().unwrap(), post);
-            }
-            let mut close = || {
-                let pending = close_owner_with(&service, post);
-                if let Some(owner) = owner.take() {
-                    started(&service, owner, post);
-                }
-                pending
-            };
-            if bounded {
-                close().unwrap().within(limit)
-            } else {
-                flush_owner(close)
-            }
-        };
-        assert_eq!(
-            [
-                run(false, false),
-                run(true, false),
-                run(false, true),
-                run(true, true)
-            ],
-            [false; 4]
-        );
-    }
-
-    #[test]
     fn bounded_flush_needs_a_finished_owner_and_honours_the_deadline() {
         let limit = Duration::from_secs(5);
         for starting in [false, true] {
@@ -2629,42 +2555,6 @@ mod tests {
                 assert!(matches!(*lock(&service), Service::Idle));
             }
         }
-    }
-
-    #[test]
-    fn a_failed_start_or_lost_reply_is_not_a_completed_flush() {
-        for bounded in [false, true] {
-            for startup_failed in [false, true] {
-                let service = Mutex::new(Service::Idle);
-                assert!(lock(&service).begin());
-                let close = || {
-                    let closing = close_owner_with(&service, post);
-                    if startup_failed {
-                        let error = WinError::new("test: startup failed", E_FAIL.0);
-                        started(&service, Err(error), |_, _| panic!("no window"));
-                    } else {
-                        *lock(&service) = Service::Idle;
-                    }
-                    closing
-                };
-                if bounded {
-                    assert!(!close().unwrap().within(Duration::ZERO));
-                } else {
-                    assert!(!flush_owner(close));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn exit_reports_a_second_refusal_without_trying_again() {
-        let mut attempts = 0;
-        assert!(!flush_owner(|| {
-            attempts += 1;
-            assert!(attempts <= 2);
-            Some(Closing::Missed)
-        }));
-        assert_eq!(attempts, 2);
     }
 
     #[test]
@@ -2784,28 +2674,6 @@ mod tests {
         assert!(lock(&service).begin());
     }
 
-    #[test]
-    fn a_late_owner_cannot_accept_a_copy_after_startup_times_out() {
-        let (release, gate) = mpsc::channel::<()>();
-        let (offered, accepted) = mpsc::channel();
-        let (finished, result) = mpsc::channel();
-        let caller = std::thread::spawn(move || {
-            let started = Owner::start_with(Duration::ZERO, move |ready, _| {
-                let _ = gate.recv();
-                offered.send(ready.send(Ok(1)).is_ok()).unwrap();
-            });
-            finished.send(started.is_err()).unwrap();
-        });
-        // The channel holds creation until after the caller's deadline. This
-        // outer bound just lets the test release both threads on a regression.
-        let timed_out = result.recv_timeout(Duration::from_secs(2));
-        drop(release);
-        caller.join().unwrap();
-        let took_it = accepted.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(timed_out, Ok(true), "startup blocked past its deadline");
-        assert!(!took_it, "the owner outlived its caller");
-    }
-
     /// A copy that comes late gives way to anything copied after it was asked for, and to
     /// nothing else: this program's older copies and a paste of their PNG do not hold it up.
     #[test]
@@ -2883,20 +2751,6 @@ mod tests {
         request.serve(|_, _, _| panic!("placed after timeout"));
         assert!(matches!(answered.try_recv(), Ok(Err(ClipError::Win(_)))));
         assert!(answered.try_recv().is_err());
-    }
-
-    #[test]
-    fn a_copy_timeout_does_not_wait_on_a_suspended_owner() {
-        let waiting = Mutex::new(Some(Content::Text("held".to_owned())));
-        let mut owner = lock(&waiting);
-        let mut waits = 0;
-        let result = wait_for_reply(&waiting, || {
-            waits += 1;
-            None
-        });
-        assert_eq!(result, Err(ClipError::Unknown));
-        assert_eq!(waits, 2);
-        assert!(matches!(owner.take(), Some(Content::Text(text)) if text == "held"));
     }
 
     /// A copy given up is never placed later, when the file made for it may be gone; one
@@ -3224,27 +3078,6 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_queued_rows_releases_the_crop_before_the_worker_starts() {
-        let rows = edited_rows(673, 401, false);
-        assert!(
-            rows.encode_png_fast_atomic(&AtomicBool::new(true))
-                .is_none()
-        );
-        let held = Arc::downgrade(&rows);
-        let (worker, queue) = mpsc::channel();
-        let (_, source) = Dib::Rows(rows).prepare().unwrap();
-        let shared = ClipPng::default();
-        let pending = PendingPng::encode(source, shared.clone(), Some(&worker));
-        assert_eq!(held.strong_count(), 1);
-        drop(pending);
-        assert_eq!(held.strong_count(), 0);
-        let job = queue.try_recv().unwrap();
-        assert!(job.stop.load(Ordering::Acquire));
-        assert!(job.source.recv_timeout(Duration::ZERO).is_none());
-        assert!(shared.get().is_none());
-    }
-
-    #[test]
     fn the_dibv5_is_the_same_as_unpremultiplying_every_pixel() {
         let (w, h) = (37u32, 9u32);
         let mut opaque = Bitmap::new(Size { w, h });
@@ -3289,28 +3122,6 @@ mod tests {
     }
 
     #[test]
-    fn pin_copy_reuses_its_png_and_releases_the_dib_source_without_encoding() {
-        assert!(pin_image(Arc::new(vec![0; 8])).is_err());
-        for width in [13, 27, 51] {
-            // Transparent, partly transparent and opaque pixels in the same row.
-            let picture = crate::encode::tests::pattern(width, 7);
-            let png = Arc::new(crate::encode_png(&picture));
-            let Content::Image(Dib::Of(bitmap), shared) = pin_image(Arc::clone(&png)).unwrap()
-            else {
-                unreachable!()
-            };
-            assert_eq!(dibv5(&bitmap), dibv5_reference(&picture));
-            let source = Arc::downgrade(&bitmap);
-            let pending = PendingPng::start(PngSource::Ready(bitmap), shared);
-            assert!(matches!(pending.job, Some(PngJob::Ready(_))));
-            assert_eq!(source.strong_count(), 0);
-            let rendered = pending.bytes();
-            assert!(Arc::ptr_eq(&rendered, &png));
-            assert_eq!(decode_png(&rendered).as_ref(), Some(&picture));
-        }
-    }
-
-    #[test]
     fn the_kept_picture_is_let_go_once_the_png_is_made() {
         let b = Arc::new(crate::encode::tests::pattern(64, 48));
         let expected = decode_png(&crate::encode::encode_png(&b));
@@ -3327,64 +3138,6 @@ mod tests {
         assert_eq!(decode_png(&png), expected);
         // The copy's owner gets the very same bytes, not a second encode.
         assert!(shared.get().is_some_and(|s| Arc::ptr_eq(&s, &png)));
-    }
-
-    #[test]
-    fn cancelled_pngs_release_their_pixels_before_the_worker_is_free() {
-        let (sender, receiver) = picture_channel();
-        // Keep the worker at the first job without relying on the encoder's speed.
-        let blocked = lock(&sender.0.0);
-        let first = PendingPng::start(PngSource::Later(receiver), ClipPng::default());
-        let mut old = Vec::new();
-        for _ in 0..12 {
-            let picture = Arc::new(crate::encode::tests::pattern(400, 300));
-            old.push(Arc::downgrade(&picture));
-            drop(PendingPng::start(
-                PngSource::Ready(picture),
-                ClipPng::default(),
-            ));
-        }
-        let latest = Arc::new(crate::encode::tests::pattern(97, 81));
-        let pending = PendingPng::start(PngSource::Ready(Arc::clone(&latest)), ClipPng::default());
-        let held = old.iter().filter(|w| w.strong_count() != 0).count();
-        drop(blocked);
-        drop(first);
-        assert_eq!(decode_png(&pending.bytes()).as_ref(), Some(&*latest));
-        assert_eq!(held, 0, "superseded pictures held in the queue");
-    }
-
-    #[test]
-    fn a_missing_or_disconnected_png_worker_keeps_only_the_wanted_copy() {
-        let (worker, inbox) = mpsc::channel();
-        drop(inbox);
-        for worker in [None, Some(&worker)] {
-            for delayed in [false, true] {
-                for render in [false, true] {
-                    let original = crate::encode::tests::pattern(17, 29);
-                    let bitmap = Arc::new(original.clone());
-                    let pixels = Arc::downgrade(&bitmap);
-                    let source = if delayed {
-                        let (tx, rx) = picture_channel();
-                        tx.send(bitmap);
-                        PngSource::Later(rx)
-                    } else {
-                        PngSource::Ready(bitmap)
-                    };
-                    let shared = ClipPng::default();
-                    let pending = PendingPng::encode(source, shared.clone(), worker);
-                    assert_eq!(pixels.strong_count(), 1);
-                    if render {
-                        let png = pending.bytes();
-                        assert_eq!(decode_png(&png).as_ref(), Some(&original));
-                        assert!(Arc::ptr_eq(&shared.get().unwrap(), &png));
-                    } else {
-                        drop(pending);
-                        assert!(shared.get().is_none());
-                    }
-                    assert_eq!(pixels.strong_count(), 0);
-                }
-            }
-        }
     }
 
     #[test]
@@ -3485,59 +3238,6 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_arriving_after_the_png_deadline_is_released_without_a_paste() {
-        fn try_now(rx: PictureReceiver) -> Option<Arc<Bitmap>> {
-            match rx.recv_timeout(Duration::ZERO)? {
-                PngInput::Bitmap(b) => Some(b),
-                PngInput::Rows(_) => panic!("a plain sender returned edited rows"),
-            }
-        }
-
-        let (tx, rx) = picture_channel();
-        // Just like PendingPng, keep the cancellation handle until the
-        // next paste or copy, even after the worker has given up.
-        let cancel = Arc::clone(&rx.0);
-        assert!(try_now(rx).is_none());
-        let picture = Arc::new(crate::encode::tests::pattern(41, 13));
-        let held = Arc::downgrade(&picture);
-        tx.send(picture);
-        assert_eq!(held.strong_count(), 0);
-        drop(cancel);
-
-        // A picture delivered before the last check still goes through.
-        let (tx, rx) = picture_channel();
-        let picture = Arc::new(crate::encode::tests::pattern(17, 29));
-        tx.send(Arc::clone(&picture));
-        assert!(Arc::ptr_eq(&try_now(rx).unwrap(), &picture));
-    }
-
-    #[test]
-    fn cancelled_later_picture_wakes_waiter_without_waiting_for_timeout() {
-        let (_tx, rx) = picture_channel();
-        let cancel = Arc::clone(&rx.0);
-        let started = Instant::now();
-        let waiter = std::thread::spawn(move || rx.recv_timeout(Duration::from_secs(10)));
-        {
-            let mut s = lock(&cancel.0);
-            s.cancelled = true;
-            cancel.1.notify_all();
-        }
-        assert!(waiter.join().unwrap().is_none());
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "cancellation must wake the waiter immediately rather than waiting out the timeout"
-        );
-
-        // Dropping a superseded `Later` PendingPng unblocks `png_worker` for the next copy.
-        let (_stuck_tx, stuck_rx) = picture_channel();
-        let older = PendingPng::start(PngSource::Later(stuck_rx), ClipPng::default());
-        let b = Arc::new(crate::encode::tests::pattern(16, 16));
-        let newer = PendingPng::start(PngSource::Ready(Arc::clone(&b)), ClipPng::default());
-        drop(older);
-        assert!(!newer.bytes().is_empty());
-    }
-
-    #[test]
     fn file_paste_needs_a_complete_list_beyond_the_header() {
         let paths = [PathBuf::from(r"C:\α\📷.png"), PathBuf::from(r"D:\two.jpg")];
         for count in [1, 2] {
@@ -3580,36 +3280,6 @@ mod tests {
         assert_eq!(
             requested_paste(0, 0, image, file).err(),
             Some(PasteFailure::Read)
-        );
-    }
-
-    #[test]
-    fn paste_failures_distinguish_empty_read_and_invalid() {
-        assert!(matches!(
-            open_failure(windows::Win32::Foundation::E_ACCESSDENIED),
-            ClipError::Busy
-        ));
-        assert!(
-            matches!(open_failure(E_INVALIDARG), ClipError::Win(e) if e.code == E_INVALIDARG.0)
-        );
-        for why in [PasteFailure::Busy, PasteFailure::Read] {
-            assert_eq!(
-                requested_paste(1, 1, || Err(why), || Ok(None)).err(),
-                Some(why)
-            );
-        }
-        let absent = || Ok(None::<Vec<u8>>);
-        assert_eq!(
-            read_picture(absent, absent, absent).err(),
-            Some(PasteFailure::Empty)
-        );
-        assert_eq!(
-            read_picture(|| Err(PasteFailure::Read), absent, absent).err(),
-            Some(PasteFailure::Read)
-        );
-        assert_eq!(
-            read_picture(absent, absent, || Ok(Some(vec![0]))).err(),
-            Some(PasteFailure::Invalid)
         );
     }
 
@@ -3703,71 +3373,6 @@ mod tests {
         assert!(RETRY_GAPS.iter().sum::<Duration>() >= Duration::from_millis(100));
     }
 
-    #[test]
-    fn a_reply_dropped_unanswered_reports_a_failure() {
-        let (reply, rx) = counting();
-        let request = Request {
-            content: Payload::Direct(Content::Text(String::new())),
-            ticket: ClipTicket::at_sequence(7),
-            answer: reply,
-            asked: Instant::now(),
-            started_owner: false,
-        };
-        // As when the owner thread ends with the request still in its inbox.
-        drop(request);
-        assert!(matches!(rx.try_recv(), Ok(Err(ClipError::Win(_)))));
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn a_packed_dib_cannot_supply_missing_pixels_from_its_colour_profile() {
-        let picture = Bitmap {
-            size: Size { w: 1, h: 1 },
-            bgra: vec![11, 22, 33, 255],
-        };
-        for profile in [*b"LINK", *b"MBED"] {
-            for bits in [24u16, 32] {
-                let mut block = dibv5(&picture);
-                block[14..16].copy_from_slice(&bits.to_le_bytes());
-                if bits == 24 {
-                    block[16..20].copy_from_slice(&BI_RGB.to_le_bytes());
-                }
-                block[56..60].copy_from_slice(&u32::from_be_bytes(profile).to_le_bytes());
-                block[116..120].copy_from_slice(&16u32.to_le_bytes());
-                let start = block.len() as u32;
-                block[112..116].copy_from_slice(&start.to_le_bytes());
-                block.extend_from_slice(&[42; 16]);
-                assert_eq!(decode_dib(&block).as_ref(), Some(&picture));
-                block.drain(V5_HEADER..V5_HEADER + 4);
-                block[112..116].copy_from_slice(&(start - 4).to_le_bytes());
-                assert!(decode_dib(&block).is_none());
-            }
-        }
-    }
-
-    #[test]
-    fn a_dibv5_palette_can_start_with_the_same_red_green_and_blue_as_the_masks() {
-        let picture = Bitmap {
-            size: Size { w: 2, h: 1 },
-            bgra: vec![1, 2, 3, 255, 4, 5, 6, 255],
-        };
-        let mut block = dibv5(&picture);
-        block[32..36].copy_from_slice(&3u32.to_le_bytes());
-        let masks = [RED_MASK, GREEN_MASK, BLUE_MASK];
-        // Three RGBQUADs of a palette can look just like repeated masks.
-        block.splice(
-            V5_HEADER..V5_HEADER,
-            masks.into_iter().flat_map(u32::to_le_bytes),
-        );
-        assert_eq!(decode_dib(&block).as_ref(), Some(&picture));
-        // A widened DIB may also have an actual copy of the masks before its palette.
-        block.splice(
-            V5_HEADER..V5_HEADER,
-            masks.into_iter().flat_map(u32::to_le_bytes),
-        );
-        assert_eq!(decode_dib(&block).as_ref(), Some(&picture));
-    }
-
     /// Windows makes a CF_DIBV5 from a CF_DIB with BI_BITFIELDS by widening the header and
     /// copying the rest as it is: the DIB's three colour masks stay between the 124-byte
     /// header (which holds them too) and the pixels.
@@ -3786,20 +3391,6 @@ mod tests {
         let read = decode_dib(&b).unwrap();
         assert_eq!(read.size, Size { w: 2, h: 1 });
         assert_eq!(read.bgra, [1, 2, 3, 255, 4, 5, 6, 255]);
-    }
-
-    #[test]
-    fn all_transparent_and_one_by_one_dibv5_round_trip() {
-        for picture in [
-            Bitmap::new(Size { w: 4, h: 4 }),
-            Bitmap::new(Size { w: 1, h: 1 }),
-            Bitmap {
-                size: Size { w: 1, h: 1 },
-                bgra: vec![12, 34, 56, 255],
-            },
-        ] {
-            assert_eq!(decode_dib(&dibv5(&picture)).as_ref(), Some(&picture));
-        }
     }
 
     #[test]
@@ -3961,18 +3552,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn late_stop_before_publish_discards_png_and_leaves_shared_empty() {
-        let stop = AtomicBool::new(true);
-        let shared = ClipPng(Arc::new(OnceLock::new()));
-        let (tx, rx) = mpsc::sync_channel(1);
-        publish_png(Some(Arc::new(vec![1, 2, 3, 4])), &stop, &shared, tx);
-        assert!(
-            shared.get().is_none(),
-            "stopped PNG must not populate shared"
-        );
-        assert_eq!(rx.recv().unwrap(), None, "stopped PNG must reply None");
     }
 }

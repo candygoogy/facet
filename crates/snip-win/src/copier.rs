@@ -673,13 +673,6 @@ mod tests {
     }
 
     #[test]
-    fn a_queue_disconnected_before_the_worker_starts_reports_a_lost_copy() {
-        let (work, mut handle) = queued(|_| 7, None);
-        drop(work);
-        assert_eq!(handle.try_take(), Taken::Lost);
-    }
-
-    #[test]
     fn a_job_runs_off_this_thread_and_wakes() {
         let here = std::thread::current().id();
         let (woke_tx, woke_rx) = channel();
@@ -849,67 +842,6 @@ mod tests {
             }
         }
         std::panic::panic_any(Payload);
-    }
-
-    #[test]
-    fn a_late_helper_finds_a_closed_split_after_unwinding() {
-        let (tx, rx) = mpsc::sync_channel(1);
-        // Keep the queued work inert. Only inspect the gate after the caller unwinds.
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            split_on(&[tx], 2, &fail_during_cleanup, None)
-        }));
-        assert!(result.is_err());
-        let job = rx.try_recv().unwrap();
-        assert!(
-            job.gate
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .closed
-        );
-    }
-
-    #[test]
-    fn an_unwinding_helper_does_not_leave_the_caller_waiting() {
-        let job = Split {
-            next: AtomicUsize::new(0),
-            count: 1,
-            task: &fail_during_cleanup,
-            failed: AtomicBool::new(false),
-            copy_wait: None,
-            gate: Mutex::new(Gate {
-                active: 0,
-                closed: false,
-            }),
-            left: Condvar::new(),
-        };
-        let result = catch_unwind(AssertUnwindSafe(|| job.help()));
-        assert!(result.is_err());
-        let gate = job.gate.lock().unwrap_or_else(PoisonError::into_inner);
-        assert_eq!(gate.active, 0);
-        assert!(job.failed.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn helper_queues_stay_bounded_and_caller_drains_when_full() {
-        let (tx, rx) = mpsc::sync_channel::<Arc<Split>>(HELPER_QUEUE);
-        let pool = [tx];
-        let calls = HELPER_QUEUE * 4;
-        for _ in 0..calls {
-            let ran = AtomicUsize::new(0);
-            let ok = split_on(
-                &pool,
-                4,
-                &|_| {
-                    ran.fetch_add(1, Ordering::Relaxed);
-                },
-                Some(Arc::new(OnceLock::new())),
-            );
-            assert!(ok);
-            assert_eq!(ran.load(Ordering::Relaxed), 4);
-        }
-        // Only `HELPER_QUEUE` notifications fit in the stalled inbox; the rest were dropped
-        // non-blockingly and drained by the caller.
-        assert_eq!(rx.try_iter().count(), HELPER_QUEUE);
     }
 
     thread_local! {

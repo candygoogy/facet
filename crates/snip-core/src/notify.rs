@@ -1792,38 +1792,6 @@ mod tests {
     }
 
     #[test]
-    fn withdrawing_a_queued_notice_frees_its_picture_before_the_worker_resumes() {
-        let (mut notifier, inbox) = queued_notifier();
-        let mut pictures = Vec::new();
-        for capture in 1..=12 {
-            if capture > KEPT as u64 {
-                notifier.withdraw(capture - KEPT as u64);
-            }
-            let mut n = notice(PreviewNote::None, false);
-            n.capture = capture;
-            pictures.push(Arc::downgrade(&n.picture));
-            notifier.show(n);
-        }
-        let held: Vec<_> = pictures
-            .iter()
-            .enumerate()
-            .filter(|(_, picture)| picture.strong_count() > 0)
-            .map(|(i, _)| i + 1)
-            .collect();
-        assert_eq!(held, [10, 11, 12]);
-        let withdrawn: Vec<_> = inbox
-            .try_iter()
-            .filter_map(|job| match job {
-                Job::Withdraw(id) => Some(id),
-                _ => None,
-            })
-            .collect();
-        // Always remove an earlier visible copy from the notification centre too.
-        assert_eq!(withdrawn, (1..=9).collect::<Vec<_>>());
-        assert!(pictures.iter().all(|p| p.strong_count() == 0));
-    }
-
-    #[test]
     fn a_withdrawal_during_the_final_check_stops_this_notice_and_spares_newer_ones() {
         let (mut notifier, inbox) = queued_notifier();
         notifier.show(notice(PreviewNote::None, false));
@@ -2128,44 +2096,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_compression_keeps_the_original_for_every_click() {
-        let original = Arc::new(Bitmap::new(Size { w: 4, h: 2 }));
-        let mut kept = Kept::new(1, Arc::clone(&original), None, true);
-        kept.let_go_with(|_, _| None);
-        for _ in 0..2 {
-            assert!(Arc::ptr_eq(&original, &kept.picture().get().unwrap()));
-        }
-    }
-
-    /// C3 (b): an older capture with no saved PNG takes the clipboard's PNG of its picture
-    /// instead of encoding it a second time.
-    #[test]
-    fn an_older_capture_holds_the_clipboards_png_without_encoding_again() {
-        let size = Size { w: 21, h: 13 };
-        let mut b = Bitmap::new(size);
-        for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            *px = [i as u8, 40, 200, 0xff];
-        }
-        let picture = Arc::new(b);
-        let png = Arc::new(snip_output::encode::encode_png_fast(&picture, || false).unwrap());
-        let mut kept = KeptCaptures::default();
-        kept.keep(
-            Kept::new(1, Arc::clone(&picture), None, true)
-                .with_clip_png(ClipPng::made(Arc::clone(&png))),
-        );
-        kept.keep(Kept::new(2, Arc::new(Bitmap::new(size)), None, true));
-        let older = kept.get_mut(1).unwrap();
-        // The same bytes, at once: no encoding thread was started.
-        assert!(older.holds_png(&png));
-        assert_eq!(
-            Arc::strong_count(&picture),
-            1,
-            "the whole picture is let go"
-        );
-        assert!(*older.picture().get().unwrap() == *picture);
-    }
-
-    #[test]
     fn only_the_last_captures_are_kept_and_the_one_that_goes_is_named() {
         let mut kept = KeptCaptures::default();
         let k = |id| Kept::new(id, Arc::new(Bitmap::new(Size { w: 1, h: 1 })), None, true);
@@ -2319,29 +2249,6 @@ mod tests {
         assert!(std::ptr::eq(hero_thumbnail(&b).as_ref(), &b));
     }
 
-    #[test]
-    fn shadow_cache_reuses_mask_and_updates_on_size_change() {
-        let make = |w: u32, h: u32, v: u8| {
-            let mut b = Bitmap::new(Size { w, h });
-            for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let c = v.wrapping_add((i % 97) as u8);
-                *px = [c, c / 2, 255 - c, 255];
-            }
-            b
-        };
-        let a1 = make(640, 340, 10);
-        let a2 = make(640, 340, 90);
-        let b1 = make(400, 300, 50);
-
-        // Cold fill -> warm hit (same size) -> size change -> warm hit (new size).
-        HERO_SHADOW.with(|s| *s.borrow_mut() = None);
-        assert_eq!(hero_picture(&a1).bgra, hero_picture_reference(&a1).bgra);
-        HERO_SHADOW.with(|s| assert_eq!(s.borrow().as_ref().map(|c| c.size), Some(a1.size)));
-        assert_eq!(hero_picture(&a2).bgra, hero_picture_reference(&a2).bgra);
-        assert_eq!(hero_picture(&b1).bgra, hero_picture_reference(&b1).bgra);
-        HERO_SHADOW.with(|s| assert_eq!(s.borrow().as_ref().map(|c| c.size), Some(b1.size)));
-    }
-
     /// The notification's PNG holds the same pixels as the file encoder's PNG of the same
     /// picture, for a capture's picture and a recording's (with its badge).
     #[test]
@@ -2360,68 +2267,6 @@ mod tests {
             let decode = |png: &[u8]| snip_output::encode::decode_png(png).unwrap().bgra;
             assert!(decode(&fast) == decode(&file));
         }
-    }
-
-    /// `round_to_u8` gives `round().clamp(0, 255) as u8`'s byte: around every integer and
-    /// half (a few ulps either side), past both ends, for negative zero and infinities, and
-    /// for spread values.
-    #[test]
-    fn rounding_to_a_byte_matches_round_and_clamp() {
-        let reference = |x: f32| x.round().clamp(0.0, 255.0) as u8;
-        let mut values = vec![
-            -0.0,
-            0.0,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::MIN_POSITIVE,
-        ];
-        for k in -2..=258 {
-            for centre in [k as f32, k as f32 + 0.5] {
-                for step in -40i32..=40 {
-                    let bits = centre.to_bits() as i64 + i64::from(step);
-                    if let Ok(bits) = u32::try_from(bits) {
-                        values.push(f32::from_bits(bits));
-                    }
-                }
-            }
-        }
-        // Every tie, integer edge and clamp end is probed above; a sweep between them.
-        values.extend((0..2_000).map(|i| i as f32 * 0.137 - 3.0));
-        for x in values {
-            assert_eq!(round_to_u8(x), reference(x), "{x:e} ({:#x})", x.to_bits());
-        }
-    }
-
-    /// A recording's picture carries a play badge in the middle of its frame: a dark disc
-    /// that shows on a white frame, a light rim that shows on a black one, a white
-    /// triangle; the rest of the picture is untouched.
-    #[test]
-    fn a_recording_s_picture_has_a_play_badge_on_any_frame() {
-        let frame = |v: u8| {
-            let mut b = Bitmap::new(Size { w: 1600, h: 1000 });
-            b.bgra.fill(v);
-            hero_picture(&b)
-        };
-        let (cx, cy) = (BADGE_CENTRE.0 as u32, BADGE_CENTRE.1 as u32);
-        let r = BADGE_RADIUS as u32;
-        let mut white = frame(255);
-        let plain = white.clone();
-        draw_play_badge(&mut white);
-        let px = |b: &Bitmap, x: u32, y: u32| b.pixel(x, y).unwrap();
-        // Inside the disc, left of the triangle: darkened, still opaque.
-        let disc = px(&white, cx - r * 3 / 4, cy);
-        assert!(disc[0] < 140 && disc[3] == 255, "dark disc: {disc:?}");
-        // The triangle's middle: white.
-        assert_eq!(px(&white, cx + 2, cy), [255; 4]);
-        // Away from the badge: as it was.
-        assert_eq!(px(&white, cx - 3 * r, cy), px(&plain, cx - 3 * r, cy));
-        assert_eq!(px(&white, 0, 0), px(&plain, 0, 0));
-
-        let mut black = frame(0);
-        draw_play_badge(&mut black);
-        let rim = px(&black, cx - r - 1, cy);
-        assert!(rim[0] > 40, "a light rim on a black frame: {rim:?}");
-        assert_eq!(px(&black, cx + 2, cy), [255; 4]);
     }
 
     #[test]

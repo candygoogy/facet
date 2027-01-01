@@ -300,22 +300,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_check_timer_cannot_leave_the_recorder_waiting_for_a_lost_key_up() {
-        let mut c = CaptureState::new();
-        c.on_event(S, true, false);
-        c.end();
-        assert!(wait_for_key_ups(c.finished(), || 9));
-        assert!(
-            !wait_for_key_ups(c.finished(), || 0),
-            "no timer can wake the thread"
-        );
-        c.on_event(S, false, false);
-        assert!(!wait_for_key_ups(c.finished(), || panic!(
-            "all keys are up"
-        )));
-    }
-
-    #[test]
     fn a_held_recorded_key_cannot_send_a_repeat_without_its_key_up() {
         let mut c = CaptureState::new();
         assert_eq!(

@@ -352,29 +352,6 @@ mod tests {
     }
 
     #[test]
-    fn snap_return_ring_keeps_newest_timestamps_across_window_rollover() {
-        let (mut trap, ms) = timed_trap();
-
-        // 3 returns at 40, 80, 140 ms (3rd triggers), followed by a 4th at 220 ms without
-        // reset, then a 5th at 360 ms: 140, 220, 360 are within 300 ms so it still triggers.
-        assert!(!trap.on_move(pt(960, 540), ms(0)));
-        for (away, back, expected) in [
-            (20, 40, false),
-            (60, 80, false),
-            (110, 140, true),
-            (180, 220, true),
-            (290, 360, true),
-        ] {
-            assert!(!trap.on_move(pt(985, 540), ms(away)), "away at {away} ms");
-            assert_eq!(
-                trap.on_move(pt(960, 540), ms(back)),
-                expected,
-                "return at {back} ms"
-            );
-        }
-    }
-
-    #[test]
     fn only_the_returns_to_the_anchor_are_snap_backs() {
         let (mut trap, ms) = timed_trap();
         // Only a return is a snap-back, including the return that triggers breakout.

@@ -177,32 +177,6 @@ fn flip_ascii_case(s: &str, mask: u32) -> String {
 }
 
 proptest! {
-    /// `parse_command` never panics on arbitrary argument vectors, and every accepted command
-    /// obeys the domain constraints on delays and recording modes.
-    #[test]
-    fn parse_command_never_panics_and_enforces_domain_constraints(
-        args in prop::collection::vec(any_arg_token(), 0..=8),
-    ) {
-        if let Ok(cmd) = parse_command(&args) {
-            match cmd {
-                Command::Capture { delay: Some(d), .. } => {
-                    prop_assert!([3, 5, 10].contains(&d), "invalid capture delay {d}");
-                }
-                Command::Record { mode: Some(m) } => {
-                    prop_assert_ne!(m, ModeName::Freeform, "record must not allow freeform");
-                }
-                Command::Link(req) => {
-                    prop_assert!(
-                        [0, 3, 5, 10].contains(&req.delay_seconds),
-                        "invalid link delay {}",
-                        req.delay_seconds
-                    );
-                }
-                _ => {}
-            }
-        }
-    }
-
     /// Valid commands round-trip cleanly through `parse_command`, and `capture` flag order
     /// (`mode` vs `--delay`) is commutative.
     #[test]

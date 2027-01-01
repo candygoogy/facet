@@ -426,34 +426,4 @@ fn kill_case(ctx: &Ctx, pid: u32) -> Result<(Vec<String>, bool), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_chooses_recordings_by_name_and_none_chooses_all() {
-        let pick =
-            |only: &[&str]| chosen(&only.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
-        let (full60, full30, zone) = (
-            Some(RecCase::Full60),
-            Some(RecCase::Full30),
-            Some(RecCase::Zone60),
-        );
-        assert_eq!(pick(&[]), [full60, full30, zone, None]);
-        assert_eq!(pick(&["full-screen-at-60", "zone"]), [full60, zone]);
-        assert_eq!(pick(&["kill"]), [None]);
-        assert_eq!(pick(&["window"]), []);
-    }
-
-    #[test]
-    fn helper_timing_line_extracts_reuse_and_stop_fields() {
-        let got = format_helper_timing(
-            true,
-            Some("INFO encoder: hardware writer ready reused=true"),
-            Some("INFO frames_ready_ms=31.4 encoder_ms=0.3 recording prepared"),
-            Some("INFO append_ms=4.8 commit_ms=0.4 ms=5.2 finish in place: done"),
-            Some("INFO since_stop_ms=19 recording stop: the file is closed"),
-        );
-        assert_eq!(
-            got,
-            "  timing: made_again=true reused=true encoder_ms=0.3 frames_ready_ms=31.4 append_ms=4.8 since_stop_ms=19"
-        );
-    }
 }

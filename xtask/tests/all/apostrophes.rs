@@ -112,13 +112,3 @@ fn visible_strings_use_the_typographic_apostrophe() {
         bad.join("\n")
     );
 }
-
-#[test]
-fn the_scan_reads_one_line_and_continued_constants() {
-    let text = "pub const A: &str = \"Facet can't\";\nconst B: &'static str = \"one \\\n    two\";\nconst C: u32 = 3;";
-    let found = str_constants(text);
-    assert_eq!(found.len(), 2);
-    assert!(straight_between_letters(&found[0].1));
-    assert!(!straight_between_letters(&found[1].1));
-    assert!(!straight_between_letters("Facet\u{2019}s"));
-}

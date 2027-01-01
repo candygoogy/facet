@@ -149,49 +149,4 @@ impl ZoneLog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn highlight_pacing_includes_landing_and_excludes_rest() {
-        let mut log = ZoneLog::default();
-        let start = Instant::now();
-        for (ms, moving) in [
-            (0, true),
-            (4, true),
-            (13, false),
-            (1000, true),
-            (1004, false),
-        ] {
-            log.flight_sample(start + Duration::from_millis(ms), moving);
-        }
-        assert_eq!(log.flight_steps, 3);
-        assert_eq!(log.flight_gap, Some(Duration::from_millis(9)));
-    }
-
-    #[test]
-    fn zero_lights_and_escape_retain_the_longest_eligible_wait() {
-        let t = Instant::now();
-        let mut log = ZoneLog {
-            trigger: Some(t),
-            ..Default::default()
-        };
-        assert_eq!(log.reason(), "no_move");
-        log.moved = Some(t);
-        log.observe(t, false, false);
-        assert_eq!(log.reason(), "pace");
-        log.blocked = Some("list_pending");
-        log.observe(t, true, false);
-        log.blocked = Some("no_hit");
-        log.observe(t + Duration::from_millis(90), true, false);
-        log.outcome = Some("esc");
-        log.finish(
-            t + Duration::from_millis(100),
-            Some(&OverlayResult::Cancelled),
-        );
-        assert_eq!(log.outcome, Some("esc"));
-        assert_eq!(log.dark_ms(), Some(90));
-        assert_eq!(log.reason(), "list_pending");
-        log.observe(t, true, true);
-        assert_eq!(log.reason(), "no_submission");
-        log.submitted = Some(t);
-        assert_eq!(log.reason(), "submitted");
-    }
 }

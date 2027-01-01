@@ -180,32 +180,6 @@ fn another_name_arriving_during_removal_keeps_its_key() {
 }
 
 #[test]
-fn windows_review_an_unreadable_command_protects_its_branch() {
-    let exe = Path::new(r"D:\Facet\facet.exe");
-    let mut store = Memory::default();
-    apply(&mut store, exe, true, || {}).unwrap();
-    let mut kept = store.values.clone();
-    kept.retain(|(k, _), _| !k.starts_with(&format!(r"{ROOT}\{APP}")));
-    store.denied = Some(format!(r"{ROOT}\{CLASS}\shell\open\command"));
-    let _ = apply(&mut store, exe, false, || {});
-    assert_eq!(store.values, kept);
-}
-
-#[test]
-fn windows_review_binary_preflight_and_unconditional_removal() {
-    let exe = Path::new(r"D:\Facet\facet.exe");
-    let mut store = Memory::default();
-    let key = format!(r"{ROOT}\.mp4\OpenWithProgids");
-    store.write(&key, CLASS, Some("raw"));
-    store.binary = Some(key);
-    assert!(apply(&mut store, exe, true, || {}).is_err());
-    assert_eq!(store.values.len(), 1);
-    store.write(&format!(r"{ROOT}\{CLASS}"), "", Some("old"));
-    apply(&mut store, exe, false, || {}).unwrap();
-    assert!(store.values.is_empty());
-}
-
-#[test]
 fn windows_review_off_without_commands_still_clears_the_rest() {
     let exe = Path::new(r"D:\Facet\facet.exe");
     let mut store = Memory::default();

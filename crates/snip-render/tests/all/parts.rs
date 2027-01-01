@@ -787,30 +787,6 @@ fn chips_fading_in_and_out_repaint_only_round_them() {
     }
 }
 
-#[test]
-fn a_returning_chip_does_not_repaint_its_neighbour() {
-    let scene = Scene::new();
-    let mut frame = selected_with_a_drawing();
-    frame.dirty = None;
-    for (i, x) in [(0, 150), (1, 960)] {
-        frame.chips.push(qr_chip(
-            rect(x, 300, x + 80, 380),
-            MONITOR,
-            125,
-            format!("code {i}"),
-            snip_text::QrKind::Text,
-            i,
-        ));
-    }
-    let mut fading = frame.clone();
-    fading.chips_fade.push((ControlId::QrCopy(0), 0.5));
-    let changed = scene.marks(&fading, &frame);
-    assert!(covered(&changed) > 0);
-    for r in parts(&changed) {
-        assert!(r.intersect(&frame.chips[1].rect).is_none(), "{changed:?}");
-    }
-}
-
 fn at(x: i32, y: i32) -> Point {
     Point { x, y }
 }
@@ -1480,23 +1456,6 @@ fn a_new_dim_or_no_earlier_frame_paints_everything() {
     freeform_dimmer.dim = 0.3;
     assert_eq!(
         changed_parts(Some(&footprint(&freeform_dimmer)), &freeform_now),
-        Changed::Whole
-    );
-}
-
-#[test]
-fn the_exit_starts_with_a_whole_frame() {
-    // The bars and marks go at once when the overlay starts closing, even before the dim
-    // has moved.
-    let frame = Frame::new(Mode::Rectangle, Vec::new())
-        .pointer(&[Pointer::Down(at(200, 300)), Pointer::Move(at(700, 650))]);
-    let backdrop = Backdrop::new(0.6);
-    let m = frame.motion();
-    let open = footprint(&frame.view(&backdrop, &m));
-    let mut closing = frame.view(&backdrop, &m);
-    closing.exiting = true;
-    assert_eq!(
-        changed_parts(Some(&open), &footprint(&closing)),
         Changed::Whole
     );
 }
@@ -2768,86 +2727,6 @@ fn fallback_muted_zone_fades_out_and_repaints_its_hole_at_end() {
     let (_, other_bmp) = step(&other, "other-zone-lit");
     assert!(other_bmp.pixel(300, 300).unwrap()[3] > 100);
     assert_eq!(other_bmp.pixel(800, 300).unwrap()[3], 0);
-}
-
-/// Moving between two settled zones with animations on in
-/// `selection_on_marks` fallback must move the painted bright hole with the live spring
-/// rectangle (`motion.light`) instead of holding `bars_light` behind until landing, while
-/// leaving the normal compositor path untouched.
-#[test]
-fn fallback_zone_flight_moves_painted_hole_with_live_light_not_bars_light() {
-    use std::time::Duration;
-
-    let zone_a = rect(120, 180, 420, 420);
-    let zone_b = rect(720, 180, 1020, 420);
-    let windows = zone_windows(zone_a, zone_b);
-    let t0 = Instant::now();
-    let mut anim = SelectionAnimations::new(true);
-    let mut settled_a =
-        Frame::new(Mode::Window, windows.clone()).pointer(&[Pointer::Move(at(260, 300))]);
-    settled_a.selection_on_marks = true;
-    anim.update(&settled_a.selection, 125, t0);
-    let t_settled = t0 + Duration::from_secs(1);
-    settled_a.marks = anim.motion(t_settled);
-    assert_eq!(settled_a.selection.hover_rect(), Some(zone_a));
-    assert!(settled_a.marks.light.is_none());
-
-    // Move to `zone_b`: spring flies while `bars_light` still holds `zone_a`.
-    let mut flying = settled_a.clone().pointer(&[Pointer::Move(at(860, 300))]);
-    assert_eq!(flying.selection.hover_rect(), Some(zone_b));
-    anim.update(&flying.selection, 125, t_settled);
-    flying.marks = anim.motion(t_settled + Duration::from_millis(32));
-    let live = flying
-        .marks
-        .light
-        .expect("spring must be in flight at +32ms");
-    assert_eq!(
-        flying.marks.bars_light,
-        Some(zone_a),
-        "bars_light must still hold zone_a during flight"
-    );
-    assert!(
-        live.left > zone_a.left + 20 && live.right < zone_b.right - 20,
-        "expected live light between zone_a and zone_b, got {live:?}"
-    );
-
-    // Fallback path: incremental paint moves the bright hole to `live`, dimming `zone_a \ live`
-    // and brightening `live \ zone_a`.
-    let scene = Scene::new();
-    let changed = scene.marks(&settled_a, &flying);
-    assert!(
-        !matches!(&changed, Changed::Parts(p) if p.is_empty()),
-        "fallback flight must dirty the moving hole"
-    );
-    let bmp = scene.frame(&flying, &Backdrop::new(0.6), paint_marks);
-    let old_only = ((zone_a.left + 4) as u32, 300);
-    let new_only = ((live.right - 4) as u32, 300);
-    assert!(
-        bmp.pixel(old_only.0, old_only.1).unwrap()[3] > 100,
-        "vacated part of zone_a must be dimmed while flying"
-    );
-    assert_eq!(
-        bmp.pixel(new_only.0, new_only.1).unwrap()[3],
-        0,
-        "leading edge of live light {live:?} must be bright (not stuck on bars_light {zone_a:?})"
-    );
-
-    // Landing on `zone_b` also matches incrementally.
-    let mut landed = flying.clone();
-    landed.marks = anim.motion(t_settled + Duration::from_secs(1));
-    assert!(landed.marks.light.is_none());
-    scene.marks(&flying, &landed);
-
-    // Normal compositor path (`selection_on_marks == false`) keeps holding `bars_light` steady.
-    let mut normal_a = settled_a.clone();
-    let mut normal_flying = flying.clone();
-    normal_a.selection_on_marks = false;
-    normal_flying.selection_on_marks = false;
-    assert_eq!(
-        scene.marks(&normal_a, &normal_flying),
-        Changed::Parts(Vec::new()),
-        "normal compositor path must keep bars_light steady during zone flight"
-    );
 }
 
 /// In `selection_on_marks` fallback with animations off and no

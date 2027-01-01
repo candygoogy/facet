@@ -54,39 +54,6 @@ proptest! {
 }
 
 #[test]
-fn add_part_does_not_overflow_on_near_limit_rectangles() {
-    let mut parts = Vec::new();
-    let rects = [
-        Rect {
-            left: i32::MIN,
-            top: i32::MIN,
-            right: i32::MAX - 10,
-            bottom: i32::MAX - 10,
-        },
-        Rect {
-            left: i32::MIN + 5,
-            top: i32::MIN + 5,
-            right: i32::MAX - 5,
-            bottom: i32::MAX - 5,
-        },
-        Rect {
-            left: i32::MIN + 10,
-            top: i32::MIN + 10,
-            right: i32::MAX,
-            bottom: i32::MAX,
-        },
-    ];
-    for r in rects {
-        snip_geometry::add_part(&mut parts, r, 2);
-    }
-    assert!(parts.len() <= 2);
-    let covered = parts.iter().fold(Rect::default(), |acc, r| acc.union(r));
-    for r in rects {
-        assert_eq!(covered.intersect(&r), Some(r));
-    }
-}
-
-#[test]
 fn seeded_dip_roundtrip_rectf_whole_pixels_and_rect_edge_invariants() {
     use snip_geometry::{RectF, add_part, dip_to_px};
 

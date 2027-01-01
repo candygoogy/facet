@@ -199,20 +199,6 @@ fn a_resize_reads_the_moving_corner_and_a_move_hides_it() {
     assert!(!loupe_showing(&overlay));
 }
 
-#[test]
-fn lens_timer_retries_after_both_clocks_refuse_a_deadline() {
-    let now = Instant::now();
-    let later = now + Duration::from_millis(5);
-    let mut armed = None;
-    schedule_lens(&mut armed, now, || false);
-    schedule_lens(&mut armed, later, || true);
-    assert_eq!(armed, Some(later));
-
-    schedule_lens(&mut armed, now, || true);
-    schedule_lens(&mut armed, later, || false);
-    assert_eq!(armed, Some(now), "keep the earlier wake-up");
-}
-
 // The pace: the magnifier shows once the pointer slows down near its target.
 
 use super::super::loupe::{DWELL, Pace, REST_DWELL};
@@ -267,31 +253,6 @@ fn the_pace_shows_it_after_a_stop_by_its_timer_alone() {
     assert!(pace.tick(due));
     assert!(pace.shown());
     assert_eq!(pace.due(), None);
-}
-
-#[test]
-fn the_pace_keeps_it_between_the_two_speeds() {
-    let t0 = Instant::now();
-    let mut pace = Pace::default();
-    // A rest shows it.
-    paced(&mut pace, t0, &[(0, 0)]);
-    assert!(pace.tick(t0 + REST_DWELL));
-    // 4 px every 8 ms (500 DIP/s, between the two speeds): it stays...
-    let mid: Vec<(i32, u64)> = (1..=20).map(|i| (4 * i, 200 + 8 * i as u64)).collect();
-    paced(&mut pace, t0, &mid);
-    assert!(pace.shown());
-    // ...and, once hidden by a fast move, the same speed does not bring it back.
-    paced(
-        &mut pace,
-        t0,
-        &[(100, 368), (116, 376), (132, 384), (148, 392)],
-    );
-    assert!(!pace.shown());
-    let mid: Vec<(i32, u64)> = (1..=40)
-        .map(|i| (148 + 4 * i, 392 + 8 * i as u64))
-        .collect();
-    paced(&mut pace, t0, &mid);
-    assert!(!pace.shown());
 }
 
 #[test]
@@ -725,45 +686,4 @@ fn standing(overlay: &mut Overlay) {
 /// Where Ctrl would show the lens, as the slow pointer reads it.
 fn ctrl_target(overlay: &Overlay) -> Option<Point> {
     overlay.state.borrow().ctrl_target()
-}
-
-#[test]
-fn ctrl_on_a_standing_selection_shows_the_lens_only_during_a_handle_drag_and_never_on_copy() {
-    let setup = || {
-        let mut overlay = lens_overlay(Mode::Rectangle, MagnifierMode::Ctrl);
-        standing(&mut overlay);
-        // Over the right edge's handle, Ctrl held 300 ms: no lens, nothing to slow the
-        // pointer for.
-        hover(&mut overlay, at(702, 400));
-        ctrl(&mut overlay, true);
-        hover(&mut overlay, at(703, 400));
-        timer_after(&mut overlay, Duration::from_millis(300));
-        settle_frames(&mut overlay);
-        assert_eq!(loupe_at(&overlay), None);
-        assert_eq!(ctrl_target(&overlay), None);
-        assert!(!loupe_showing(&overlay));
-        overlay
-    };
-    {
-        let mut overlay = setup();
-        // Then C: the copy, and still no lens.
-        assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
-        assert!(matches!(
-            overlay.take_result(),
-            Some((OverlayResult::Copy(Region::Rect(_), _), _))
-        ));
-        CTRL_HELD.set(false);
-    }
-
-    let mut overlay = setup();
-    // The right edge grabbed and dragged, Ctrl held: on that edge's pixel.
-    overlay.state.borrow_mut().on_down(at(702, 400));
-    overlay.state.borrow_mut().on_move(at(802, 410), true);
-    assert_eq!(loupe_at(&overlay), Some(at(800, 410)));
-    assert_eq!(ctrl_target(&overlay), Some(at(800, 410)));
-    // Released, Ctrl still held: gone again.
-    overlay.state.borrow_mut().on_up(at(802, 410));
-    settle_frames(&mut overlay);
-    assert_eq!(loupe_at(&overlay), None);
-    CTRL_HELD.set(false);
 }

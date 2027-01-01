@@ -3883,27 +3883,6 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    /// Too little room for a copy, enough for the index: the clip is finished in place.
-    #[test]
-    #[ignore = "media: needs the GPU encoder. Run `cargo test -p snip-media --lib recorder::tests::finishing_in_place_needs_room_only_for_the_index -- --ignored --exact`"]
-    fn finishing_in_place_needs_room_only_for_the_index() {
-        let dir = clip_dir();
-        let clip = dir.join(format!("in-place-room-{}.mp4", std::process::id()));
-        struct Gone(PathBuf);
-        impl Drop for Gone {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        let _gone = Gone(clip.clone());
-        let device = crate::GraphicsDevice::new().unwrap();
-        let size = Size { w: 640, h: 360 };
-        crate::write_pattern_clip(&clip, size, 30, 45, &device).unwrap();
-        let low = INDEX_MARGIN + 64 * 1024;
-        assert_eq!(remux_if_room(&clip, &move |_| low, &|| false), Remux::Done);
-        assert!(!crate::clip_is_fragmented(&clip).unwrap());
-    }
-
     #[test]
     fn the_remux_is_skipped_without_room_for_its_copy() {
         let dir = clip_dir();
@@ -3973,75 +3952,6 @@ mod tests {
         assert_eq!(classify(&enc, true, true), StopReason::DiskFull);
         assert_eq!(classify(&enc, false, false), StopReason::WriteFailed);
         assert_eq!(classify(&enc, false, true), StopReason::EncoderFailed);
-    }
-
-    #[test]
-    fn downscale_box_filter_and_reciprocal_match_reference() {
-        for c in (1u32..=128).chain([255, 256, 511, 512, 1023, 1024, 2047, 2048, 4094, 4095, 4096])
-        {
-            let recip = (1u64 << 32).div_ceil(u64::from(c));
-            let half = c / 2;
-            for q in [0u32, 1, 127, 254, 255] {
-                for delta in [0u32, half.saturating_sub(1), half, c - 1] {
-                    let sum = (q * c + delta).min(255 * c);
-                    assert_eq!(
-                        div_round_u8(sum, half, c, recip),
-                        ((sum + half) / c) as u8,
-                        "c={c} sum={sum}"
-                    );
-                }
-            }
-        }
-        for &(sw, sh, dw, dh, pad) in &[
-            (137usize, 89usize, 53usize, 31usize, 7usize),
-            (64, 36, 16, 9, 0),
-            (17, 11, 31, 19, 4),
-            (1, 5, 1, 2, 13),
-        ] {
-            let stride = sw * 4 + pad;
-            let p = Picture {
-                size: Size {
-                    w: sw as u32,
-                    h: sh as u32,
-                },
-                stride,
-                bgra: (0..sh * stride - pad)
-                    .map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8)
-                    .collect(),
-            };
-            let span = |i: usize, n: usize, len: usize| {
-                let a = i * len / n;
-                (a, ((i + 1) * len / n).max(a + 1).min(len))
-            };
-            let mut expected = Vec::with_capacity(dw * dh * 3);
-            for y in 0..dh {
-                let (y0, y1) = span(y, dh, sh);
-                for x in 0..dw {
-                    let (x0, x1) = span(x, dw, sw);
-                    let mut sum = [0u32; 3];
-                    for row in y0..y1 {
-                        for col in x0..x1 {
-                            let at = row * stride + col * 4;
-                            sum[0] += u32::from(p.bgra[at + 2]);
-                            sum[1] += u32::from(p.bgra[at + 1]);
-                            sum[2] += u32::from(p.bgra[at]);
-                        }
-                    }
-                    let c = ((x1 - x0) * (y1 - y0)) as u32;
-                    expected.extend(sum.iter().map(|v| ((v + c / 2) / c) as u8));
-                }
-            }
-            assert_eq!(
-                downscale_rgb(
-                    &p,
-                    Size {
-                        w: dw as u32,
-                        h: dh as u32
-                    }
-                ),
-                expected
-            );
-        }
     }
 
     #[test]

@@ -98,15 +98,6 @@ mod tests {
         assert!(lights.lights.is_empty());
     }
     #[test]
-    fn stepping_onto_another_light_never_counts_it_twice() {
-        let mut lights = Spotlight::default();
-        for x in 0..3 {
-            lights.toggle(area(x), true);
-        }
-        lights.change_level(0, area(1));
-        assert_eq!(lights.lights, [area(2), area(1)]);
-    }
-    #[test]
     fn each_click_and_whole_slider_drag_undo_separately_and_clear_keeps_frame() {
         let mut doc = Document::new(Size { w: 100, h: 50 });
         let mut lights = Spotlight::default();

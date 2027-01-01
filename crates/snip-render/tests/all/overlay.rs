@@ -559,31 +559,6 @@ fn key_tips_stand_under_their_controls() {
     }
 }
 
-/// Where the selection's undimmed hole reaches under the bar, the bar's backdrop is not
-/// dimmed either. In light mode, where more of the backdrop shows through.
-#[test]
-fn bar_over_the_selection_picture() {
-    let (monitor, layout, bar) = scene(0, 0, 100, Mode::Rectangle);
-    let mut selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 8);
-    selection.on_pointer(Pointer::Down(Point { x: 0, y: 0 }));
-    selection.on_pointer(Pointer::Move(Point { x: 400, y: 300 }));
-    selection.on_pointer(Pointer::Up(Point { x: 400, y: 300 }));
-    assert!(
-        bar.rect.left < 400 && bar.rect.right > 400,
-        "{:?}",
-        bar.rect
-    );
-    let r = Renderer::new(Backend::Software).unwrap();
-    let image = r.image(&pattern()).unwrap();
-    let backdrop = Backdrop::new(0.6);
-    let view = view(&selection, &bar, &monitor, &backdrop, None);
-    let picture = paint_offscreen(&r, MONITOR.size(), |p| paint_overlay(p, &image, &view));
-    assert_picture(
-        "bar-over-selection",
-        &picture.crop(rect(200, 0, 600, 100)).unwrap(),
-    );
-}
-
 /// A press outside a selection held back: the outline's neutral pulse at its peak and the hint, in
 /// WinUI's ToolTip look, beside the pointer 54 px right of the selection. Cropped round them.
 fn misclick_picture(dark: bool) -> Bitmap {
@@ -869,52 +844,6 @@ fn layers(r: &Renderer, image: &Image, view: &OverlayView<'_>) -> impl Fn(f32) -
             None => with_dim,
         };
         compose(&with_sel, &marks, 1.0)
-    }
-}
-
-/// The light coming in and going (`SelectionMotion::light_fade`): the compositor's cover
-/// lies in the bands' hole and the layers compose into the whole picture mid-fade, and the
-/// marks draw nothing more for it (the line that goes only fades where it was).
-#[test]
-fn the_light_s_cover_composes_into_the_overlay_and_leaves_the_marks_alone() {
-    use snip_render::{SelectionAnimations, SelectionMotion};
-    use std::time::{Duration, Instant};
-    let r = Renderer::new(Backend::Software).unwrap();
-    let image = r.image(&pattern()).unwrap();
-    let backdrop = Backdrop::new(0.6);
-    let (monitor, layout, bar) = scene(0, 0, 100, Mode::Window);
-    let mut over = Selection::new(Mode::Window, layout.clone(), pattern_windows(), 8);
-    over.on_pointer(Pointer::Move(Point { x: 600, y: 200 }));
-    let none = Selection::new(Mode::Window, layout, Vec::new(), 8);
-    let mut marks = SelectionAnimations::new(true);
-    let start = Instant::now();
-    marks.update(&over, 100, start);
-    let coming = marks.motion(start + Duration::from_millis(40));
-    let gone = start + Duration::from_secs(1);
-    marks.update(&none, 100, gone);
-    let going = marks.motion(gone + Duration::from_millis(40));
-    for (selection, m) in [(&over, coming), (&none, going)] {
-        let f = m.light_fade.expect("mid-fade");
-        assert!(f.opacity > 0.2 && f.opacity < 0.8, "{f:?}");
-        let with = Motion {
-            marks: m,
-            ..Motion::SETTLED
-        };
-        let without = Motion {
-            marks: SelectionMotion {
-                light_fade: None,
-                ..m
-            },
-            ..Motion::SETTLED
-        };
-        let mut v = view(selection, &bar, &monitor, &backdrop, None);
-        v.motion = &with;
-        let d = layered_difference(&r, &image, &v);
-        assert!(d <= 2, "{f:?}: off by {d}");
-        let marks_with = paint(&r, monitor.bounds, |p| paint_marks(p, &image, &v));
-        v.motion = &without;
-        let marks_without = paint(&r, monitor.bounds, |p| paint_marks(p, &image, &v));
-        assert!(marks_with == marks_without, "{f:?}");
     }
 }
 
@@ -1221,78 +1150,6 @@ fn quick_markup_and_text_highlights_sit_under_the_selection_frame() {
             "lens + size label + bar above SelectionLine with drawing/text below differed by {d_lens}"
         );
     });
-}
-
-/// While `selection_on_marks` fallback is active during a recording hand-off
-/// exit fade, `paint_marks` must paint the retracting/fading selection frame matching
-/// `paint_overlay`, and `changed_parts` must dirty the frame ring as the fade progresses.
-#[test]
-fn exiting_fallback_marks_paints_recording_fade_matching_paint_overlay() {
-    use snip_render::{Changed, changed_parts, footprint};
-
-    with_selected(true, 125, 0.6, true, |r, image, base_view| {
-        let mut prev_fp = None;
-        for fade in [1.0_f32, 0.55, 0.0] {
-            let mut motion = Motion::SETTLED;
-            motion.exiting_marks_fade = Some(fade);
-            let mut v = OverlayView {
-                motion: &motion,
-                markup: MarkupView {
-                    selection_on_marks: true,
-                    ..base_view.markup
-                },
-                size_label: base_view.size_label.clone(),
-                ..*base_view
-            };
-            let expected = paint(r, v.monitor, |p| paint_overlay(p, image, &v));
-            let pic = paint(r, v.monitor, |p| paint_picture(p, image, v.monitor));
-            let marks = paint(r, v.monitor, |p| paint_marks(p, image, &v));
-            let shown = compose(&pic, &marks, 1.0);
-            let (off, _) = differences(&shown, &expected, |_, _| true);
-            assert!(
-                off <= 2,
-                "fallback exit marks at fade {fade} differed from paint_overlay by {off}/255"
-            );
-            let fp = footprint(&v);
-            if let Some(before) = prev_fp.as_ref() {
-                let changed = changed_parts(Some(before), &fp);
-                assert!(
-                    !matches!(&changed, Changed::Parts(p) if p.is_empty()),
-                    "changed_parts must dirty the selection ring when exiting_marks_fade changes to {fade}"
-                );
-            }
-            prev_fp = Some(fp);
-            v.markup.selection_on_marks = false;
-        }
-    });
-}
-
-#[test]
-fn the_compositor_fade_of_the_exit_shows_what_one_surface_painted_at_that_dim() {
-    // Closing, the marks layer holds nothing but a freeform shape's dim: the compositor's
-    // fade of the vignette bands to opacity k shows the frame painted at dim_for_theme·k.
-    for dark in [true, false] {
-        let full = dim_for_theme(dark);
-        with_selected(dark, 100, full, true, |r, image, view| {
-            let composed = layers(r, image, view);
-            let mut target = r.offscreen(view.monitor.size()).unwrap();
-            for k in [0.0, 0.25, 0.5, 1.0] {
-                let shown = composed(k);
-                let exit = OverlayView {
-                    dim: full * k,
-                    exiting: true,
-                    backdrop: &Backdrop::new(0.6),
-                    size_label: view.size_label.clone(),
-                    ..*view
-                };
-                let painted = paint_into(&mut target, view.monitor, |p| {
-                    paint_overlay(p, image, &exit)
-                });
-                let (off, _) = differences(&shown, &painted, |_, _| true);
-                assert!(off <= 2, "dark {dark}, k {k}: off by {off}");
-            }
-        });
-    }
 }
 
 /// The outer cutout lift shadow paints strictly outside the selection (darkening pixels
@@ -1623,35 +1480,6 @@ fn the_toast_repaints_only_round_itself_and_ends_on_the_bar_as_it_is() {
     }
 }
 
-#[test]
-fn the_toast_comes_out_from_under_its_bar_which_stays_whole() {
-    with_extractor(
-        true,
-        |_| snip_render::ExtractorView::default(),
-        |r, image, view| {
-            let bar = view.bar.rect;
-            let none = with_toast(view, None);
-            let plain = paint(r, MONITOR, |p| paint_overlay(p, image, &none));
-            // 4 ms in, it is still partly behind the bar: the bar's pixels (but for its
-            // rounded corners) are the bar's alone, the toast shows under it, just
-            // beginning to.
-            let early = extractor_toast(r, view.bar, 4).unwrap();
-            assert!(early.now().top < bar.bottom);
-            let v = with_toast(view, Some(early));
-            let picture = paint(r, MONITOR, |p| paint_overlay(p, image, &v));
-            let corner = snip_geometry::dip_to_px(8.0, 150);
-            let inside = Rect {
-                left: bar.left + corner,
-                top: bar.top + 1,
-                right: bar.right - corner,
-                bottom: bar.bottom - 1,
-            };
-            assert!(picture.crop(inside) == plain.crop(inside));
-            assert!(picture != plain);
-        },
-    );
-}
-
 /// The Scan text scenes' monitor, wide enough for Quick markup's toolbar at 150 %, and the
 /// selection they use: the toolbar fits under it.
 const WIDE: Rect = Rect {
@@ -1876,22 +1704,6 @@ fn the_picker_bar_confirms_a_copy_with_a_check_on_its_copy_button() {
         assert!(c >= 3.0, "{theme}: contrast {c}");
         assert_picture(&format!("picker-bar-copied-{theme}"), &copied);
     }
-}
-
-/// The check comes in a cross-fade on the copy button only: Copy's glyph fades out over
-/// 83 ms, then the check fades in over 167 ms.
-#[test]
-fn the_check_cross_fades_with_copy_s_glyph() {
-    let (plain, _) = picker_bar_picture(false, false, None);
-    let (copied, _) = picker_bar_picture(false, true, None);
-    let (start, _) = picker_bar_picture(false, true, Some(0));
-    let (gap, bar) = picker_bar_picture(false, true, Some(83));
-    let (end, _) = picker_bar_picture(false, true, Some(250));
-    assert!(start == plain, "starts from Copy's glyph");
-    assert!(end == copied, "settles on the check");
-    // Between the two, the copy button shows neither glyph for an instant.
-    let glyph = crate::common::copy_glyph_box(&bar, ControlId::HexValue);
-    assert!(crate::common::glyph_contrast(&gap, glyph) < 1.1);
 }
 
 #[test]

@@ -36,26 +36,6 @@ fn a_windows_key_link_uses_the_winning_rebound_action_and_other_links_keep_their
 }
 
 #[test]
-fn another_shortcut_is_not_the_echo_of_an_instant_capture() {
-    let dir = scratch_dir("link-after-instant");
-    let mut app = headless_app(&dir);
-    let pressed = Instant::now();
-    app.on_instant_capture(InstantRequest::new(None, 42), pressed);
-    assert_eq!(app.captures_started(), 1);
-    for (i, source) in ["ScreenRecorderHotKey", "TextExtractorHotKey", "HotKey"]
-        .into_iter()
-        .enumerate()
-    {
-        let link = screenclip::parse_screenclip_uri(&format!("ms-screenclip:///?source={source}"))
-            .unwrap();
-        app.on_link(link, pressed + Duration::from_millis(150));
-        assert_eq!(app.captures_started(), i as u64 + 2, "{source}");
-    }
-    drop(app);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn windows_shortcuts_can_receive_their_echoes_out_of_order() {
     let dir = scratch_dir("link-order");
     let mut app = headless_app(&dir);

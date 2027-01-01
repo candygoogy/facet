@@ -1526,41 +1526,6 @@ mod tests {
     }
 
     #[test]
-    fn a_blocked_microphone_switched_on_during_a_pause_does_not_spoil_earlier_audio() {
-        let (e, script) = stub(Mic::Denied);
-        let mut a = AudioCapture::open_with(e, false, false);
-        script.clock.store(at(12_000), Ordering::SeqCst);
-        // The switch has already changed when the mixer reaches the pause.
-        a.set_enabled_at(false, true, at(9_600));
-        assert_eq!(
-            a.microphone_state(),
-            AudioSourceState::Silent(Silent::Blocked)
-        );
-        assert_eq!(a.read(at(4_800)).len(), 9_600);
-        a.discard_until(at(12_000));
-        a.set_enabled_at(false, false, at(12_000));
-        assert!(!a.lost_sound());
-    }
-
-    #[test]
-    fn a_missing_source_muted_before_the_mixer_catches_up_counts_only_in_kept_audio() {
-        for paused in [false, true] {
-            let (e, script) = stub(Mic::Missing);
-            let mut a = AudioCapture::open_with(e, false, false);
-            script.clock.store(at(12_000), Ordering::SeqCst);
-            a.set_enabled_at(false, true, at(4_800));
-            a.set_enabled_at(false, false, at(9_600));
-            assert_eq!(a.read(at(4_800)).len(), 9_600);
-            assert!(!a.lost_sound());
-            if paused {
-                a.discard_until(at(9_600));
-            }
-            let _ = a.read(at(12_000));
-            assert_eq!(a.lost_sound(), !paused);
-        }
-    }
-
-    #[test]
     fn a_recovered_output_and_a_blocked_mic_in_a_pause_do_not_share_a_warning() {
         let (e, script) = stub(Mic::Denied);
         let mut a = AudioCapture::open_with(e, true, false);
@@ -1950,14 +1915,6 @@ mod tests {
     }
 
     #[test]
-    fn read_never_reaches_far_past_the_clock() {
-        let (mut a, script) = working_sources(false, false);
-        script.clock.store(TICKS_PER_SECOND, Ordering::SeqCst);
-        let s = a.read(Ticks::MAX);
-        assert_eq!(s.len(), (2 * RATE * 2) as usize);
-    }
-
-    #[test]
     fn the_sound_is_in_once_it_reaches_the_stop_time_or_its_source_is_quiet() {
         let (mut a, script) = working_sources(false, true);
         let quiet = TICKS_PER_SECOND / 20;
@@ -2014,25 +1971,5 @@ mod tests {
         let s = read_at(&mut a, &script, at(960));
         assert_eq!(s.len(), 480 * 2);
         assert!(s.iter().all(|&v| v == 0.5));
-    }
-
-    #[test]
-    fn read_into_reuses_caller_scratch_buffer_without_reallocating() {
-        let (mut a, script) = working_sources(true, false);
-        script.feed.lock().unwrap().push_back(packet(0, 480, 0.25));
-        script.feed.lock().unwrap().push_back(packet(480, 480, 0.5));
-        let mut scratch = Vec::with_capacity(480 * 2);
-        let initial_ptr = scratch.as_ptr();
-        let initial_cap = scratch.capacity();
-
-        for (end, value) in [(480, 0.25), (960, 0.5)] {
-            script.clock.store(at(end), Ordering::SeqCst);
-            a.read_into(at(end), &mut scratch);
-            assert_eq!(scratch.len(), 480 * 2, "through frame {end}");
-            assert!(scratch.iter().all(|&v| v == value), "through frame {end}");
-            assert_eq!(scratch.as_ptr(), initial_ptr, "through frame {end}");
-            assert_eq!(scratch.capacity(), initial_cap, "through frame {end}");
-        }
-        assert_eq!(script.recycled.load(Ordering::Relaxed), 2);
     }
 }

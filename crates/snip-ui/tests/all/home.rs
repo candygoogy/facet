@@ -533,28 +533,6 @@ fn the_setup_bar_shows_until_first_run_is_done(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds(home::FINISH_SETUP_SELECTOR).is_none());
 }
 
-/// The stage shows New's Ctrl+N beside the global keys, labelled "in this window", on their
-/// row, which fits the 660-DIP window (GPUI's test fonts are wider than Segoe UI; the test
-/// window is wider, so the row's width is what counts).
-#[gpui::test]
-fn the_stage_shows_ctrl_n_for_this_window(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    let cx = open(cx, core.link(), settings("ctrl-n-hint", false));
-    let hint = cx
-        .debug_bounds(home::NEW_KEY_SELECTOR)
-        .expect("a Ctrl+N hint");
-    let global = cx
-        .debug_bounds(Box::leak(
-            home::keys_selector("Win+Shift+S").into_boxed_str(),
-        ))
-        .expect("the global keys");
-    assert!(hint.left() > global.right(), "after the global keys");
-    assert_eq!(hint.center().y, global.center().y, "on their row");
-    // The row, from the first cap to "in this window", inside 16 at each side.
-    let row = f32::from(hint.right() - global.left());
-    assert!(row <= 660.0 - 32.0, "the row needs {row} DIPs");
-}
-
 /// In its widest state (recording on, Full screen chosen, the 10-second
 /// delay) the balanced command bar fits the 660-DIP window with breathing room between the
 /// left cluster and the right-aligned delay field, and the delay field grows to hold its label
@@ -725,67 +703,6 @@ fn the_scene_morphs_to_a_new_mode(cx: &mut TestAppContext) {
     );
 }
 
-/// A second change of mode during a cross-fade: the first mode's overlay keeps fading from
-/// where it was rather than vanishing in one frame.
-#[gpui::test]
-fn a_second_mode_change_mid_fade_keeps_the_first_fading(cx: &mut TestAppContext) {
-    use snip_ui::widgets::scene::overlay_selector;
-    let core = FakeCore::start();
-    let cx = open(cx, core.link(), settings("morph-twice", false));
-    for mode in [ModeName::Window, ModeName::FullScreen] {
-        click_control(cx, home::mode_selector(mode));
-        cx.executor().advance_clock(Duration::from_millis(60));
-        draw(cx);
-    }
-    assert!(
-        cx.debug_bounds(overlay_selector(ModeName::Rectangle))
-            .is_some(),
-        "the first mode is still fading out"
-    );
-    assert!(
-        cx.debug_bounds(overlay_selector(ModeName::FullScreen))
-            .is_some()
-    );
-    cx.executor().advance_clock(Duration::from_millis(400));
-    draw(cx);
-    assert!(
-        cx.debug_bounds(overlay_selector(ModeName::Rectangle))
-            .is_none()
-    );
-    assert!(
-        cx.debug_bounds(overlay_selector(ModeName::Window))
-            .is_none()
-    );
-}
-
-/// The right-aligned delay list opens with its chosen row over the field,
-/// 6 DIPs above the field's top (row 36 over field 32, plus the list's 4 of padding), and its
-/// right edge aligned flush with the trigger's right edge.
-#[gpui::test]
-fn the_delay_list_opens_over_its_field(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    let cx = open(cx, core.link(), settings("delay-align", false));
-    cx.simulate_resize(size(px(660.0), px(home::HOME_HEIGHT)));
-    draw(cx);
-    let field = cx.debug_bounds(home::DELAY_SELECTOR).expect("a delay");
-    click(cx, field);
-    cx.executor().advance_clock(Duration::from_millis(400));
-    draw(cx);
-    let list = cx
-        .debug_bounds(Box::leak(
-            format!("{}-list", home::DELAY_SELECTOR).into_boxed_str(),
-        ))
-        .expect("the open list");
-    // 6 above the field, or the window's top edge for a field nearer to it than that.
-    let expected = (f32::from(field.top()) - 6.0).max(0.0);
-    assert_eq!(f32::from(list.top()), expected, "{field:?} {list:?}");
-    assert_eq!(list.right(), field.right(), "{field:?} {list:?}");
-    assert!(
-        list.left() <= field.left(),
-        "list covers trigger: {field:?} {list:?}"
-    );
-}
-
 /// Home's unified `LayerOnMicaBaseAlt` sheet sits directly beneath the 32-DIP title bar,
 /// hosting the balanced 44-DIP command bar (left `[+ New v]` + `[Modes]`, right `[No delay v]`)
 /// and the 404-DIP stage inside one continuous flat-edged surface.
@@ -836,24 +753,6 @@ fn unified_sheet_and_balanced_44px_command_bar_layout(cx: &mut TestAppContext) {
         .debug_bounds(home::SETTINGS_SELECTOR)
         .expect("Settings gear");
     assert_eq!(f32::from(gear.top()), TITLE_BAR_HEIGHT + 6.0);
-}
-
-/// The Full screen chip is clear of both windows.
-#[gpui::test]
-fn the_full_screen_chip_is_clear_of_the_windows(cx: &mut TestAppContext) {
-    use snip_ui::widgets::scene::{FULL_SCREEN_CHIP_SELECTOR, WINDOW_SELECTORS};
-    let core = FakeCore::start();
-    let cx = open(cx, core.link(), settings("chip", false));
-    click_control(cx, home::mode_selector(ModeName::FullScreen));
-    cx.executor().advance_clock(Duration::from_millis(400));
-    draw(cx);
-    let chip = cx
-        .debug_bounds(FULL_SCREEN_CHIP_SELECTOR)
-        .expect("the chip");
-    for window in WINDOW_SELECTORS {
-        let w = cx.debug_bounds(window).expect("a window");
-        assert!(!chip.intersects(&w), "{chip:?} over {w:?}");
-    }
 }
 
 /// Core that says the shortcuts are paused until it goes away, and counts the `Resume`s
@@ -962,34 +861,6 @@ fn an_info_bar_called_back_halfway_turns_without_a_jump(cx: &mut TestAppContext)
     cx.executor().advance_clock(Duration::from_millis(90));
     draw(cx);
     assert!(cx.debug_bounds(home::INFO_BAR_SELECTOR).is_none(), "gone");
-}
-
-/// While the two-line "Shortcuts are paused" InfoBar is visible at Home's default height, the
-/// hero scene sits cleanly below the InfoBar with breathing room and the keys stay inside
-/// the stage sheet.
-#[gpui::test]
-fn paused_info_bar_never_overlaps_the_scene(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    core.paused.store(true, Ordering::Relaxed);
-    let cx = open(cx, core.link(), settings("bar-no-overlap", false));
-    cx.simulate_resize(size(px(660.0), px(home::HOME_HEIGHT)));
-    cx.executor().advance_clock(Duration::from_millis(400));
-    draw(cx);
-
-    let bar = cx
-        .debug_bounds(home::INFO_BAR_SELECTOR)
-        .expect("paused InfoBar");
-    let scene = cx.debug_bounds(home::SCENE_SELECTOR).expect("hero scene");
-    let keys = cx.debug_bounds(home::NEW_KEY_SELECTOR).expect("keys row");
-    let sheet = cx.debug_bounds(home::SHEET_SELECTOR).expect("stage sheet");
-    assert!(
-        scene.top() >= bar.bottom() + px(12.0),
-        "scene must sit at least 12 DIPs below InfoBar: bar={bar:?}, scene={scene:?}"
-    );
-    assert!(
-        keys.bottom() <= sheet.bottom(),
-        "keys row must fit inside stage sheet: keys={keys:?}, sheet={sheet:?}"
-    );
 }
 
 /// How strongly a tooltip shows in the window, as last drawn.

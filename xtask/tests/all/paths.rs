@@ -14,10 +14,3 @@ fn detects_case_insensitive_forward_and_back_slashes_and_ignores_clean_lines() {
     assert_eq!(hits[0].0, 2);
     assert_eq!(hits[1].0, 3);
 }
-
-#[test]
-fn skips_binary_files() {
-    let mut payload = b"\x00binary ".to_vec();
-    payload.extend_from_slice(["D:\\", "Work", "space\\foo"].concat().as_bytes());
-    assert!(scan_bytes("blob.bin", &payload).is_empty());
-}

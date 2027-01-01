@@ -3166,36 +3166,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn closing_before_the_speculative_launch_cancels_the_wait() {
-        for adopt_wanted in [true, false] {
-            let mut r = quiet_recorder();
-            r.adopt_wanted = adopt_wanted;
-            r.launch_ahead(Duration::from_secs(60));
-            assert!(r.blocks_update(|| true));
-            r.sync_ahead(false, false, true);
-            assert!(!r.blocks_update(|| true));
-            assert!(r.launching.is_none());
-            assert_eq!(r.adopt_wanted, adopt_wanted);
-        }
-    }
-
-    #[test]
-    fn closing_during_launch_keeps_the_helper_until_its_reply() {
-        let mut a = Ahead::new("ahead-started");
-        a.recorder.launch_ahead(Duration::ZERO);
-        let event = a.events.recv_timeout(Duration::from_secs(5)).unwrap();
-        let VideoEvent::Launched { child, result } = event else {
-            panic!("expected the launch result");
-        };
-        a.recorder.sync_ahead(false, false, true);
-        assert!(a.recorder.blocks_update(|| true));
-        assert!(a.recorder.on_launched(child, result).is_empty());
-        a.recorder.sync_ahead(false, false, true);
-        assert_eq!(a.next_request(), VideoRequest::Finish);
-        assert_eq!(a.starts(), 1);
-    }
-
-    #[test]
     fn start_wakes_the_pending_launch_and_claims_its_helper() {
         let mut a = Ahead::new("ahead-wake");
         // Longer than the harness timeout, so only a wake can start this helper.

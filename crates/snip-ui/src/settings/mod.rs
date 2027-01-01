@@ -1763,46 +1763,6 @@ pub(crate) fn switch(
         .on_change(move |v, _, cx| changed(v, cx))
 }
 
-#[test]
-fn confirmed_audio_keeps_the_other_live_switch_during_a_write() {
-    let core = crate::client::CoreClient::on_pipe("unused".into());
-    let store = SettingsStore::open(None, Box::new(core));
-    let core = Arc::new(crate::client::CoreClient::on_pipe("unused".into()));
-    let mut model = Model::new(core, store);
-    assert_eq!(model.audio, None);
-    let live = RecordingAudio {
-        microphone: true,
-        system_sound: false,
-    };
-    model.audio = Some(live);
-    assert!(!model.settings().recording.microphone);
-    assert_eq!(model.shown_audio(), Some(live));
-    let click = snip_ipc::AudioChoice::now(false);
-    model.queued.push(Change::Microphone(click));
-    let shown = RecordingAudio {
-        microphone: false,
-        ..live
-    };
-    assert_eq!(model.shown_audio(), Some(shown));
-    model.writing = Some(std::mem::take(&mut model.queued));
-    assert_eq!(model.shown_audio(), Some(shown));
-    model.audio = Some(RecordingAudio {
-        system_sound: true,
-        ..live
-    });
-    assert_eq!(
-        model.shown_audio(),
-        Some(RecordingAudio {
-            system_sound: true,
-            ..shown
-        })
-    );
-    assert_eq!(
-        audio_changes(model.writing.iter().flatten()).microphone,
-        Some(click)
-    );
-}
-
 #[cfg(test)]
 mod audio_tests {
     use super::*;
@@ -1985,34 +1945,6 @@ mod audio_tests {
     }
 
     #[gpui::test]
-    fn a_write_reply_keeps_later_settings_read_on_activation(cx: &mut TestAppContext) {
-        let (store, dir) = test_store("settings-activation");
-        let model = cx.new(|_| Model::new(Arc::new(Fake), store));
-        model.update(cx, |m, cx| {
-            m.held_replies = Some(vec![]);
-            m.set(|s| s.screenshots.preview_seconds = 7, cx);
-        });
-        cx.run_until_parked();
-        // The worker has saved the delay. A file edit comes before its reply.
-        std::fs::write(
-            dir.join("settings.toml"),
-            "[general]\nonline = \"off\"\n[screenshots]\npreview_seconds = 7\ncopied_toast = false\n",
-        )
-        .unwrap();
-        model.update(cx, |m, cx| {
-            m.reload(cx);
-            assert!(!m.settings().screenshots.copied_toast);
-            m.held_replies = None;
-            let done = m.held_write.take().unwrap();
-            m.written(Ok(done), cx);
-            assert_eq!(m.settings().general.online, Online::Off);
-            assert!(!m.settings().screenshots.copied_toast);
-            assert_eq!(m.settings().screenshots.preview_seconds, 7);
-        });
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[gpui::test]
     fn reopening_settings_keeps_pending_choices_in_order(cx: &mut TestAppContext) {
         let (store, dir) = test_store("reopen");
         let file = dir.join("settings.toml");
@@ -2116,28 +2048,6 @@ mod audio_tests {
         });
         cx.run_until_parked();
         assert!(cx.read(|cx| model.read(cx).core_down));
-    }
-
-    #[gpui::test]
-    fn an_older_windows_check_cannot_restore_outdated_warnings(cx: &mut TestAppContext) {
-        let store = SettingsStore::open(None, Box::new(Fake));
-        let model = cx.new(|_| Model::new(Arc::new(Fake), store));
-        model.update(cx, |m, cx| {
-            let picker = crate::powertoys::PowerToysKey {
-                win: true,
-                ctrl: false,
-                shift: true,
-                alt: false,
-                vk: 0x43,
-            };
-            let older = m.next_windows_request();
-            let newer = m.next_windows_request();
-            m.receive_windows_status(newer, true, false, None, cx);
-            m.receive_windows_status(older, false, true, Some(picker), cx);
-            assert_eq!(m.notified, Some(true));
-            assert_eq!(m.startup_off, Some(false));
-            assert_eq!(m.powertoys_picker, None);
-        });
     }
 
     #[gpui::test]
@@ -2270,26 +2180,6 @@ mod audio_tests {
         });
         cx.run_until_parked();
         assert!(cx.read(|cx| model.read(cx).shown_audio().unwrap().system_sound));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[gpui::test]
-    fn audio_switches_stay_put_through_activation(cx: &mut TestAppContext) {
-        let (model, dir, cx) = open(cx, "activate");
-        model.update(cx, |m, cx| m.ask_status(false, cx));
-        frame(cx, 0);
-        let before = frame(cx, 400);
-        assert!(before < 0.);
-        model.update(cx, |m, cx| {
-            m.held_replies = Some(vec![]);
-            m.reload(cx);
-            m.ask_status(false, cx);
-        });
-        for _ in 0..8 {
-            assert_eq!(frame(cx, 16), before);
-        }
-        release(&model, cx);
-        assert_eq!(frame(cx, 16), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

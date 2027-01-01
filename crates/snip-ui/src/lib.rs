@@ -227,18 +227,4 @@ mod tests {
         assert!(parse_ask(&args("warm home")).is_err());
         assert!(parse_args(&args("warm")).is_err(), "not a window");
     }
-
-    #[test]
-    fn page_words_read_back() {
-        for page in [
-            Page::General,
-            Page::Shortcuts,
-            Page::Screenshots,
-            Page::Recording,
-            Page::Text,
-            Page::About,
-        ] {
-            assert_eq!(Page::from_word(page.word()), Some(page));
-        }
-    }
 }

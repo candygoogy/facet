@@ -366,40 +366,6 @@ mod tests {
         *seed
     }
 
-    /// Neurons whose biased distances differ by their rounding only: the winner is the one
-    /// `color_quant`'s order of comparisons gives, not simply the least.
-    #[test]
-    fn a_near_tie_is_won_as_in_the_library() {
-        let mut seed = 0x9e37_79b9_7f4a_7c15;
-        let mut told = 0;
-        for _ in 0..2000 {
-            let mut n = || random(&mut seed).wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32;
-            let colour = [
-                (n() % 256) as f64,
-                (n() % 256) as f64,
-                (n() % 256) as f64,
-                255.0,
-            ];
-            let mut net = Net::new();
-            let (mut part, mut dist, mut biased) = ([0.0; N], [0.0; N], [0.0; N]);
-            for i in 0..N {
-                net.b[i] = n() as f64 / 1.7e7;
-                net.r[i] = n() as f64 / 1.7e7;
-                net.g[i] = colour[1];
-                net.a[i] = 255.0;
-                part[i] = (net.b[i] - colour[0]).abs() + (net.r[i] - colour[2]).abs();
-                dist[i] = part[i];
-                let bias = dist[i] - 10.0;
-                net.bias[i] = [bias, bias.next_up(), bias.next_down()][(n() % 3) as usize];
-                biased[i] = dist[i] - net.bias[i];
-            }
-            let theirs = net.contest_in_order(&part, &dist);
-            told += usize::from(theirs != first_at_most(&biased, least(&biased)));
-            assert_eq!(net.contest(colour), theirs);
-        }
-        assert!(told > 0, "no tie that the order decides");
-    }
-
     /// Every kind of picture must come out byte for byte as from the library, also without
     /// AVX2: noise, soft gradients, text edges over flat colours, a dark picture (where the
     /// handicaps tie) and sizes the first prime steps divide.

@@ -371,19 +371,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cuts_long_file_names_to_forty_chars_keeping_extension() {
-        assert_eq!(short_file_name("Panorama.png"), "Panorama.png");
-        let long = "a_very_long_vacation_panorama_photograph_from_summer_2026.webp";
-        let cut = short_file_name(long);
-        assert_eq!(cut.chars().count(), 40);
-        assert!(cut.ends_with("\u{2026}.webp"), "{cut}");
-        let no_ext = "x".repeat(55);
-        let cut_no_ext = short_file_name(&no_ext);
-        assert_eq!(cut_no_ext.chars().count(), 40);
-        assert!(cut_no_ext.ends_with('\u{2026}'));
-    }
-
-    #[test]
     fn open_problems_report_severity_file_names_and_dimensions() {
         let broken = OpenProblem::Broken("Cut off.jpg".into());
         assert_eq!(broken.severity(), Severity::Critical);

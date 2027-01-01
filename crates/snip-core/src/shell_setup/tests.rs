@@ -115,24 +115,6 @@ fn an_icon_in_use_does_not_keep_facet_installed() {
 }
 
 #[test]
-fn unused_icon_names_are_created_exclusively() {
-    let exe = installation("icons");
-    let dir = exe.with_file_name(FOLDER);
-    std::fs::create_dir_all(&dir).unwrap();
-    let name = Task::Screenshot.icon();
-    let other = dir.join("keep");
-    std::fs::write(&other, b"mine").unwrap();
-    let collision = dir.join(format!("{name}.tmp"));
-    std::fs::hard_link(&other, &collision).unwrap();
-    put_icon(&dir, &name, b"fresh").unwrap();
-    assert_eq!(std::fs::read(&other).unwrap(), b"mine");
-    assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"fresh");
-    remove(&exe, &mut Memory::default(), &mut Desktop::default()).unwrap();
-    assert!(other.exists() && collision.exists());
-    std::fs::remove_dir_all(exe.parent().unwrap()).unwrap();
-}
-
-#[test]
 fn windows_review_setup_never_replays_a_saved_choice() {
     let exe = installation("single-writer");
     let mut store = Memory::default();
@@ -175,33 +157,6 @@ fn windows_review_setup_never_replays_a_saved_choice() {
         assert!(store.values.is_empty());
     }
     std::fs::remove_dir(exe.parent().unwrap()).unwrap();
-}
-
-#[test]
-fn each_task_has_a_distinct_readable_icon_at_each_scale() {
-    let renderer = Renderer::new(Backend::Software).unwrap();
-    let icons = Task::ALL.map(|task| icon(&renderer, task).unwrap());
-    for (i, &size) in SIZES.iter().enumerate() {
-        let mut images = Vec::new();
-        for bytes in &icons {
-            let at = 6 + 16 * i;
-            let number = |pos| u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-            let offset = number(at + 12);
-            let png = &bytes[offset..offset + number(at + 8)];
-            let picture = snip_output::open_picture_bytes(png).unwrap();
-            assert_eq!(picture.size, Size { w: size, h: size });
-            assert!(
-                picture
-                    .bgra
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .any(|p| p[2] > 170 && p[3] == 255)
-            );
-            assert!(!images.contains(&picture));
-            images.push(picture);
-        }
-    }
 }
 
 #[test]

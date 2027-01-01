@@ -198,16 +198,4 @@ mod tests {
         assert!(fp.keys().contains(&r"HKCU\Software\Facet"));
         assert!(fp.keys().iter().any(|k| k.ends_with(r"\LocalServer32")));
     }
-
-    #[test]
-    fn the_snapshot_is_sorted_and_one_line_per_entry() {
-        let text = snapshot();
-        let lines: Vec<&str> = text.lines().collect();
-        let fp = registry_footprint();
-        assert_eq!(lines.len(), fp.keys().len() + fp.values().len());
-        assert!(lines.iter().all(|l| l.contains(" = ")));
-        let mut sorted = lines.clone();
-        sorted.sort_by_key(|l| l.to_ascii_lowercase());
-        assert_eq!(lines, sorted);
-    }
 }

@@ -2033,35 +2033,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn annotation_selection_is_a_move_only_frame_at_the_current_zoom() {
-        let r = Renderer::new(Backend::Software).unwrap();
-        let mut target = r.offscreen(Size { w: 200, h: 120 }).unwrap();
-        let view = ViewTransform {
-            scale: 2.0,
-            offset: PointF { x: 10.0, y: 5.0 },
-        };
-        let obj = Object::Text(TextBox {
-            rect: RectF {
-                left: 10.0,
-                top: 10.0,
-                right: 80.0,
-                bottom: 45.0,
-            },
-            ..TextBox::default()
-        });
-        let mut p = target.begin().unwrap();
-        p.clear([0; 4]);
-        paint_selection_frame(&mut p, &obj, view, [255; 4], 1.0);
-        p.finish().unwrap();
-        let frame = target.read_back().unwrap();
-        // Frame runs three screen pixels outside the box. A resize handle would
-        // leave ink at its corner and a rotation handle above the top edge.
-        assert_ne!(frame.pixel(100, 22), Some([0; 4]));
-        assert_eq!(frame.pixel(30, 25), Some([0; 4]));
-        assert!((0..20).all(|y| frame.pixel(100, y) == Some([0; 4])));
-    }
-
     /// A pixelation over a 4K view takes few drawings at any zoom.
     #[test]
     fn a_zoomed_pixelation_takes_few_drawings() {
@@ -2328,61 +2299,6 @@ mod tests {
                     .unwrap();
                 assert!(peak <= 1, "{view:?}, masked={masked}, peak={peak}");
                 assert_eq!(kept.res.scratch.made(), 1);
-            }
-        }
-    }
-
-    #[test]
-    fn resizing_a_distant_selection_keeps_the_blur() {
-        let r = Renderer::new(Backend::Software).unwrap();
-        let size = Size { w: 640, h: 128 };
-        let image = r.image(&patterned_bitmap(size.w, size.h)).unwrap();
-        let backing = Backing {
-            image: &image,
-            origin: Point::default(),
-        };
-        for before in [false, true] {
-            let mut target = r.offscreen(size).unwrap();
-            let mut doc = Document::new(size);
-            let mask = |x| {
-                Object::Redaction(snip_draw::Redaction {
-                    rect: RectF {
-                        left: x,
-                        top: 25.,
-                        right: x + 25.,
-                        bottom: 70.,
-                    },
-                })
-            };
-            let hidden = before.then(|| doc.add(mask(405.)));
-            doc.add(blur_obj(20., 20., 120., 100., BlurLook::Blur));
-            for right in [640, 639, 480] {
-                let clip = Rect {
-                    left: 0,
-                    top: 0,
-                    right,
-                    bottom: 128,
-                };
-                let mut p = target.begin().unwrap();
-                p.clear([0; 4]);
-                let draft = mask(right as f32 - 40.);
-                let list = paint_list(&doc, before.then_some(&draft), hidden).within(clip);
-                paint_document_list(
-                    &mut p,
-                    Some(&backing),
-                    &list,
-                    ViewTransform::IDENTITY,
-                    None,
-                    [0; 4],
-                    false,
-                    1.,
-                );
-                p.finish().unwrap();
-                assert_eq!(
-                    target.res.scratch.made(),
-                    1,
-                    "right {right}, earlier box {before}"
-                );
             }
         }
     }

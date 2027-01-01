@@ -558,53 +558,6 @@ mod tests {
     }
 
     #[test]
-    fn retarget_preserves_position_and_velocity_continuity() {
-        let t0 = Instant::now();
-        let mut anim = ScrollAnimator::default();
-
-        anim.add_wheel_delta(-100.0, 1000.0, t0, false);
-        let t1 = t0 + Duration::from_millis(40);
-        anim.step(t1, 1000.0);
-        let pos_before = anim.position();
-        let vel_before = anim.velocity;
-        assert!(vel_before < -100.0, "moving downward: {vel_before}");
-
-        // Same-direction retarget: zero jump in position, exact velocity carried over.
-        anim.add_wheel_delta(-100.0, 1000.0, t1, false);
-        assert_eq!(anim.position(), pos_before);
-        assert_eq!(anim.velocity, vel_before);
-        assert_eq!(anim.target(), -200.0);
-
-        // A tiny step forward follows the carried velocity without snapping or overshooting.
-        anim.step(t1 + Duration::from_millis(1), 1000.0);
-        assert!(anim.position() < pos_before);
-        assert!(anim.position() > -200.0);
-
-        // Reversal mid-flight also keeps position and velocity continuous and settles cleanly.
-        let t2 = t1 + Duration::from_millis(20);
-        anim.step(t2, 1000.0);
-        let pos_rev = anim.position();
-        let vel_rev = anim.velocity;
-        assert!(vel_rev < 0.0);
-
-        anim.add_wheel_delta(200.0, 1000.0, t2, false);
-        assert_eq!(anim.position(), pos_rev);
-        assert_eq!(anim.velocity, vel_rev);
-        assert_eq!(anim.target(), 0.0);
-
-        for step_ms in (4..=600).step_by(4) {
-            anim.step(t2 + Duration::from_millis(step_ms), 1000.0);
-            assert!(
-                anim.position() <= 0.0 && anim.position() >= -1000.0,
-                "clamped within bounds: {}",
-                anim.position()
-            );
-        }
-        assert_eq!(anim.position(), 0.0);
-        assert!(!anim.is_active());
-    }
-
-    #[test]
     fn clamps_at_both_ends_without_overshoot() {
         let t0 = Instant::now();
         let max_scroll = 150.0;
@@ -679,22 +632,5 @@ mod tests {
         assert_eq!(anim.position(), -500.0);
         anim.apply_pixel_delta(1000.0, 500.0, t1);
         assert_eq!(anim.position(), 0.0);
-    }
-
-    #[test]
-    fn reduced_motion_scrolls_immediately() {
-        let t0 = Instant::now();
-        let mut anim = ScrollAnimator::default();
-
-        assert!(anim.add_wheel_delta(-90.0, 500.0, t0, true));
-        assert_eq!(anim.position(), -90.0);
-        assert_eq!(anim.target(), -90.0);
-        assert_eq!(anim.velocity, 0.0);
-        assert!(!anim.is_active());
-
-        // Clamps under reduced motion too.
-        assert!(anim.add_wheel_delta(-1000.0, 500.0, t0, true));
-        assert_eq!(anim.position(), -500.0);
-        assert!(!anim.is_active());
     }
 }

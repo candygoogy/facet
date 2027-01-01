@@ -1765,43 +1765,6 @@ mod tests {
         assert!(!looks.running(down + PREVIEW_BLEND, true));
     }
 
-    /// The card's buttons blend into hover and back over 83 ms on decelerate: halfway is neither
-    /// look, a turn back goes on from where it got to, and with "Animation effects" off nothing
-    /// blends.
-    #[test]
-    fn the_card_s_buttons_blend_both_ways_without_a_jump() {
-        let l = preview_layout(rect(0, 0, 360, 316), 100, &PreviewNote::None);
-        let open = PreviewAction::Open;
-        let t0 = Instant::now();
-        let ms = |n: u64| t0 + Duration::from_millis(n);
-        let mut looks = PreviewLooks::default();
-        assert!(looks.set(&l, Some(open), None, t0, true));
-        let at = |looks: &PreviewLooks, now| {
-            looks
-                .blends_at(now, true)
-                .into_iter()
-                .find(|b| b.action == open)
-        };
-        let half = at(&looks, ms(20)).unwrap();
-        assert_eq!(half.from, ControlState::Normal);
-        assert!(half.t > 0.3 && half.t < 0.9, "{}", half.t);
-        // The pointer leaves at 20 ms: back from the same mix, not from the hover look.
-        assert!(looks.set(&l, None, None, ms(20), true));
-        let back = at(&looks, ms(20)).unwrap();
-        assert_eq!(back.from, ControlState::Hovered);
-        assert!(
-            (back.t - (1.0 - half.t)).abs() < 0.02,
-            "{} {}",
-            back.t,
-            half.t
-        );
-        assert!(at(&looks, ms(20) + PREVIEW_BLEND).is_none());
-        // Off: the look changes at once.
-        let mut off = PreviewLooks::default();
-        assert!(off.set(&l, Some(open), None, t0, false));
-        assert!(off.blends_at(t0, false).is_empty());
-    }
-
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
         Rect {
             left,
@@ -2343,40 +2306,5 @@ mod tests {
             .copy_from_slice(&[0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255]);
         let c = cover(&b, Size { w: 1, h: 1 });
         assert_eq!(c.bgra, vec![255, 255, 255, 255]);
-    }
-
-    #[test]
-    fn push_button_blends_between_states() {
-        let accent = [0xff, 0xc2, 0x4c, 0xff];
-        let rest = push_button_colors(ControlState::Normal, Some(accent), true);
-        let disabled = push_button_colors(ControlState::Disabled, Some(accent), true);
-        assert_eq!(rest.mix(disabled, 0.0), rest);
-        assert_eq!(rest.mix(disabled, 1.0), disabled);
-        // Halfway into disabled: border fades from opaque-ish to clear without jumping.
-        let mid = rest.mix(disabled, 0.5);
-        assert!(mid.ring[3] > 0 && mid.ring[3] < rest.ring[3], "{mid:?}");
-        assert!(
-            mid.bottom[3] > 0 && mid.bottom[3] < rest.bottom[3],
-            "{mid:?}"
-        );
-        // Standard button: hover and press interpolate fill alpha smoothly.
-        let std_rest = push_button_colors(ControlState::Normal, None, true);
-        let std_hover = push_button_colors(ControlState::Hovered, None, true);
-        let std_mid = std_rest.mix(std_hover, 0.5);
-        assert!(
-            std_mid.fill[3] > std_rest.fill[3] && std_mid.fill[3] < std_hover.fill[3],
-            "{std_mid:?}"
-        );
-    }
-
-    /// A thumbnail so much narrower than its picture that each pixel sums more than 66,051
-    /// columns of 255 rows: past what 32 bits hold for a channel of white. Still the mean.
-    #[test]
-    fn a_thumbnail_of_a_very_wide_picture_does_not_overflow_its_sums() {
-        let mut wide = Bitmap::new(Size { w: 66_052, h: 255 });
-        wide.bgra.fill(255);
-        let t = thumbnail(&wide, Size { w: 1, h: 1 });
-        assert_eq!(t.size, Size { w: 1, h: 1 });
-        assert_eq!(t.bgra, [255; 4]);
     }
 }

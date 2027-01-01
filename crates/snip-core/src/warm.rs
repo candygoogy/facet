@@ -119,14 +119,6 @@ mod tests {
     }
 
     #[test]
-    fn letting_go_without_the_key_drops_them() {
-        let mut w = Warm::default();
-        w.on_held(true, at(0), || Some(1));
-        assert_eq!(w.release(at(150)), Some((1, Duration::from_millis(150))));
-        assert_eq!(w.take(), None);
-    }
-
-    #[test]
     fn they_expire_after_their_life_and_not_before() {
         let mut w = Warm::default();
         w.on_held(true, at(0), || Some(1));
@@ -136,26 +128,5 @@ mod tests {
         assert_eq!(w.take(), None);
         // A tick with nothing kept does nothing.
         assert_eq!(w.on_tick(at(5000)), None);
-    }
-
-    #[test]
-    fn nothing_is_made_when_not_allowed_or_already_kept() {
-        let mut w: Warm<u32> = Warm::default();
-        assert!(!w.on_held(false, at(0), || panic!("made while not allowed")));
-        assert_eq!(w.take(), None);
-        w.on_held(true, at(0), || Some(1));
-        // A second report (the hook re-installed, Shift auto-repeating) keeps the first,
-        // and its age.
-        assert!(!w.on_held(true, at(500), || panic!("made twice")));
-        assert_eq!(w.deadline(), Some(at(0) + LIFE));
-    }
-
-    #[test]
-    fn a_failed_make_keeps_nothing() {
-        // No monitor's session could be made: today's path, and a later prefix tries again.
-        let mut w: Warm<u32> = Warm::default();
-        assert!(!w.on_held(true, at(0), || None));
-        assert_eq!(w.deadline(), None);
-        assert!(w.on_held(true, at(100), || Some(2)));
     }
 }

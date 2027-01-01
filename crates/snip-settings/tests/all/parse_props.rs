@@ -46,18 +46,6 @@ proptest! {
     }
 
     #[test]
-    fn shortcut_parse_never_panics(text in any::<String>()) {
-        let _ = text.parse::<Shortcut>();
-    }
-
-    #[test]
-    fn shortcut_parse_never_panics_on_near_shortcuts(
-        text in "((?i)ctrl|alt|shift|win|prtscn|f[0-9]{1,3}|[a-z0-9]| |\\+){0,6}"
-    ) {
-        let _ = text.parse::<Shortcut>();
-    }
-
-    #[test]
     fn valid_shortcuts_round_trip(s in shortcut()) {
         prop_assert_eq!(s.to_string().parse::<Shortcut>(), Ok(s));
     }

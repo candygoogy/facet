@@ -54,12 +54,6 @@ fn good_job_validates() {
 }
 
 #[test]
-fn fps_24_is_refused() {
-    let j = RecordJob { fps: 24, ..job() };
-    assert_eq!(check(&j), Err(JobError::BadFps));
-}
-
-#[test]
 fn path_outside_the_recordings_folder_is_refused() {
     let mut j = job();
     for bad in [

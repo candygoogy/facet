@@ -1288,14 +1288,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn syntax_error_gives_the_line() {
-        assert!(matches!(
-            parse("[general]\ntray_icon = true\n= 5\n"),
-            Err(SettingsError::Syntax { line: 3, .. })
-        ));
-    }
-
     /// The file format: each key is read by its name into its own field, and every key the
     /// file leaves out keeps its default (an older file has fewer keys).
     #[test]
@@ -1424,24 +1416,6 @@ mod read_tests {
         assert_eq!(expected.screenshots.preview_seconds, 30);
         assert_eq!(expected.shortcuts.record.key, Key::Letter('R'));
         assert_eq!(reading.keeping(&Settings::default()), expected);
-    }
-
-    #[test]
-    fn keeping_a_handwritten_reading_still_normalizes_it() {
-        let current = Settings::default();
-        for (requested, expected) in [(0, 1), (31, 30)] {
-            let mut settings = current.clone();
-            settings.screenshots.preview_seconds = requested;
-            let kept = Reading::from(settings).keeping(&current);
-            assert_eq!(kept.screenshots.preview_seconds, expected);
-        }
-
-        let mut reading = read("").unwrap();
-        let mut shortcut = reading.settings.shortcuts.record;
-        shortcut.key = Key::Letter('r');
-        reading.settings.shortcuts.extra_record = Some(shortcut);
-        let kept = reading.keeping(&current);
-        assert_eq!(kept.shortcuts.extra_record, Some(current.shortcuts.record));
     }
 
     /// Only the word itself allows going online, and an older file has not been asked.

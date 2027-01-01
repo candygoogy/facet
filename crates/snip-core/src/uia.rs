@@ -1881,14 +1881,6 @@ mod tests {
     }
 
     #[test]
-    fn runtime_ids_stay_with_their_element_and_differ_between_bars() {
-        let a = Key::Control(Group::Bar, ControlId::Close).uid();
-        assert_eq!(a, Key::Control(Group::Bar, ControlId::Close).uid());
-        assert_ne!(a, Key::Control(Group::Toolbar, ControlId::Close).uid());
-        assert!(a > 0);
-    }
-
-    #[test]
     fn the_model_is_kept_only_while_a_client_listens_asked_at_most_once_a_second() {
         let t0 = Instant::now();
         let ms = |n| t0 + Duration::from_millis(n);

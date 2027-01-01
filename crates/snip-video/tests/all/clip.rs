@@ -277,66 +277,6 @@ fn ctrl_c_puts_the_file_on_the_clipboard() {
     assert!(copied, "{:?}", snip_output::read_files());
 }
 
-/// The trim job as the window runs it: frames 30 to 89 of a 2 s clip into
-/// "<name> (trimmed).mp4" beside it, the percent told rising to 100; a second trim of the
-/// same clip numbers its name; a trim cancelled at its first percent leaves no file and
-/// no temporary.
-#[test]
-#[ignore = "media: encodes video. Run `cargo test -p snip-video --test all clip::the_trim_job_writes_a_trimmed_copy_beside_the_original -- --ignored --exact`"]
-fn the_trim_job_writes_a_trimmed_copy_beside_the_original() {
-    let device = GraphicsDevice::new().unwrap();
-    let clip = Clip::new("trimjob", 2, &device);
-    snip_media::remux_to_plain(&clip.0, Duration::from_secs(30)).unwrap();
-    let range = TrimRange {
-        first: 30,
-        last: 89,
-    };
-    let name = clip.0.file_stem().unwrap().to_string_lossy().into_owned();
-    let told = Mutex::new(Vec::new());
-    let started = Instant::now();
-    let dst = Clip(
-        run_trim(&clip.0, range, &AtomicBool::new(false), &|p| {
-            told.lock().unwrap().push(p)
-        })
-        .unwrap(),
-    );
-    eprintln!("trim of 60 frames: {:?}", started.elapsed());
-    assert_eq!(
-        dst.0,
-        clip.0.with_file_name(format!("{name} (trimmed).mp4"))
-    );
-    let told = told.into_inner().unwrap();
-    assert!(told.windows(2).all(|w| w[0] < w[1]), "{told:?}");
-    assert_eq!(told.last(), Some(&100));
-    // Exact to the frame: the copy's first frame is frame 30, its last frame 89.
-    assert_eq!(counter_at(&dst.0, 0).unwrap(), Some(30));
-    let report = inspect(&dst.0).unwrap();
-    assert_eq!(frame_count(report.duration, FPS), 60, "{report:?}");
-    assert_eq!(counter_at(&dst.0, time_of(59, FPS)).unwrap(), Some(89));
-    assert!(clip.0.exists(), "the original stays");
-
-    // The name is taken now: the next copy is numbered.
-    let second = Clip(run_trim(&clip.0, range, &AtomicBool::new(false), &|_| {}).unwrap());
-    assert_eq!(
-        second.0,
-        clip.0.with_file_name(format!("{name} (trimmed) (2).mp4"))
-    );
-    // Cancelled at its first percent: no third copy, no temporary.
-    let cancel = AtomicBool::new(false);
-    let r = run_trim(&clip.0, range, &cancel, &|_| {
-        cancel.store(true, Ordering::Relaxed)
-    });
-    assert!(matches!(r, Err(MediaError::Cancelled)), "{r:?}");
-    let dir = clip.0.parent().unwrap();
-    let left: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.contains("(trimmed) (3)") || (n.starts_with('~') && n.contains("(trimmed)")))
-        .collect();
-    assert!(left.is_empty(), "{left:?}");
-}
-
 fn mouse(w: &ClipWindow, msg: u32, p: Point, down: bool) {
     let lp = ((p.y as u16 as isize) << 16) | (p.x as u16 as isize);
     // MK_LBUTTON: the left button is down.

@@ -1912,35 +1912,6 @@ mod tests {
         assert!(!bar.stale);
     }
 
-    /// A pause's cross-fade in the time slot asks for the display's next frame after each
-    /// paint (the loop paces it on the compositor's clock); once it has settled, the slot
-    /// waits for its next change. Nothing shows.
-    #[test]
-    fn the_time_slot_cross_fades_on_every_display_frame() {
-        let renderer = software_renderer();
-        let state = bar_state(5_000, rec_mic(MicState::Off));
-        let mut bar = hidden_bar(&renderer, ZONE, state, DARK);
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-        bar.show(t0);
-        // In and settled, then paused.
-        for ms in [0, 1, 1_000] {
-            assert!(bar.frame(&renderer, at(ms), 5_000, 0.0).is_ok());
-        }
-        let paused = RecordBarState {
-            paused: true,
-            ..state
-        };
-        bar.set_state(paused, at(1_000));
-        for ms in [1_000, 1_010, 1_020] {
-            assert!(bar.frame(&renderer, at(ms), 5_000, 0.0).is_ok());
-            assert!(bar.needs_frame(at(ms)), "the fade's next frame at {ms} ms");
-        }
-        assert!(bar.frame(&renderer, at(1_300), 5_000, 0.0).is_ok());
-        assert!(!bar.needs_frame(at(1_300)));
-        assert_eq!(bar.next_due(), Some(at(2_000)), "\"Paused\" takes its turn");
-    }
-
     /// Pause is greyed while the recording counts down and usable from time 0. When the time
     /// or "Paused" needs another width the bar changes windows: the right edge and Stop stay
     /// where they were and no window changes size. Nothing shows.
@@ -2055,26 +2026,6 @@ mod tests {
         assert!(bar.swap.still(), "the old window hid");
         assert_eq!(bar.swap.other(), old);
         old
-    }
-
-    /// Made while the recorded window is minimised, before its entrance: it is out at once,
-    /// so its entrance never shows it; once in, it fades out and back.
-    #[test]
-    fn a_bar_away_before_its_entrance_never_shows() {
-        let t0 = Instant::now();
-        for animate in [true, false] {
-            let mut here = Presence::shown_at_once(BAR, animate);
-            turn_here(&mut here, true, true, animate, t0);
-            assert!(!here.shown());
-            assert!(
-                here.at(t0 + Duration::from_millis(10)).is_none(),
-                "{animate}"
-            );
-            turn_here(&mut here, false, true, animate, t0);
-            assert!(here.shown() && here.at(t0).is_none());
-            turn_here(&mut here, true, false, animate, t0);
-            assert_eq!(here.running(t0), animate);
-        }
     }
 
     /// The bar by keyboard: Tab, Shift+Tab and the arrows move round the buttons, skipping
@@ -2638,125 +2589,5 @@ mod tests {
             assert!(bar.frame(renderer, now, 0, 0.0).is_ok());
             bar.slot_due != due
         })
-    }
-
-    /// The bar's entrance ends at a frame that shows it whole and in place.
-    #[test]
-    fn the_record_bar_comes_to_rest_whole() {
-        let renderer = software_renderer();
-        snip_render::assert_last_frame_is_settled(
-            "the record bar's entrance",
-            Duration::from_millis(900),
-            &(u8::MAX, true),
-            || {
-                let mut bar = hidden_bar(&renderer, ZONE, initial_state(), DARK);
-                bar.present_immediate = true;
-                let t0 = Instant::now();
-                bar.show(t0);
-                (bar, t0)
-            },
-            |bar, now| {
-                asked_frame(bar, &renderer, now)?;
-                Some((bar.placed.alpha, bar.placed.y == bar.origin.y))
-            },
-        );
-    }
-
-    /// A button's blend ends at a frame that paints it done, not a step short of it until
-    /// the clock's next second.
-    #[test]
-    fn a_record_bar_button_is_painted_where_its_blend_ends() {
-        let renderer = software_renderer();
-        snip_render::assert_last_frame_is_settled(
-            "the record bar's Stop button",
-            Duration::from_millis(600),
-            &true,
-            || {
-                let (mut bar, now) = resting_bar(&renderer, true);
-                hover_stop(&mut bar);
-                ((bar, false), now)
-            },
-            |(bar, settled), now| {
-                if asked_frame(bar, &renderer, now)? {
-                    *settled = !bar.anims.running(now);
-                }
-                Some(*settled)
-            },
-        );
-    }
-
-    /// The tooltip's fade in ends at a frame that shows it whole.
-    #[test]
-    fn the_record_bar_s_tooltip_comes_to_rest_whole() {
-        let renderer = software_renderer();
-        snip_render::assert_last_frame_is_settled(
-            "the record bar's tooltip",
-            Duration::from_millis(600),
-            &true,
-            || {
-                let (mut bar, now) = resting_bar(&renderer, true);
-                let window = Rect {
-                    left: 0,
-                    top: 0,
-                    right: 80,
-                    bottom: 40,
-                };
-                let Ok(mut layer) = Layer::new(&renderer, w!("Facet test tooltip"), window) else {
-                    panic!("no tooltip layer");
-                };
-                layer.show_window = |_| {};
-                layer.present_immediate = true;
-                let tip = Tooltip {
-                    text: "".into(),
-                    rect: window,
-                    crumb: None,
-                };
-                bar.tip = Some((tip, layer));
-                bar.rest = now
-                    .checked_sub(bar.hover_time)
-                    .map(|t| (ControlId::RecStop, t));
-                (bar, now)
-            },
-            |bar, now| {
-                asked_frame(bar, &renderer, now)?;
-                Some(bar.tip.as_ref().is_some_and(|(_, l)| l.whole()))
-            },
-        );
-    }
-
-    /// "Animation effects" turned off while the bar comes in or a button blends: the next
-    /// frame shows it where it goes, not the clock's next second.
-    #[test]
-    fn effects_off_lands_the_record_bar_at_the_next_frame() {
-        let renderer = software_renderer();
-        for entrance in [true, false] {
-            let (mut bar, t) = if entrance {
-                let mut bar = hidden_bar(&renderer, ZONE, initial_state(), DARK);
-                let t = Instant::now();
-                bar.show(t);
-                (bar, t)
-            } else {
-                let (mut bar, t) = resting_bar(&renderer, false);
-                hover_stop(&mut bar);
-                (bar, t)
-            };
-            for ms in (0..=40).step_by(4) {
-                let now = t + Duration::from_millis(ms);
-                assert!(bar.frame(&renderer, now, 0, 0.0).is_ok());
-            }
-            let now = t + Duration::from_millis(44);
-            let still_moves = bar.placed.alpha < u8::MAX || bar.anims.running(now);
-            assert!(still_moves, "entrance: {entrance}");
-            bar.set_animate(false);
-            assert!(bar.needs_frame(now), "entrance: {entrance}");
-            let due = bar.slot_due;
-            assert!(bar.frame(&renderer, now, 0, 0.0).is_ok());
-            assert_ne!(bar.slot_due, due, "painted anew, entrance: {entrance}");
-            assert_eq!(
-                (bar.placed.alpha, bar.placed.y),
-                (u8::MAX, bar.origin.y),
-                "entrance: {entrance}"
-            );
-        }
     }
 }

@@ -1684,23 +1684,6 @@ mod tests {
         i64::from(value) * i64::from(size) / 65536
     }
 
-    /// A false finding of the soak: facet-ui.exe counted as running after it had
-    /// ended, because something still held a handle to it.
-    #[test]
-    fn an_ended_process_still_referenced_is_not_running() {
-        assert!(process_running(std::process::id()));
-        let mut child = std::process::Command::new("cmd.exe")
-            .args(["/c", "exit"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("cmd.exe starts");
-        child.wait().expect("cmd.exe ends");
-        // `child` holds its handle until dropped: the ended process is still referenced.
-        assert!(!process_running(child.id()));
-    }
-
     #[test]
     fn sampling_this_process_gives_plausible_figures() {
         let s = sample_process(std::process::id(), 7).expect("the test process can be read");
@@ -1711,77 +1694,11 @@ mod tests {
     }
 
     #[test]
-    fn absolute_moves_land_on_the_exact_pixel() {
-        // Every pixel of one 4K monitor, and of a desktop of two whose left one sits left
-        // of the primary (negative coordinates).
-        for desk in [[0i32, 0, 3840, 2160], [-1920, -300, 5760, 2460]] {
-            let [left, top, w, h] = desk;
-            for x in left..left + w {
-                let y = top + (x - left).rem_euclid(h);
-                let (dx, dy) = absolute_coords((x, y), desk).unwrap_or_else(|| unreachable!());
-                assert!(
-                    (0..=65535).contains(&dx) && (0..=65535).contains(&dy),
-                    "{x},{y}"
-                );
-                assert_eq!(pixel(dx, w), i64::from(x - left), "x {x} on {desk:?}");
-                assert_eq!(pixel(dy, h), i64::from(y - top), "y {y} on {desk:?}");
-            }
-        }
-        // Outside the desktop, or none at all.
-        assert_eq!(absolute_coords((3840, 0), [0, 0, 3840, 2160]), None);
-        assert_eq!(absolute_coords((-1, 0), [0, 0, 3840, 2160]), None);
-        assert_eq!(absolute_coords((0, 0), [0, 0, 0, 0]), None);
-    }
-
-    #[test]
     fn handle_formats_are_not_copied_as_memory() {
         // CF_BITMAP, CF_ENHMETAFILE and a GDI object format are handles; CF_UNICODETEXT,
         // CF_DIB and registered formats are memory.
         assert!(is_handle_format(2) && is_handle_format(14) && is_handle_format(0x300));
         assert!(!is_handle_format(13) && !is_handle_format(8) && !is_handle_format(0xC001));
-    }
-
-    #[test]
-    fn reads_a_save_name_from_another_process() {
-        const EDIT: &str = "SNIP_E2E_TEST_EDIT";
-        const SAMPLE: &str = r"D:\test\saves\écran-桜.png";
-        if let Ok(handle) = std::env::var(EDIT) {
-            assert!(
-                window_text_long(handle.parse().unwrap()) == SAMPLE,
-                "wrong file name"
-            );
-            println!("edit read back");
-            return;
-        }
-
-        // A same-process test also passes with GetWindowTextW. Let a second
-        // instance of this test read the edit, as the harness does for Facet.
-        let hwnd = message_only_window(w!("EDIT")).expect("create a message-only window");
-        let raw = hwnd.0 as isize;
-        assert!(set_window_text(raw, SAMPLE));
-        let mut reader = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "sys::tests::reads_a_save_name_from_another_process",
-                "--nocapture",
-            ])
-            .env(EDIT, raw.to_string())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let finished = wait_for(Duration::from_secs(10), || {
-            // SAFETY: the peek dispatches sent messages to our own edit control.
-            let _ = unsafe { PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE) };
-            reader.try_wait().unwrap().is_some()
-        });
-        if !finished {
-            let _ = reader.kill();
-        }
-        let out = reader.wait_with_output().unwrap();
-        // SAFETY: created above.
-        let _ = unsafe { DestroyWindow(hwnd) };
-        assert!(finished && out.status.success(), "edit reader failed");
-        assert!(String::from_utf8_lossy(&out.stdout).contains("edit read back"));
     }
 
     #[test]

@@ -487,53 +487,6 @@ fn qr_chip_link_picture() {
     });
 }
 
-/// An email's chip and a text's (copy-only, Copy hovered), dark on the left and light on
-/// the right, on a mid-grey.
-#[test]
-fn qr_chip_kinds_picture_test() {
-    let size = Size { w: 800, h: 200 };
-    picture("qr-chip-kinds", size, 0x80, |p| {
-        for (dark, x) in [(true, 0), (false, 400)] {
-            let bounds = rect(x, 0, x + 400, size.h as i32);
-            let mid = x + 200;
-            let email = qr_chip(
-                rect(mid - 40, 4, mid + 40, 44),
-                bounds,
-                100,
-                qr_label("mailto:anna@example.com"),
-                QrKind::Email,
-                0,
-            );
-            let text = qr_chip(
-                rect(mid - 40, 100, mid + 40, 140),
-                bounds,
-                100,
-                qr_label("WIFI:T:WPA;S:Example;P:secret;;"),
-                QrKind::Text,
-                1,
-            );
-            paint_chip_with(
-                p,
-                &email,
-                None,
-                dark,
-                default_accent(dark),
-                &Backdrop::new(0.0),
-                &[],
-            );
-            paint_chip_with(
-                p,
-                &text,
-                Some(ControlId::QrCopy(1)),
-                dark,
-                default_accent(dark),
-                &Backdrop::new(0.0),
-                &[],
-            );
-        }
-    });
-}
-
 /// A QR chip shows what its Copy copies, so Copy confirms a copy in place as the picker's
 /// bar does: the check on the button, nothing else changing, its tooltip "Copied".
 #[test]

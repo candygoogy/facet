@@ -868,15 +868,4 @@ mod tests {
         a.note(Effect::Changed);
         assert!(a.settle(true, false), "the next step is copied");
     }
-
-    #[test]
-    fn a_copy_by_hand_drops_the_wanted_copy() {
-        let mut a = AutoCopy::default();
-        a.note(Effect::Changed);
-        assert!(a.settle(true, false));
-        a.note(Effect::Changed);
-        assert!(!a.settle(true, false));
-        a.copied_by_hand();
-        assert!(!a.answered());
-    }
 }

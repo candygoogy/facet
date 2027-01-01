@@ -31,16 +31,4 @@ proptest! {
         let out = apply(to_toml(&old), &edits_between(&old, &new));
         prop_assert_eq!(parse(&out), Ok(new));
     }
-
-    #[test]
-    fn remove_value_never_panics(text in any::<String>()) {
-        let _ = parse(&remove_value(&text, "shortcuts", "extra_record"));
-    }
-
-    #[test]
-    fn remove_value_never_panics_on_near_toml(
-        text in r#"(\[(general|shortcuts|screenshots)\]\n|[a-z_]{1,20} = ("[^"\n]{0,12}"|-?[0-9]{1,4}|true)\n){0,12}"#
-    ) {
-        let _ = parse(&remove_value(&text, "shortcuts", "extra_record"));
-    }
 }

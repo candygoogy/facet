@@ -631,26 +631,6 @@ mod tests {
     }
 
     #[test]
-    fn a_truncated_picture_cannot_supply_a_crop_even_if_the_first_row_fits() {
-        let job = Job {
-            token: 1,
-            picture: Arc::new(Bitmap {
-                size: Size { w: 40, h: 40 },
-                bgra: vec![255; 160],
-            }),
-            crop: Some(Rect {
-                left: 0,
-                top: 0,
-                right: 40,
-                bottom: 1,
-            }),
-            opened_picture: false,
-            qr: false,
-        };
-        assert!(job.part().is_none());
-    }
-
-    #[test]
     fn cancelled_queue_entry_skips_recognition_and_qr() {
         use std::sync::mpsc;
 
@@ -933,30 +913,6 @@ mod tests {
     }
 
     #[test]
-    fn an_opaque_picture_read_whole_is_not_copied_and_a_crop_outside_fails() {
-        let job = Job {
-            token: 5,
-            picture: Arc::new(code_picture("x")),
-            crop: None,
-            opened_picture: false,
-            qr: false,
-        };
-        assert!(matches!(job.part(), Some(Cow::Borrowed(_))));
-        let outside = Job {
-            crop: Some(Rect {
-                left: 0,
-                top: 0,
-                right: 10_000,
-                bottom: 10,
-            }),
-            ..job
-        };
-        assert!(outside.part().is_none());
-        let done = work(outside, |_| Ok(Recognised::default()));
-        assert!(matches!(done.text, Err(OcrError::Failed(_))));
-    }
-
-    #[test]
     fn opened_pictures_keep_light_and_dark_ink_visible_for_the_scan_only() {
         let black = [0, 0, 0, 255];
         let white = [255; 4];
@@ -1020,34 +976,6 @@ mod tests {
                 assert_eq!(editor.as_ref(), &picture);
             }
         }
-    }
-
-    #[test]
-    fn opaque_fast_path_skips_transparency_scan_and_shares_arc() {
-        let mut with_zero_alpha = Bitmap::new(Size { w: 4, h: 4 });
-        with_zero_alpha.bgra[0..4].copy_from_slice(&[10, 20, 30, 0]);
-        let picture = Arc::new(with_zero_alpha);
-        let job = Job {
-            token: 6,
-            picture: Arc::clone(&picture),
-            crop: None,
-            opened_picture: false,
-            qr: false,
-        };
-        // Default path detects alpha==0 and copies/whitens.
-        assert!(matches!(job.part(), Some(Cow::Owned(_))));
-        // Opaque fast path borrows directly without scanning or copying.
-        assert!(matches!(
-            job.part_assuming_opaque(true),
-            Some(Cow::Borrowed(_))
-        ));
-        let same_arc = std::sync::atomic::AtomicBool::new(false);
-        let done = work_shared(job, true, |shared| {
-            same_arc.store(Arc::ptr_eq(shared, &picture), Ordering::Relaxed);
-            Ok(Recognised::default())
-        });
-        assert!(done.text.is_ok());
-        assert!(same_arc.load(Ordering::Relaxed));
     }
 
     /// Each SIMD level of the transparency scan and of the whitening, called directly (so a

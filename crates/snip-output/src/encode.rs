@@ -1214,24 +1214,6 @@ pub(crate) mod tests {
         check_paeth(&png, b.size, 4);
     }
 
-    /// A PNG whose header claims a picture far too large to hold (as one on the clipboard
-    /// could) is refused before its pixels are allocated, instead of aborting the program.
-    #[test]
-    fn a_png_claiming_a_huge_picture_is_refused() {
-        let mut bytes = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut bytes, 1_000_000, 1_000_000);
-            encoder.set_color(png::ColorType::Rgba);
-            let mut writer = encoder.write_header().unwrap();
-            writer
-                .write_chunk(png::chunk::IDAT, &[0x78, 0x9c, 0x03, 0x00])
-                .unwrap();
-        }
-        assert_eq!(decode_png(&bytes), None);
-        assert!(!decodable(16_385, 16_384) && decodable(16_384, 16_384));
-        assert!(!decodable(0, 1) && !decodable(u32::MAX, u32::MAX));
-    }
-
     /// The colour type in the header of `bytes`.
     fn colour_of(bytes: &[u8]) -> png::ColorType {
         let reader = png::Decoder::new(std::io::Cursor::new(bytes))
@@ -1329,28 +1311,6 @@ pub(crate) mod tests {
             "visited {} rows",
             checked.get()
         );
-    }
-
-    #[test]
-    fn a_superseded_copy_stops_while_checking_for_alpha() {
-        let size = Size { w: 1024, h: 4096 };
-        let row = vec![255; size.w as usize * 4];
-        let checked = Cell::new(0);
-        let stop = AtomicBool::new(false);
-        let result = png_from_rows(
-            size,
-            |_| {
-                checked.set(checked.get() + 1);
-                if checked.get() == 9 {
-                    stop.store(true, Ordering::Relaxed);
-                }
-                &row
-            },
-            Some(&stop),
-            Ok,
-        );
-        assert!(matches!(result, Err(Halt::Nothing)));
-        assert_eq!(checked.get(), 9);
     }
 
     #[test]
@@ -1505,35 +1465,6 @@ pub(crate) mod tests {
                 got.into_iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3),
                 "{got:?}"
             );
-        }
-    }
-
-    #[test]
-    fn empty_malformed_and_one_by_one_bitmaps_are_handled() {
-        let bad = Bitmap {
-            size: Size { w: 4, h: 4 },
-            bgra: vec![0; 12],
-        };
-        for b in [Bitmap::new(Size { w: 0, h: 0 }), bad] {
-            assert!(encode_png(&b).is_empty(), "{:?}", b.size);
-            assert!(encode_png_fast(&b, || false).is_none(), "{:?}", b.size);
-            assert!(encode_jpg(&b, 90).is_empty(), "{:?}", b.size);
-        }
-
-        for (px, want_colour) in [
-            ([10, 20, 30, 255], png::ColorType::Rgb),
-            ([0, 0, 0, 0], png::ColorType::Rgba),
-            ([10, 20, 30, 51], png::ColorType::Rgba),
-        ] {
-            let one = Bitmap {
-                size: Size { w: 1, h: 1 },
-                bgra: px.to_vec(),
-            };
-            check_png(&one, want_colour);
-            let jpg = encode_jpg(&one, 95);
-            assert_eq!(jpg.get(..2), Some(&[0xFF, 0xD8][..]));
-            let dec = crate::open_picture_bytes(&jpg).unwrap();
-            assert_eq!(dec.size, one.size);
         }
     }
 

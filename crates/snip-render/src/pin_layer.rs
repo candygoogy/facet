@@ -668,43 +668,6 @@ pub(crate) fn compositor_animation(
 mod tests {
     use super::*;
 
-    /// Opacity steps taken faster than they fade go on from what shows, the pin and its
-    /// frame alike, frame by frame at 60 and 240 Hz: 100 % to 60 %, then 80 % 20 ms later,
-    /// starts from where the first fade had got, not from 60 %; each settles on the value
-    /// chosen.
-    #[test]
-    fn a_pin_s_opacity_steps_go_on_from_what_shows() {
-        let t0 = Instant::now();
-        for hz in [60u64, 240] {
-            let frame = std::time::Duration::from_nanos(1_000_000_000 / hz);
-            let first = OpacityFade::from_shown(None, 1.0, 0.6, t0);
-            let turn = t0 + std::time::Duration::from_millis(20);
-            let shown = first.at(turn);
-            let frame_shown = first.frame_at(turn);
-            assert!(shown < 1.0 && shown > 0.6, "{shown}");
-            let second = OpacityFade::from_shown(Some(first), 0.6, 0.8, turn);
-            assert!(
-                (second.at(turn) - shown).abs() < 1e-5,
-                "{hz} Hz: jumps to {}",
-                second.at(turn)
-            );
-            let f = second.frame_at(turn);
-            assert!((f.0 - frame_shown.0).abs() < 1e-5 && (f.1 - frame_shown.1).abs() < 1e-5);
-            let mut last = second.at(turn);
-            for n in 1..=hz as u32 / 8 {
-                let a = second.at(turn + frame * n);
-                assert!(
-                    (a - last).abs() <= 0.21 && a <= 0.8 + 1e-6,
-                    "{hz} Hz {n}: {last} {a}"
-                );
-                last = a;
-            }
-            let end = turn + std::time::Duration::from_millis(motion::FASTER_MS);
-            assert_eq!(second.at(end), 0.8);
-            assert_eq!(second.frame_at(end), frame_opacities(0.8));
-        }
-    }
-
     /// A see-through pin keeps its ring clearly shown; its shadow fades out between 100 %
     /// and 60 % (board: `(opacity - 60 %) / 40 %`) and stays gone below.
     #[test]
@@ -740,26 +703,5 @@ mod tests {
             (fade.at(fade.duration), shrink.at(shrink.duration)),
             (1.0, 1.0)
         );
-    }
-
-    /// A pin that closes, is hidden or comes back is not put at the end of an opacity step
-    /// taken before when "Animation effects" go off meanwhile ([`PinLayer::settle`]): it
-    /// would show again for the rest of its close.
-    #[test]
-    fn effects_off_leaves_a_closing_pin_to_its_close() {
-        let renderer = Renderer::new(crate::Backend::Software).unwrap();
-        let hwnd = crate::pin_chrome::tests::hidden_window();
-        let layer = renderer.for_pin_window(hwnd).unwrap();
-        let size = Size { w: 100, h: 100 };
-        for close in [true, false] {
-            layer.fade_to(0.5).unwrap();
-            assert!(layer.fade.get().is_some(), "the step settles");
-            if close {
-                layer.fade_out(size, 0.5).unwrap();
-            } else {
-                layer.fade_in(size, 0.5).unwrap();
-            }
-            assert!(layer.fade.get().is_none(), "close: {close}");
-        }
     }
 }

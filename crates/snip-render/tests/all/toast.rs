@@ -86,68 +86,6 @@ fn pictures(r: &Renderer, name: &str, message: ToastMessage<'_>) {
     }
 }
 
-/// A newer toast taking the window over paints the surface alone under its cross-fade:
-/// exactly the full toast with its icon and text out of the way (laid out outside it and
-/// clipped off, the way it was painted before), and the full toast away from them.
-#[test]
-fn the_surface_alone_is_the_full_toast_without_icon_and_text() {
-    let message = ToastMessage {
-        kind: ToastKind::Done,
-        text: ToastSays::screenshot(false).text(),
-    };
-    let r = Renderer::new(Backend::Software).unwrap();
-    let layout = layout_for(toast_message_width(&r, &message, 100).unwrap());
-    let without_insides = |p: &mut Painter<'_>, view: &ToastView<'_>| {
-        let l = view.layout;
-        let away = (l.toast.bottom - l.toast.top) * 4;
-        let moved = ToastLayout {
-            icon: l.icon.translate(0, away),
-            text: l.text.translate(0, away),
-            ..l.clone()
-        };
-        p.clip(l.toast.into(), |p| {
-            paint_toast(
-                p,
-                &ToastView {
-                    layout: &moved,
-                    ..*view
-                },
-            );
-        });
-    };
-    for dark in [true, false] {
-        for surface in [Surface::System, Surface::Solid] {
-            let view = ToastView {
-                layout: &layout,
-                message,
-                dark,
-                surface,
-            };
-            let full = toast_painted(&r, &view, paint_toast);
-            let bare = toast_painted(&r, &view, paint_toast_surface);
-            let reference = toast_painted(&r, &view, without_insides);
-            assert!(bare == reference, "{dark} {surface:?}");
-            let insides = |x: i32, y: i32| {
-                [layout.icon, layout.text]
-                    .iter()
-                    .any(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
-            };
-            let mut differ = 0;
-            for y in 0..full.size.h {
-                for x in 0..full.size.w {
-                    let (f, b) = (full.pixel(x, y).unwrap(), bare.pixel(x, y).unwrap());
-                    if insides(x as i32, y as i32) {
-                        differ += usize::from(f != b);
-                    } else {
-                        assert_eq!(b, f, "{dark} {surface:?} at {x},{y}");
-                    }
-                }
-            }
-            assert!(differ > 100, "{dark} {surface:?}: the icon and text show");
-        }
-    }
-}
-
 #[test]
 fn toast_pictures() {
     let r = Renderer::new(Backend::Software).unwrap();

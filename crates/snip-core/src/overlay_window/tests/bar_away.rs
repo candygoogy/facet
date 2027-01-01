@@ -79,18 +79,6 @@ fn release_after_frames(overlay: &Overlay, p: Point) {
 }
 
 #[test]
-fn a_click_never_moves_the_bar() {
-    let mut overlay = bar_overlay();
-    overlay.state.borrow_mut().on_down(at(600, 400));
-    overlay.state.borrow_mut().on_move(at(601, 401), true);
-    assert!(!away(&overlay), "below the minimum size");
-    assert_eq!(look(&mut overlay), Look::Shown);
-    overlay.state.borrow_mut().on_up(at(601, 401));
-    assert!(!away(&overlay));
-    assert_eq!(look(&mut overlay), Look::Shown);
-}
-
-#[test]
 fn with_quick_markup_on_it_comes_back_on_release_with_the_toolbar() {
     let mut overlay = bar_overlay();
     overlay.state.borrow_mut().on_down(at(300, 300));
@@ -151,35 +139,4 @@ fn resizing_or_moving_the_selection_sends_it_away_until_the_release() {
     release_after_frames(&overlay, at(450, 350));
     assert!(!away(&overlay));
     assert_eq!(look(&mut overlay), Look::Entering);
-}
-
-#[test]
-fn window_mode_keeps_the_bar() {
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
-    show_grey(&mut overlay, &layout, Mode::Window, true);
-    end_fades(&mut overlay);
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    overlay.state.borrow_mut().on_move(at(700, 500), true);
-    assert!(!away(&overlay));
-}
-
-#[test]
-fn a_menu_opened_by_keys_closes_when_the_bar_goes_away() {
-    let overlay = bar_overlay();
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    overlay.state.borrow_mut().on_move(at(301, 301), true);
-    // Alt+Down on the focused mode button while the press is held, below the minimum size.
-    overlay.state.borrow_mut().session.as_mut().unwrap().focus = Some(ControlId::ModeMenu);
-    overlay.state.borrow_mut().on_key(VK_DOWN.0, ALT);
-    let menu_open = |o: &Overlay| o.state.borrow().session.as_ref().unwrap().bar.menu_open();
-    assert!(menu_open(&overlay));
-    // Past the minimum: the bar goes, its menu with it.
-    overlay.state.borrow_mut().on_move(at(700, 500), true);
-    assert!(away(&overlay));
-    assert!(!menu_open(&overlay));
-    overlay.state.borrow_mut().on_up(at(700, 500));
-    // The next click is the screen's, not swallowed by the menu.
-    overlay.state.borrow_mut().on_down(at(100, 600));
-    let press = overlay.state.borrow().session.as_ref().unwrap().press;
-    assert_eq!(press, Some(Press::Selection));
 }

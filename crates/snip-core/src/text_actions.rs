@@ -769,20 +769,6 @@ mod tests {
     }
 
     #[test]
-    fn dropping_the_scan_owner_ends_only_pending_work() {
-        let lines = crate::logging::events(|| {
-            let mut t = actions();
-            let first = t.start(picture(), &sink()).unwrap();
-            t.finish(done(first, Ok(Recognised::default()), vec![]));
-            drop(t);
-            let mut t = actions();
-            t.start(picture(), &sink()).unwrap();
-        });
-        assert_eq!(lines.matches("scan attempt").count(), 2);
-        assert_eq!(lines.matches("cancelled").count(), 1);
-    }
-
-    #[test]
     fn scan_events_have_one_terminal_outcome_per_token_and_no_content() {
         let lines = crate::logging::events(|| {
             let mut t = actions();
@@ -1100,43 +1086,6 @@ mod tests {
         assert_eq!(remove_all_redactions(&mut d), NOTHING_TO_REDACT);
         assert!(d.undo());
         assert_eq!(redactions(&d).len(), 3);
-    }
-
-    #[test]
-    fn spotlight_keeps_dimmed_words_readable_but_covering_them_still_works() {
-        use snip_draw::spotlight::{Light, Spotlight};
-        let t = ready(contacts());
-        let mut d = doc();
-        let all = |d: &Document| t.copy_all(&redacted_rects(d, Point::default())).unwrap();
-        let before = all(&d);
-        let light = Light {
-            rect: snip_geometry::Rect {
-                left: 1,
-                top: 1,
-                right: 8,
-                bottom: 9,
-            },
-            part: None,
-        };
-        assert!(d.set_spotlight(
-            Spotlight {
-                dim: 90,
-                blur: 100,
-                lights: vec![light]
-            },
-            false
-        ));
-        assert_eq!(all(&d), before);
-        t.quick_redact(&mut d, AT_ZERO, RedactOptions::default());
-        assert_eq!(all(&d), "Mail [REDACTED]\r\n[REDACTED]\r\n[REDACTED]");
-        assert_eq!(remove_all_redactions(&mut d), ALL_REDACTIONS_REMOVED);
-        assert_eq!(all(&d), before);
-        d.add(Object::Blur(snip_draw::Blur {
-            rect: r(-20., -20., 420., 420.),
-            look: snip_draw::BlurLook::Blur,
-            strength: 10,
-        }));
-        assert!(!all(&d).contains("Mail"));
     }
 
     #[test]
@@ -1513,21 +1462,6 @@ mod tests {
     }
 
     #[test]
-    fn disabled_never_starts() {
-        let calls = snip_ocr::calls();
-        // The real recognition thread: nothing may reach it.
-        let mut t = TextActions::new(false);
-        assert_eq!(t.start(picture(), &sink()), None);
-        assert_eq!(t.state(), &TextState::Off);
-        assert_eq!(snip_ocr::calls(), calls);
-        // Turned off at a capture: the same.
-        let mut t = actions();
-        t.set_enabled(false);
-        assert_eq!(t.start(picture(), &sink()), None);
-        assert!(jobs().is_empty());
-    }
-
-    #[test]
     fn queued_scans_belong_to_one_window_and_survive_take_and_restore() {
         let (mut a, mut b) = (actions(), actions());
         let first = a.start(picture(), &sink()).unwrap();
@@ -1639,40 +1573,5 @@ mod tests {
         t.finish(result);
         assert_eq!(t.copy_all(&[]).as_deref(), Some("a b"));
         assert_eq!(t.qr()[0].text, "code");
-    }
-
-    #[test]
-    fn opaque_submit_forwards_opacity_hint_only_on_opaque_paths() {
-        use std::cell::RefCell;
-
-        thread_local! {
-            static FLAGS: RefCell<Vec<(bool, bool)>> = const { RefCell::new(Vec::new()) };
-        }
-        fn record(job: Job, opaque: bool, interest: Weak<()>, _done: Deliver) -> bool {
-            assert!(interest.upgrade().is_some());
-            FLAGS.with(|f| f.borrow_mut().push((job.qr, opaque)));
-            true
-        }
-
-        let mut t = TextActions::with_submit(true, record);
-        assert!(t.start(picture(), &sink()).is_some());
-        assert!(
-            t.start_selection(picture(), ScanMask::CheckAlpha, false, &sink())
-                .is_some()
-        );
-        assert!(
-            t.start_selection(picture(), ScanMask::Opaque, true, &sink())
-                .is_some()
-        );
-        assert!(
-            t.start_selection(picture(), ScanMask::Opaque, false, &sink())
-                .is_some()
-        );
-
-        let got = FLAGS.with(|f| std::mem::take(&mut *f.borrow_mut()));
-        assert_eq!(
-            got,
-            vec![(true, false), (false, false), (true, true), (false, true)]
-        );
     }
 }

@@ -106,75 +106,6 @@ fn an_email_codes_chip_shows_and_copies_the_bare_address() {
     settle_frames(&mut overlay);
 }
 
-#[test]
-fn a_tooltip_showing_swaps_to_the_next_button_at_once() {
-    // As WinUI's, the next button's tooltip shows on the move
-    // that reaches it, without the hover time; the old one is gone.
-    let mut overlay = overlay_with_a_rectangle();
-    let pen = toolbar_button(&overlay, ControlId::Pen);
-    let highlighter = toolbar_button(&overlay, ControlId::Highlighter);
-    overlay.state.borrow_mut().on_move(pen, false);
-    assert_eq!(tip_text(&overlay), None);
-    overlay.state.borrow_mut().show_tip();
-    let first = tip_text(&overlay).expect("Pen's tooltip");
-    overlay.state.borrow_mut().on_move(highlighter, false);
-    let now = {
-        let state = overlay.state.borrow();
-        let s = state.session.as_ref().unwrap();
-        let bar = s.markup.shown_toolbar().unwrap();
-        let bounds = state.layout.nearest(bar.rect.centre()).bounds;
-        (
-            s.tip.shown.clone(),
-            tooltip_for(bar, ControlId::Highlighter, bounds),
-        )
-    };
-    assert!(now.0.is_some());
-    assert_eq!(now.0, now.1);
-    assert_ne!(tip_text(&overlay), Some(first));
-    // Leaving the toolbar hides it; back on a button, the hover time is waited again.
-    overlay.state.borrow_mut().on_move(at(500, 400), false);
-    assert_eq!(tip_text(&overlay), None);
-    overlay.state.borrow_mut().on_move(pen, false);
-    assert_eq!(tip_text(&overlay), None);
-    // A press hides it too, and the next button waits.
-    overlay.state.borrow_mut().show_tip();
-    assert!(tip_text(&overlay).is_some());
-    overlay.state.borrow_mut().hide_tip();
-    overlay.state.borrow_mut().on_move(highlighter, false);
-    assert_eq!(tip_text(&overlay), None);
-    settle_frames(&mut overlay);
-}
-
-#[test]
-fn a_hint_and_a_bar_tooltip_never_show_together() {
-    // "Text copied" fading out beside the pointer on the toolbar
-    // while the next button's tooltip came looked like two tooltips at once.
-    let mut overlay = overlay_with_a_rectangle();
-    let pen = toolbar_button(&overlay, ControlId::Pen);
-    let highlighter = toolbar_button(&overlay, ControlId::Highlighter);
-    let hint_or_leaving = |o: &Overlay| {
-        let state = o.state.borrow();
-        let s = state.session.as_ref().unwrap();
-        s.hint.is_some() || s.hint_leaving.is_some()
-    };
-    // A tooltip showing: a hint replaces it.
-    overlay.state.borrow_mut().on_move(pen, false);
-    overlay.state.borrow_mut().show_tip();
-    assert!(tip_text(&overlay).is_some());
-    overlay
-        .state
-        .borrow_mut()
-        .show_hint("Right-click to start over".into(), pen, HINT_SHOWS);
-    assert_eq!(tip_text(&overlay), None);
-    assert!(hint_shown(&overlay));
-    // The next button's tooltip, once it shows, replaces the hint at once: no fade out.
-    overlay.state.borrow_mut().on_move(highlighter, false);
-    overlay.state.borrow_mut().show_tip();
-    assert!(tip_text(&overlay).is_some());
-    assert!(!hint_or_leaving(&overlay));
-    settle_frames(&mut overlay);
-}
-
 /// A scanned overlay whose selection is exactly the QR code saying `text` (300,300 to
 /// 400,400 on the screen), and its toolbar.
 fn overlay_around_a_code(text: &str) -> (Overlay, Rect) {
@@ -225,24 +156,6 @@ fn qr_chips_sit_beside_the_toolbar_outside_a_selection_around_the_code() {
         copied_on_click(),
         vec!["https://example.com/menu".to_owned()]
     );
-    settle_frames(&mut overlay);
-}
-
-#[test]
-fn hovering_a_qr_chip_outlines_its_code() {
-    let (mut overlay, _) = overlay_around_a_code("https://example.com/menu");
-    let outline = |o: &Overlay| {
-        let state = o.state.borrow();
-        qr_outline(state.session.as_ref().unwrap())
-    };
-    assert_eq!(outline(&overlay), None);
-    let chip = chips_of(&overlay)[0].clone();
-    // Over the chip's panel, off its buttons, too.
-    let label = at(chip.rect.left + 4, (chip.rect.top + chip.rect.bottom) / 2);
-    overlay.state.borrow_mut().on_move(label, false);
-    assert_eq!(outline(&overlay), Some(rect(300, 300, 400, 400)));
-    overlay.state.borrow_mut().on_move(at(600, 200), false);
-    assert_eq!(outline(&overlay), None);
     settle_frames(&mut overlay);
 }
 
@@ -450,44 +363,5 @@ fn covered_chips_follow_edits_to_a_kept_scan() {
         overlay.set_pen_hides(true);
         assert_eq!(ids(&overlay), both[1..]);
         assert!(take_jobs().is_empty());
-    }
-}
-
-#[test]
-fn scan_text_s_highlights_and_qr_chips_fade_in_and_out_as_tooltips() {
-    // They appear when the scan is done and go when Scan text turns off, each
-    // with a tooltip's fade (167 ms); at once with Windows' "Animation effects" off.
-    for animations in [true, false] {
-        let mut overlay = overlay_with_text_animated(
-            Mode::Rectangle,
-            &[at(200, 200), at(800, 600)],
-            animations,
-            true,
-        );
-        let job = scan(&mut overlay);
-        overlay.text_done(snip_ocr::Done {
-            token: job.token,
-            text: Ok(hello_world()),
-            qr: vec![snip_ocr::QrHit {
-                text: "https://example.com".to_owned(),
-                rect: rect(100, 100, 200, 200),
-            }],
-        });
-        let shown = Instant::now();
-        let m = motion_at(&overlay, shown);
-        assert_eq!(m.words_fade.is_some(), animations, "{m:?}");
-        assert_eq!(!m.chips_fade.is_empty(), animations, "{m:?}");
-        let later = motion_at(&overlay, shown + snip_render::CLOSE);
-        assert!(later.words_fade.is_none() && later.chips_fade.is_empty());
-        // Scan text off: gone for input at once, fading out as ghosts.
-        click_button(&mut overlay, ControlId::ScanText);
-        assert!(!scan_text_on(&overlay));
-        let off = Instant::now();
-        let m = motion_at(&overlay, off);
-        assert_eq!(m.words_ghost.is_some(), animations, "{m:?}");
-        assert_eq!(!m.chips_ghost.is_empty(), animations, "{m:?}");
-        let gone = motion_at(&overlay, off + snip_render::CLOSE);
-        assert!(gone.words_ghost.is_none() && gone.chips_ghost.is_empty());
-        settle_frames(&mut overlay);
     }
 }

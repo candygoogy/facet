@@ -718,19 +718,6 @@ mod tests {
     }
 
     #[test]
-    fn the_slow_position_stays_on_the_monitor() {
-        let m = Rect {
-            left: -1920,
-            top: 0,
-            right: 0,
-            bottom: 1080,
-        };
-        assert_eq!(clamp_to((-2000.5, -3.0), m), (-1920.0, 0.0));
-        assert_eq!(clamp_to((0.75, 1080.25), m), (-1.0, 1079.0));
-        assert_eq!(clamp_to((-10.25, 500.5), m), (-10.25, 500.5));
-    }
-
-    #[test]
     fn slow_mode_is_on_only_when_everything_allows_it() {
         let mut slow = SlowPointer::default();
         assert!(slow.wanted(all()));

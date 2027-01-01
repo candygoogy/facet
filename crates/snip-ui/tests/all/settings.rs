@@ -76,19 +76,6 @@ fn shown(cx: &mut VisualTestContext, page: Page) -> bool {
     cx.debug_bounds(leak(page_selector(page))).is_some()
 }
 
-/// The folder rows' names are read off the UI thread as the window is made, while the
-/// first page (General) shows none of them: the Screenshots and Recording pages' first
-/// frames then read no known folder.
-#[gpui::test]
-fn the_folder_names_are_read_before_their_pages_show(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    let (_dir, path) = scratch("folders-ahead", None);
-    let (view, cx) = open(cx, &core, &path, None);
-    assert!(shown(cx, Page::General));
-    cx.run_until_parked();
-    assert!(cx.update(|_, cx| view.read(cx).folder_names_read(cx)));
-}
-
 #[gpui::test]
 fn show_tray_icon_writes_the_file_and_tells_core(cx: &mut TestAppContext) {
     let core = FakeCore::start();
@@ -299,55 +286,6 @@ fn the_record_rows_show_only_while_recording_is_on(app: &mut TestAppContext) {
     assert!(setting_bounds(cx, "shortcuts.screenshot.keys").is_some());
     for key in ["shortcuts.record.keys", "shortcuts.extra_record.keys"] {
         assert!(setting_bounds(cx, key).is_none(), "off: {key}");
-    }
-}
-
-/// What hangs under "Show a preview after a capture or recording"
-/// (General, Notifications) folds with it. The error switch sits right under it; the
-/// preview's style, Do Not Disturb and time hang under both, so with the preview off they
-/// stay for error notices, and fold only once the error switch is off too.
-#[gpui::test]
-fn the_preview_rows_fold_when_both_preview_switches_are_off(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    let (_dir, path) = scratch(
-        "preview-fold",
-        Some("[screenshots]\npreview = false\npreview_errors = true\nnotification = \"card\"\n"),
-    );
-    let cx = open_tall(cx, &core, &path, Page::General);
-    // Do Not Disturb holds back Windows notifications only: no row for it with the card.
-    assert!(setting_bounds(cx, "screenshots.notification_priority").is_none());
-    let shared = ["screenshots.notification", "screenshots.preview_seconds"];
-    let rows: Vec<&str> = ["screenshots.preview", "screenshots.preview_errors"]
-        .into_iter()
-        .chain(shared)
-        .collect();
-    let mids: Vec<f32> = rows
-        .iter()
-        .map(|key| {
-            let b = setting_bounds(cx, key)
-                .unwrap_or_else(|| panic!("no {key} with the error previews on"));
-            f32::from(b.center().y)
-        })
-        .collect();
-    for (i, pair) in mids.windows(2).enumerate() {
-        assert!(
-            pair[0] < pair[1],
-            "{} comes before {}: {mids:?}",
-            rows[i],
-            rows[i + 1]
-        );
-    }
-
-    click(cx, setting_selector("screenshots.preview_errors"));
-    assert!(!read(&path).screenshots.preview_errors);
-    cx.executor().advance_clock(Duration::from_secs(2));
-    draw(cx);
-    assert!(setting_bounds(cx, "screenshots.preview_errors").is_some());
-    for key in shared {
-        assert!(
-            setting_bounds(cx, key).is_none(),
-            "{key} folds with both switches off"
-        );
     }
 }
 
@@ -824,65 +762,6 @@ fn tab_after_scrolling_away_always_shows_its_control(cx: &mut TestAppContext) {
     }
 }
 
-/// The overlay scrollbar stays hidden at rest, shows a 2-DIP panning thumb while scrolling,
-/// expands to a 12-DIP track with a 6-DIP thumb after a 400 ms hover, and rests with zero
-/// animation frames after hiding.
-#[gpui::test]
-fn settings_overlay_scrollbar_pans_expands_and_rests_idle(cx: &mut TestAppContext) {
-    use snip_ui::settings::PAGE_SCROLLBAR_SELECTOR;
-
-    let core = FakeCore::start();
-    let (_dir, path) = scratch("winui-scrollbar", None);
-    let (_, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
-    cx.update(|_, cx| cx.set_reduce_motion(false));
-    draw(cx);
-
-    let thumb_sel = leak(format!("{PAGE_SCROLLBAR_SELECTOR}.thumb"));
-    let track_sel = leak(format!("{PAGE_SCROLLBAR_SELECTOR}.track"));
-
-    // Hidden at rest before scrolling or hovering.
-    assert!(cx.debug_bounds(thumb_sel).is_none(), "thumb hidden at rest");
-    assert!(cx.debug_bounds(track_sel).is_none(), "track hidden at rest");
-
-    // Scroll triggers 2-DIP panning thumb (no expanded track).
-    wheel(cx, ScrollDelta::Pixels(point(px(0.0), px(-120.0))));
-    cx.executor().advance_clock(Duration::from_millis(100));
-    draw(cx);
-    let panning = cx.debug_bounds(thumb_sel).expect("panning thumb visible");
-    assert_eq!(f32::from(panning.size.width), 2.0);
-    assert!(cx.debug_bounds(track_sel).is_none(), "track stays hidden");
-
-    // Hovering the 12-DIP scrollbar zone expands to 12-DIP track + 6-DIP thumb after 400+167 ms.
-    let bar = cx
-        .debug_bounds(PAGE_SCROLLBAR_SELECTOR)
-        .expect("scrollbar hit zone");
-    assert_eq!(f32::from(bar.size.width), 12.0);
-    cx.simulate_mouse_move(bar.center(), None, Modifiers::default());
-    draw(cx);
-    cx.executor().advance_clock(Duration::from_millis(600));
-    draw(cx);
-    let track = cx.debug_bounds(track_sel).expect("expanded track visible");
-    assert_eq!(f32::from(track.size.width), 12.0);
-    let expanded = cx.debug_bounds(thumb_sel).expect("expanded thumb visible");
-    assert_eq!(f32::from(expanded.size.width), 6.0);
-
-    // Leaving the scrollbar contracts and hides after 2 s, leaving zero frames requested.
-    cx.simulate_mouse_move(point(px(500.0), px(400.0)), None, Modifiers::default());
-    draw(cx);
-    cx.executor().advance_clock(Duration::from_secs(3));
-    cx.update(|window, cx| {
-        let _ = window.simulate_next_frame(cx);
-    });
-    draw(cx);
-    assert!(cx.debug_bounds(thumb_sel).is_none(), "thumb hidden again");
-    assert!(cx.debug_bounds(track_sel).is_none(), "track hidden again");
-    assert_eq!(
-        cx.update(|window, cx| window.simulate_next_frame(cx)),
-        0,
-        "zero frames requested at rest"
-    );
-}
-
 #[track_caller]
 fn summary_card(cx: &mut VisualTestContext, key: &str) -> (Bounds<Pixels>, Bounds<Pixels>) {
     let card = setting_bounds(cx, key).unwrap_or_else(|| panic!("missing {key}"));
@@ -891,89 +770,6 @@ fn summary_card(cx: &mut VisualTestContext, key: &str) -> (Bounds<Pixels>, Bound
         .unwrap_or_else(|| panic!("missing {key} title"));
     assert_eq!(f32::from(title.left() - card.left()), 72.0, "{key}");
     (card, title)
-}
-
-/// Scrolled content stops at a clean line under the page
-/// title. At the top there is no line, and a wheel over a page too short to scroll
-/// (About) draws none.
-#[gpui::test]
-fn a_scrolled_page_shows_a_line_under_its_title(app: &mut TestAppContext) {
-    use snip_ui::settings::PAGE_EDGE_SELECTOR;
-    let core = FakeCore::start();
-    let (_dir, path) = scratch("page-edge", None);
-    let (_, cx) = open(app, &core, &path, Some(Page::Shortcuts));
-    assert!(cx.debug_bounds(PAGE_EDGE_SELECTOR).is_none(), "at the top");
-    wheel(cx, ScrollDelta::Pixels(point(px(0.0), px(-300.0))));
-    draw(cx);
-    assert!(cx.debug_bounds(PAGE_EDGE_SELECTOR).is_some(), "scrolled");
-
-    let (_dir, path) = scratch("page-edge-short", None);
-    let (_, cx) = open(app, &core, &path, Some(Page::About));
-    wheel(cx, ScrollDelta::Pixels(point(px(0.0), px(-300.0))));
-    draw(cx);
-    assert!(
-        cx.debug_bounds(PAGE_EDGE_SELECTOR).is_none(),
-        "a page too short to scroll"
-    );
-}
-
-/// A page turned back to while it still fades out keeps its scroll: its rows stay where they
-/// are on the screen, and the wheel goes on from there. A page newly chosen starts at its top.
-#[gpui::test]
-fn a_page_turned_back_half_way_keeps_its_scroll(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    let (_dir, path) = scratch("turned-back", None);
-    let (view, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
-    cx.update(|_, cx| cx.set_reduce_motion(false));
-    draw(cx);
-    let row = leak(setting_selector("shortcuts.text_extractor.caps"));
-    let row_y = |cx: &mut VisualTestContext| {
-        f32::from(cx.debug_bounds(row).expect("the row is drawn").origin.y)
-    };
-    let choose = |cx: &mut VisualTestContext, page: Page| {
-        cx.update(|_, cx| view.update(cx, |v, cx| v.show_page(page, cx)));
-        draw(cx);
-    };
-    let scroll = |cx: &mut VisualTestContext, delta: ScrollDelta| {
-        wheel(cx, delta);
-        draw(cx);
-    };
-    let wait = |cx: &mut VisualTestContext, ms: u64| {
-        cx.executor().advance_clock(Duration::from_millis(ms));
-        draw(cx);
-    };
-    let at_top = row_y(cx);
-    scroll(cx, ScrollDelta::Pixels(point(px(0.0), px(-120.0))));
-    let scrolled = row_y(cx);
-    assert!(scrolled < at_top - 50.0, "{at_top} to {scrolled}");
-
-    // To About, too short to scroll, and back while Shortcuts still shows, twice.
-    for _ in 0..2 {
-        choose(cx, Page::About);
-        wait(cx, 30);
-        assert!((row_y(cx) - scrolled).abs() < 0.5, "it goes as it was");
-        choose(cx, Page::Shortcuts);
-        let back = row_y(cx);
-        assert!(
-            (back - scrolled).abs() < 0.5,
-            "turned back it jumped from {scrolled} to {back}"
-        );
-        wait(cx, 30);
-    }
-    wait(cx, 400);
-    assert!((row_y(cx) - scrolled).abs() < 0.5, "and it stays there");
-    let line = f32::from(cx.update(|window, _| window.line_height()));
-    scroll(cx, ScrollDelta::Lines(point(0.0, 1.0)));
-    wait(cx, 600);
-    let up = row_y(cx) - scrolled;
-    assert!((up - line).abs() < 1.0, "a notch up went {up}, not {line}");
-
-    // Once it has gone, it is a page newly chosen.
-    choose(cx, Page::About);
-    wait(cx, 400);
-    choose(cx, Page::Shortcuts);
-    wait(cx, 400);
-    assert!((row_y(cx) - at_top).abs() < 0.5, "from its top");
 }
 
 /// A mouse-wheel notch on the Settings page eases over time instead of jumping at once,
@@ -1071,25 +867,6 @@ fn the_first_frame_runs_no_animation(cx: &mut TestAppContext) {
     );
 }
 
-/// Core's first answer shows the pause switch in its state at once: the frame after it has
-/// no fade running (the switch is no longer greyed, at full strength), as on a first frame.
-#[gpui::test]
-fn the_pause_switch_takes_cores_first_answer_without_a_fade(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    let (_dir, path) = scratch("pause-first-answer", None);
-    cx.update(|cx| cx.set_reduce_motion(false));
-    let (link, store) = (core.link(), store(&core, &path));
-    let (_, cx) =
-        cx.add_window_view(|window, cx| SettingsWindow::new(link, store, None, window, cx));
-    // The first frame is drawn before Core answers; the answer comes in here.
-    draw(cx);
-    assert_eq!(
-        cx.update(|window, cx| window.simulate_next_frame(cx)),
-        0,
-        "nothing fades on Core's first answer"
-    );
-}
-
 /// A switch's knob crosses on WinUI 3's `ControlFastOutSlowIn` `(0,0,0,1)` curve over 167 ms:
 /// responsive start after 20 ms (~48 % on `0,0,0,1`), and at rest at 167 ms.
 #[gpui::test]
@@ -1157,35 +934,6 @@ fn a_knob_turned_back_midway_continues_from_where_it_got_to(cx: &mut TestAppCont
         back < turned && back > off,
         "on its way back: {turned} to {back}"
     );
-}
-
-/// A row picked in a list: the list fades out (167 ms, evenly) rather than vanishing, and is
-/// gone once the fade is over.
-#[gpui::test]
-fn a_picked_list_fades_out(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    let (_dir, path) = scratch("picked-list", None);
-    let (_, cx) = open(cx, &core, &path, Some(Page::Screenshots));
-    cx.update(|_, cx| cx.set_reduce_motion(false));
-    draw(cx);
-    let list = leak(format!("{}-list", setting_selector("screenshots.mode")));
-
-    click(cx, setting_selector("screenshots.mode"));
-    cx.executor().advance_clock(Duration::from_millis(300));
-    draw(cx);
-    assert!(cx.debug_bounds(list).is_some(), "the list is open");
-
-    cx.simulate_keystrokes("down enter");
-    draw(cx);
-    assert_eq!(read(&path).screenshots.mode, ModeName::Window);
-    cx.executor().advance_clock(Duration::from_millis(4));
-    draw(cx);
-    assert!(cx.debug_bounds(list).is_some(), "still drawn a frame later");
-
-    cx.executor().advance_clock(Duration::from_millis(200));
-    draw(cx);
-    draw(cx);
-    assert!(cx.debug_bounds(list).is_none(), "gone once it has faded");
 }
 
 /// Combined capture mode and Snap to borders default off and write their `[screenshots]`

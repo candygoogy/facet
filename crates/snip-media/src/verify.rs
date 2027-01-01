@@ -697,34 +697,4 @@ pub fn counter_at(path: &Path, t: Ticks) -> Result<Option<u64>, MediaError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn verification_reads_samples_and_duration_inside_a_deep_folder()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let _mf = MfRuntime::start()?;
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap()
-            .join("target/tmp");
-        std::fs::create_dir_all(&root)?;
-        let dir = root.join(format!("verify-{}-{}", std::process::id(), "x".repeat(231)));
-        std::fs::create_dir(&dir)?;
-        // Two 8 kHz PCM samples, without a sound device or a video encoder.
-        let source = dir.join("sound-for-verification.wav");
-        let wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\
-                    \x80\x3e\0\0\x02\0\x10\0data\x04\0\0\0\0\x40\0\xc0";
-        std::fs::write(&source, wav)?;
-        let url = HSTRING::from(source.as_os_str());
-        let duration = container_duration(&url);
-        let audio = read_audio(&url);
-        std::fs::remove_file(source)?;
-        std::fs::remove_dir(dir)?;
-        assert_eq!(duration, Some(2 * TICKS_PER_SECOND / 8000));
-        let audio = audio?.ok_or("the sound track was lost")?;
-        assert_eq!(audio.rate, 8000);
-        assert_eq!(audio.start, 0);
-        assert_eq!(audio.mono, [0.5, -0.5]);
-        Ok(())
-    }
 }

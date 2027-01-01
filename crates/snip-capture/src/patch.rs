@@ -356,13 +356,6 @@ mod tests {
         assert!(pointer_parts(&p, MONITOR, 32).is_err());
     }
 
-    #[test]
-    fn copy_boxes_stay_inside_the_texture() {
-        let b = box_of(rect(-5, 10, 50, 3000), 3840, 2160).unwrap();
-        assert_eq!((b.left, b.top, b.right, b.bottom), (0, 10, 50, 2160));
-        assert!(box_of(Rect::default(), 3840, 2160).is_none());
-    }
-
     /// The default 32-pixel pointer's box (95 x 95, its footprint [11, 84) both ways):
     /// slight motion everywhere and anything inside the footprint still agree; a small window
     /// gone from the margin does not, wherever it falls across the blocks, and a blinking

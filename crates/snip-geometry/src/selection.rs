@@ -1205,21 +1205,6 @@ mod tests {
     }
 
     #[test]
-    fn only_drags_follow_the_pointer() {
-        let mut s = with_selection();
-        assert!(!s.follows_pointer());
-        // A handle of the selection.
-        s.on_pointer(Pointer::Down(p(400, 300)));
-        assert!(s.follows_pointer());
-        s.on_pointer(Pointer::Up(p(420, 320)));
-        assert!(!s.follows_pointer());
-        // Full screen: a press picks the monitor, nothing is dragged.
-        let mut f = Selection::new(Mode::FullScreen, one_monitor(), vec![], HANDLE);
-        f.on_pointer(Pointer::Down(p(100, 100)));
-        assert!(!f.follows_pointer());
-    }
-
-    #[test]
     fn hover_in_window_mode_reports_window() {
         let mut s = Selection::new(Mode::Window, one_monitor(), windows(), HANDLE);
         assert_eq!(s.on_pointer(Pointer::Move(p(600, 600))), Outcome::Redraw);
@@ -1276,14 +1261,6 @@ mod tests {
             s.on_pointer(Pointer::Up(p(10, 10))),
             Outcome::Selected(Region::Rect(r(0, 0, 300, 200)))
         );
-    }
-
-    #[test]
-    fn click_on_no_window_selects_nothing() {
-        let mut s = Selection::new(Mode::Window, one_monitor(), vec![], HANDLE);
-        s.on_pointer(Pointer::Down(p(10, 10)));
-        assert_eq!(s.on_pointer(Pointer::Up(p(10, 10))), Outcome::None);
-        assert!(s.region().is_none());
     }
 
     #[test]

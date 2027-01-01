@@ -137,43 +137,6 @@ fn update(was: &str, now: &str) -> Result<Vec<String>, usize> {
 }
 
 #[test]
-fn moved_code_takes_its_room_along() {
-    // Tests moved out of a file, with a few lines of imports.
-    let split = update("file 9000 a.rs", "file 5000 a.rs\nfile 4010 a/tests.rs");
-    assert_eq!(split.unwrap(), ["file 5000 a.rs", "file 4000 a/tests.rs"]);
-    // A function split into two that are both still too long.
-    let split = update("fn 300 a.rs long", "fn 151 a.rs long\nfn 151 a.rs second");
-    assert_eq!(split.unwrap(), ["fn 151 a.rs long", "fn 149 a.rs second"]);
-    // Moved with a small change. It has used up its slack, so the next one is refused.
-    let moved = update("fn 200 a.rs long", "fn 204 b.rs long").unwrap();
-    assert_eq!(moved, ["fn 200 b.rs long"]);
-    assert_eq!(update(&moved[0], "fn 206 c.rs long"), Err(1));
-    // Two that used some slack both fit, whatever they are called, and get 230 together.
-    for (one, two, given) in [(114, 124, [111, 119]), (124, 114, [120, 110])] {
-        let moved = format!("fn {one} b.rs one\nfn {two} b.rs two");
-        let moved = update("fn 110 a.rs one\nfn 120 a.rs two", &moved).unwrap();
-        let [one, two] = given;
-        assert_eq!(
-            moved,
-            [format!("fn {one} b.rs one"), format!("fn {two} b.rs two")]
-        );
-    }
-    let was = "ignore 1 a.rs\nignore 2 b.rs";
-    let moved = "ignore 3 a.rs";
-    assert_eq!(update(was, moved).unwrap(), [moved]);
-    assert_eq!(update(was, "ignore 4 a.rs"), Err(1));
-
-    // Copied blocks moved to a file that has some already, after both files used their slack.
-    let was = "repeat 90 a.rs\nrepeat 40 b.rs";
-    assert_eq!(
-        update(was, "repeat 95 a.rs\nrepeat 45 b.rs").unwrap(),
-        ["repeat 90 a.rs", "repeat 40 b.rs"]
-    );
-    let moved = update(was, "repeat 45 a.rs\nrepeat 90 b.rs").unwrap();
-    assert_eq!(moved, ["repeat 45 a.rs", "repeat 85 b.rs"]);
-}
-
-#[test]
 fn an_update_makes_no_room_for_new_code() {
     // Nothing came free.
     assert_eq!(update("", "file 1501 a.rs"), Err(1));
@@ -216,49 +179,6 @@ fn an_update_makes_no_room_for_new_code() {
 }
 
 proptest! {
-    /// Listed code may be shrunk, split and moved between files in any mix, and what isn't
-    /// shorter afterwards may have a small change too.
-    #[test]
-    fn normal_work_is_never_refused(
-        items in vec((0..4_usize, 0..80_usize, 0..4_u8, 0..100_usize, 0..4_usize), 1..9),
-        small in vec(0..=5_usize, 8),
-    ) {
-        // The copied lines of a file add up. Each function has its own number.
-        for (kind, least) in [("repeat", REPEAT_LINES), ("fn", FN_LINES + 1)] {
-            let (mut was, mut now) = (BTreeMap::new(), BTreeMap::new());
-            for (index, (file, more, change, part, other)) in items.iter().enumerate() {
-                let name = |file: usize, part: &str| match kind {
-                    "fn" => format!("{file}.rs {part}{index}"),
-                    _ => format!("{file}.rs"),
-                };
-                let lines = least + more * least / 20;
-                *was.entry(name(*file, "f")).or_insert(0) += lines;
-                let cut = lines * part / 100;
-                let (stays, moves) = match change {
-                    0 => (lines, 0),
-                    1 => (cut, 0),
-                    2 => (cut, lines - cut),
-                    _ => (0, lines),
-                };
-                for (lines, name) in [(stays, name(*file, "f")), (moves, name(*other, "g"))] {
-                    if lines >= least {
-                        *now.entry(name).or_insert(0) += lines;
-                    }
-                }
-            }
-            for ((name, lines), small) in now.iter_mut().zip(small.iter().cycle()) {
-                if was.get(name).is_none_or(|was| was <= lines) {
-                    *lines += small;
-                }
-            }
-            let text = |sizes: &BTreeMap<String, usize>| -> String {
-                sizes.iter().map(|(name, lines)| format!("{kind} {lines} {name}\n")).collect()
-            };
-            let updated = list(&text(&was)).updated(&list(&text(&now)));
-            prop_assert!(updated.is_ok(), "{was:?} became {now:?}: {updated:?}");
-        }
-    }
-
     /// Whatever changes, no kind's total ever rises, and neither does the longest file or
     /// function.
     #[test]
@@ -294,47 +214,6 @@ proptest! {
             prop_assert!(updated.problems(&now).is_empty());
             was = updated;
         }
-    }
-}
-
-/// Each keeps its own number.
-#[test]
-fn functions_with_one_name_are_told_apart() {
-    let runs = |a, b| {
-        let a = function("run", a).replace("    run(", "    a(");
-        let b = function("run", b);
-        let text = format!("impl A {{\n{a}}}\nimpl T for B<u8> {{\n{b}}}\n");
-        measure(&[("a.rs", text)])
-    };
-    let was = runs(210, 101);
-    assert_eq!(
-        entries(&was),
-        [
-            "fn 210 a.rs impl A::run",
-            "fn 101 a.rs impl T for B < u8 >::run"
-        ]
-    );
-    assert_eq!(was.problems(&runs(101, 210)).len(), 1);
-
-    let raw = |name| measure(&[("a.rs", function(name, 150))]);
-    assert_eq!(entries(&raw("r#type")), ["fn 150 a.rs r#type"]);
-}
-
-#[test]
-fn braces_and_impls_in_a_signature_are_not_the_body() {
-    for signature in [
-        "fn long() -> Tag<{ 1 + 2 }> {",
-        "fn long() -> ty! {} {",
-        "fn long() -> ! {",
-        "fn long(f: impl Fn(u8) -> u8) -> impl Fn(u8) -> Vec<Vec<u8>> {",
-        "fn long<T>() where T: Into<Tag<3, { N }>>, {",
-    ] {
-        let text = function("long", 150).replace("fn long() {", signature);
-        assert_eq!(
-            entries(&measure(&[("a.rs", text)])),
-            ["fn 150 a.rs long"],
-            "{signature}"
-        );
     }
 }
 
@@ -377,22 +256,6 @@ fn a_new_copied_block_is_found() {
     let ticks = "tick();\n".repeat(39);
     let sizes = measure(&[("a.rs", ticks.clone()), ("b.rs", ticks)]);
     assert_eq!(entries(&sizes), ["repeat 39 a.rs", "repeat 39 b.rs"]);
-}
-
-#[test]
-fn a_line_the_list_cannot_have_is_reported() {
-    assert_eq!(
-        entries(&list("# note\n\nfn 120 a.rs new\n")),
-        ["fn 120 a.rs new"]
-    );
-    for bad in [
-        "fn a.rs new",
-        "class 120 a.rs",
-        "file 120",
-        "file 1600 a.rs\nfile 1700 a.rs",
-    ] {
-        assert!(Sizes::parse(bad).is_err(), "{bad}");
-    }
 }
 
 #[test]

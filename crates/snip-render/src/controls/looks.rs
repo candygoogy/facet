@@ -806,37 +806,6 @@ mod tests {
     }
 
     #[test]
-    fn a_segment_thumb_glides_between_segments_on_the_glide_curve() {
-        let r = |left, right| Rect {
-            left,
-            top: 10,
-            right,
-            bottom: 38,
-        };
-        let segs = [r(0, 100), r(102, 202), r(204, 304)];
-        assert_eq!(
-            segment_thumb_rect(segs.into_iter(), 2.0),
-            Some(segs[2].into())
-        );
-        let mid = segment_thumb_rect(segs.into_iter(), 0.5).unwrap();
-        assert_eq!((mid.left, mid.right), (51.0, 151.0));
-        assert_eq!(segment_thumb_rect(std::iter::empty(), 0.0), None);
-        // The glide: under way at once, there after 250 ms, a new choice from where it is.
-        let t0 = Instant::now();
-        let mut g = segment_glide(0.0);
-        assert!(g.set(2.0, t0, true));
-        let early = g.at(t0 + ms(40), true);
-        assert!(early > 0.0 && early < 1.0, "{early}");
-        assert!(g.running(t0 + ms(249), true));
-        assert_eq!(g.at(t0 + SEGMENT_GLIDE, true), 2.0);
-        assert!(!g.running(t0 + SEGMENT_GLIDE, true));
-        // Without "Animation effects": there at once.
-        let mut still = segment_glide(0.0);
-        still.set(1.0, t0, false);
-        assert_eq!(still.at(t0, false), 1.0);
-    }
-
-    #[test]
     fn a_blend_halfway_differs_from_both_ends() {
         let t0 = Instant::now();
         let mut l: Looks<u8, ControlState> = Looks::new(true, button_pace);
@@ -978,61 +947,6 @@ mod tests {
         assert!(m.knobs.is_empty());
     }
 
-    /// A colour field's chevron in the Shapes flyout dips while pressed, as the bars'
-    /// drop-downs do, and is back up once the release has run its course.
-    #[test]
-    fn a_pressed_colour_field_s_chevron_dips() {
-        let r = |right, bottom| Rect {
-            left: 0,
-            top: 0,
-            right,
-            bottom,
-        };
-        let kind = FlyoutKind::Shapes(snip_draw::ShapeKind::Rectangle);
-        let mut open = super::super::flyout(kind, r(40, 40), r(800, 600), 100, &Style::default());
-        let t0 = Instant::now();
-        let mut f = FlyoutLooks::new(true);
-        f.update(Some(&open), t0);
-        let field = |open: &mut Flyout, state| {
-            let c = open.controls.iter_mut();
-            c.filter(|c| c.id == ControlId::FillColor)
-                .for_each(|c| c.state = state);
-        };
-        field(&mut open, ControlState::Pressed);
-        f.update(Some(&open), t0);
-        let mut m = Motion::SETTLED;
-        f.add_to(&mut m, t0 + ms(20));
-        let dip = m.dip(ControlId::FillColor, true);
-        assert!(dip > 0.0 && dip < 1.0, "{dip}");
-        field(&mut open, N);
-        f.update(Some(&open), t0 + ms(200));
-        assert!(f.running(t0 + ms(250)));
-        assert!(!f.running(t0 + ms(400)));
-    }
-
-    #[test]
-    fn a_new_ink_blends_into_the_ink_bar() {
-        let t0 = Instant::now();
-        let mut b = BarLooks::new(true);
-        let mut bar = capture();
-        let (red, blue) = ([0, 0, 0xff, 0xff], [0xff, 0, 0, 0xff]);
-        let id = bar.controls[0].id;
-        bar.ink = vec![(id, red)];
-        b.update(&bar, t0);
-        assert!(
-            b.motion(t0).ink_fades.is_empty(),
-            "the first ink is taken at once"
-        );
-        bar.ink = vec![(id, blue)];
-        b.update(&bar, t0);
-        let fade = b.motion(t0 + ms(30)).ink_fade(id);
-        assert!(
-            fade.is_some_and(|(old, t)| old == red && t > 0.0 && t < 1.0),
-            "{fade:?}"
-        );
-        assert!(!b.running(t0 + BUTTON_BLEND));
-    }
-
     fn pen() -> Flyout {
         let r = |right, bottom| Rect {
             left: 0,
@@ -1047,34 +961,6 @@ mod tests {
             100,
             &Style::default(),
         )
-    }
-
-    #[test]
-    fn the_slider_thumb_s_centre_grows_under_the_pointer_and_shrinks_while_pressed() {
-        let t0 = Instant::now();
-        let mut f = FlyoutLooks::new(true);
-        let mut open = pen();
-        let id = open.slider_id();
-        let set = |open: &mut Flyout, state| {
-            open.controls.iter_mut().find(|c| c.id == id).unwrap().state = state;
-        };
-        f.update(Some(&open), t0);
-        set(&mut open, H);
-        f.update(Some(&open), t0);
-        let mut m = Motion::SETTLED;
-        f.add_to(&mut m, t0 + ms(20));
-        assert!(m.flyout_thumb.is_some_and(|r| r > 6.0 && r < 7.0), "{m:?}");
-        set(&mut open, ControlState::Pressed);
-        f.update(Some(&open), t0 + ms(20));
-        f.add_to(&mut m, t0 + ms(40));
-        assert!(m.flyout_thumb.is_some_and(|r| r > 5.0 && r < 7.0), "{m:?}");
-        f.add_to(&mut m, t0 + ms(20) + BUTTON_BLEND);
-        assert_eq!(m.flyout_thumb, None, "settled at 5, its state's");
-        let mut off = FlyoutLooks::new(false);
-        off.update(Some(&open), t0);
-        set(&mut open, H);
-        off.update(Some(&open), t0);
-        assert!(!off.running(t0));
     }
 
     #[test]

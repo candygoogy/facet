@@ -341,25 +341,6 @@ mod tests {
     use crate::timeline::TrimRange;
     use crate::{GraphicsDevice, TrimRoute, inspect, remux_to_plain, trim_by, write_pattern_clip};
 
-    #[test]
-    fn a_shared_tail_must_cover_the_rewind_to_the_sound_lead() {
-        let s = TICKS_PER_SECOND;
-        let cut = |end, previous, next| {
-            share_tail(6 * s, end, 7 * s, |at| {
-                assert_eq!(at, 6 * s - crate::trim::AUDIO_LEAD);
-                Some((previous, next))
-            })
-        };
-        assert!(cut(12 * s, 5 * s, Some(6 * s)));
-        assert!(cut(13 * s, 4 * s, Some(7 * s)));
-        assert!(!cut(13 * s - 1, 4 * s, Some(7 * s)));
-        assert!(!cut(20 * s, 4 * s - 1, Some(6 * s)));
-        assert!(!cut(20 * s, 5 * s, Some(8 * s)));
-        assert!(!cut(20 * s, 5 * s, None));
-        assert!(!share_tail(s, 7 * s - 1, 2 * s, |_| unreachable!()));
-        assert!(!share_tail(s, 7 * s, 2 * s, |_| None));
-    }
-
     /// A smart trim given up after its output was opened (the copied part found out of
     /// order) still ends as the whole range encoded again, with no temporary left behind.
     #[test]

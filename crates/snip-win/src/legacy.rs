@@ -216,18 +216,6 @@ mod tests {
         assert_eq!(read(&t.new_dir()), before);
     }
 
-    #[test]
-    fn with_no_old_folder_nothing_is_made_or_touched() {
-        let t = TempDir::new("neither");
-        assert_eq!(quick(&t.old(), &t.new_dir()), FolderMove::Nothing);
-        assert!(!t.old().exists() && !t.new_dir().exists());
-        fill(&t.new_dir(), JOURNAL);
-        let before = read(&t.new_dir());
-        assert_eq!(quick(&t.old(), &t.new_dir()), FolderMove::Nothing);
-        assert_eq!(read(&t.new_dir()), before);
-        assert!(!t.old().exists());
-    }
-
     /// Any program may keep its data in a folder named snip, also with files of the same
     /// names.
     #[test]

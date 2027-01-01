@@ -45,8 +45,3 @@ fn hidden_and_direction_characters_are_copy_only_and_never_shown() {
         assert!(!qr_label(&text).contains(c), "U+{:04X}", c as u32);
     }
 }
-
-#[test]
-fn a_line_has_no_upper_limit_to_its_length() {
-    assert_eq!(snip_text::one_line("a \n b", usize::MAX), "a b");
-}

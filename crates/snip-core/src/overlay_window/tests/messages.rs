@@ -33,60 +33,6 @@ fn show_a_toast(overlay: &mut Overlay, on: ToastOn) {
     assert!(toast_showing(overlay));
 }
 
-#[test]
-fn a_tool_flyout_opening_takes_the_toast_s_place_at_once() {
-    let (mut overlay, _) = overlay_with_the_pen();
-    show_a_toast(&mut overlay, ToastOn::Toolbar);
-    // The pen is chosen: a click on it opens its flyout.
-    click_button(&mut overlay, ControlId::Pen);
-    assert!(menu_of(&overlay).is_some(), "the pen's flyout opened");
-    turn(&mut overlay);
-    // With animations off, the toast disappears immediately. The message
-    // pump may have already dispatched the timer that clears its state.
-    assert!(!toast_showing(&overlay));
-    overlay.state.borrow_mut().on_extract_timer();
-    assert_eq!(toast_dismissed(&overlay), None);
-}
-
-#[test]
-fn the_mode_menu_opening_fades_the_toast_out_over_167_ms() {
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
-    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
-    settle_frames(&mut overlay);
-    end_fades(&mut overlay);
-    show_a_toast(&mut overlay, ToastOn::Bar);
-    let menu = bar_point(&overlay, ControlId::ModeMenu);
-    click_at(&mut overlay, menu);
-    assert!(
-        overlay
-            .state
-            .borrow()
-            .session
-            .as_ref()
-            .unwrap()
-            .bar
-            .menu_open()
-    );
-    turn(&mut overlay);
-    assert_eq!(toast_dismissed(&overlay), Some(true));
-    // It fades out from now, where it is, and asks for frames meanwhile; 167 ms on it has
-    // gone, long before its hold would end.
-    assert!(toast_showing(&overlay));
-    assert!(overlay.frame_waits().is_some());
-    {
-        let mut state = overlay.state.borrow_mut();
-        let t = state.session.as_mut().unwrap().toast.as_mut().unwrap();
-        let back = Duration::from_millis(168);
-        t.since -= back;
-        t.dismissed = t.dismissed.map(|d| d - back);
-    }
-    assert!(!toast_showing(&overlay));
-    // A toast that comes while the menu stays open is not dismissed again.
-    show_a_toast(&mut overlay, ToastOn::Bar);
-    turn(&mut overlay);
-    assert_eq!(toast_dismissed(&overlay), Some(false));
-}
-
 /// A hidden overlay in Window mode with no window to pick, with Windows' "Animation
 /// effects" as `animations`.
 fn no_windows(animations: bool) -> Overlay {

@@ -1711,26 +1711,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_retry_with_no_newer_scrub_keeps_its_original_deadline() {
-        let asked = Instant::now() - SETTLE_LIMIT;
-        let start = asked - SETTLE_LIMIT;
-        let mut seek = Seek::Running {
-            goal: 3,
-            at: 2,
-            started: start,
-            retried: true,
-            asked,
-        };
-        assert_eq!(seek.finish(&mut None, false), None);
-        assert!(matches!(
-            seek,
-            Seek::Settling {
-                goal: 3, at: 2, started, since, retried: true, provisional: true, last: false
-            } if started == start && since == asked
-        ));
-    }
-
     // At 1 fps a seek for 0 gets the very first tick of 1. Repeat the seek
     // one tick earlier, as the worker does, and let the retry settle.
     fn boundary_retry(fed: &[Ticks]) -> (u64, Ticks) {

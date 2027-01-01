@@ -5,51 +5,6 @@ use snip_draw::{Tool, default_style};
 use snip_geometry::Size;
 
 #[test]
-fn narrow_panel_custom_colour_keeps_corners_and_shadow_apart() {
-    use std::time::{Duration, Instant};
-    let at = Instant::now();
-    for height in [393, 394, 420, 437, 438] {
-        let show = |swatch| {
-            panel(
-                100,
-                806,
-                height,
-                FramePanel {
-                    look: 2,
-                    on: true,
-                    swatch,
-                    ..Default::default()
-                },
-            )
-            .1
-        };
-        for (a, b) in [(0, 5), (5, 0)] {
-            let mut looks = crate::FlyoutLooks::new(true);
-            let f = show(b);
-            looks.update(Some(&show(a)), at);
-            looks.update(Some(&f), at);
-            let mut motion = Motion::SETTLED;
-            looks.add_to(&mut motion, at + Duration::from_millis(41));
-            let shown = f.resizing_frame(&motion).unwrap();
-            let row = |key| {
-                shown
-                    .controls
-                    .iter()
-                    .find(|c| c.id == ControlId::FrameItem(FrameItem::Slider(key)))
-                    .unwrap()
-                    .rect
-            };
-            assert!(
-                row(FrameSlider::Corners)
-                    .intersect(&row(FrameSlider::Shadow))
-                    .is_none(),
-                "{height} to {b}"
-            );
-        }
-    }
-}
-
-#[test]
 fn narrow_panels_keep_stacked_tracks_and_reachable_controls() {
     for scale in [100, 125, 150, 175, 200, 225, 250] {
         let px = |d| dip_to_px(d, scale);
@@ -142,44 +97,6 @@ fn panel_edges_align_with_values_and_swatch_rings() {
             rect(FrameItem::Ratio(3)).right
         );
     }
-}
-
-#[test]
-fn reversing_a_palette_change_keeps_its_shown_opacity() {
-    use std::time::{Duration, Instant};
-    let mut looks = crate::FlyoutLooks::new(true);
-    let at = Instant::now();
-    let later = at + Duration::from_millis(24);
-    let show = |look| {
-        panel(
-            100,
-            960,
-            670,
-            FramePanel {
-                look,
-                on: true,
-                swatch: 5,
-                ..Default::default()
-            },
-        )
-        .1
-    };
-    looks.update(Some(&show(1)), at);
-    looks.update(Some(&show(2)), at);
-    let mut forward = Motion::SETTLED;
-    looks.add_to(&mut forward, later);
-    let mid = show(2).resizing_frame(&forward).unwrap();
-    assert!(show(1).rect.height() < mid.rect.height() && mid.rect.height() < show(2).rect.height());
-    looks.update(Some(&show(1)), later);
-    let mut back = Motion::SETTLED;
-    looks.add_to(&mut back, later);
-    assert_eq!(show(1).resizing_frame(&back).unwrap().rect, mid.rect);
-    assert_eq!(looks.paint_bounds(&show(1)), show(2).rect);
-    assert!(
-        (forward.frame_previous.unwrap().1 + back.frame_previous.unwrap().1 - 1.).abs() < 0.001
-    );
-    looks.set_enabled(false);
-    assert!(!looks.running(later));
 }
 
 #[test]

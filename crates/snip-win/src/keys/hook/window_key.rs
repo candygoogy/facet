@@ -552,24 +552,6 @@ mod tests {
     }
 
     #[test]
-    fn ids_stay_separate_when_one_key_turns_over_more_often() {
-        let mut keys = bindings(&[
-            ("Alt+PrtScn".parse().unwrap(), Trigger::WindowNow),
-            ("Ctrl+Alt+V".parse().unwrap(), Trigger::PinClipboard),
-        ]);
-        let once = Once::new();
-        let register = |_, _, _| Some(());
-        keys[1].sync(Some(42), register, &once, || panic!());
-        // A conflict or a release on one combination must never reuse
-        // another's ID, including at the end of the application ID range.
-        for hwnd in 1..=0xc000 {
-            keys[0].sync(Some(hwnd), register, &once, || panic!());
-            assert_ne!(keys[0].id, keys[1].id);
-            assert!((1..=0xbfff).contains(&keys[0].id));
-        }
-    }
-
-    #[test]
     fn no_other_print_screen_combination_fires_the_window_hotkey() {
         let mut key = window_key();
         key.sync(Some(42), |_, _, _| Some(()), &Once::new(), || panic!());

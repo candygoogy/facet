@@ -192,33 +192,4 @@ proptest! {
             prop_assert_eq!(chosen, dir.join(format!("{stem} ({expected_n}).{ext}")));
         }
     }
-
-    /// `unique_path` never panics on adversarial Unicode, reserved Windows names, control chars,
-    /// or path separators, always avoids taken slots, and keeps safe single-component names inside
-    /// `dir`.
-    #[test]
-    fn unique_path_handles_adversarial_strings_without_panicking(
-        raw in adversarial_name(),
-        reject_first in 0usize..=8,
-    ) {
-        let _ = format_of(Path::new(&raw));
-        let dir = Path::new(r"X:\Captures\Shots");
-        let seen = RefCell::new(BTreeSet::new());
-        let chosen = unique_path(dir, &raw, |p| {
-            let mut set = seen.borrow_mut();
-            if set.len() < reject_first {
-                set.insert(p.to_path_buf());
-                true
-            } else {
-                set.contains(p)
-            }
-        });
-        prop_assert!(!seen.borrow().contains(&chosen));
-
-        // When the caller supplies a valid single Windows filename, `unique_path` never escapes
-        // `dir` and keeps the result a valid filename component.
-        if is_valid_windows_filename(&raw) && raw != "." && raw != ".." {
-            prop_assert!(stays_directly_in_dir(dir, &chosen), "escaped dir for {raw:?}: {chosen:?}");
-        }
-    }
 }

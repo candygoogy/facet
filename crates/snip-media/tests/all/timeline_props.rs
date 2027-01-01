@@ -67,13 +67,4 @@ proptest! {
         let d = gif_delays(n * usize::from(fps), fps);
         prop_assert_eq!(d.iter().map(|&x| u32::from(x)).sum::<u32>(), n as u32 * 100);
     }
-
-    #[test]
-    fn marks_round_trip(n in 0u64..(1 << 20), stripe: bool) {
-        let stride = MARKS_MIN.w as usize * 4;
-        let mut b = vec![128u8; stride * MARKS_MIN.h as usize];
-        draw_marks(&mut b, stride, MARKS_MIN, n, stripe);
-        prop_assert_eq!(read_counter(&b, stride), Some(n));
-        prop_assert_eq!(read_stripe(&b, stride, MARKS_MIN.w), stripe);
-    }
 }

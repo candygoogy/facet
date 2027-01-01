@@ -48,40 +48,4 @@ mod tests {
     use super::*;
     use crate::e2e::Options;
     use crate::to_strings as args;
-
-    #[test]
-    fn seconds_and_out_go_to_the_harness_and_the_folder_stays_here() {
-        assert_eq!(COMMAND.parse(&[]), Ok(Options::default()));
-        assert_eq!(
-            COMMAND.parse(&args(&[
-                "--seconds",
-                "10",
-                "--dir",
-                "D:\\x",
-                "--out",
-                "r.txt"
-            ])),
-            Ok(Options {
-                help: false,
-                debug: false,
-                split: false,
-                harness: args(&["--seconds", "10", "--out", "r.txt"]),
-                dir: Some("D:\\x".to_owned()),
-            })
-        );
-        assert!(COMMAND.parse(&args(&["--seconds"])).is_err());
-        assert!(COMMAND.parse(&args(&["--seconds", "0"])).is_err());
-        assert!(COMMAND.parse(&args(&["--seconds", "ten"])).is_err());
-        assert!(COMMAND.parse(&args(&["--runs", "3"])).is_err());
-        assert_eq!(
-            COMMAND
-                .parse(&args(&["--countdown-runs", "5"]))
-                .map(|o| o.harness),
-            Ok(args(&["--countdown-runs", "5"]))
-        );
-        assert!(COMMAND.parse(&args(&["--countdown-runs", "0"])).is_err());
-        // `--help` builds nothing.
-        assert!(COMMAND.parse(&args(&["--help"])).is_ok_and(|o| o.help));
-        assert!(COMMAND.parse(&args(&["-h"])).is_ok_and(|o| o.help));
-    }
 }

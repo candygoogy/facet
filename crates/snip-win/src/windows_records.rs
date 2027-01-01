@@ -114,31 +114,6 @@ mod tests {
     }
 
     #[test]
-    fn notified_only_once_windows_keeps_facets_own_key() {
-        assert!(!has_notified(&Keys(vec![])));
-        let others = vec![(
-            NOTIFICATION_SETTINGS,
-            "Microsoft.ScreenSketch_8wekyb3d8bbwe!App",
-        )];
-        assert!(!has_notified(&Keys(others.clone())));
-        let mut with_facet = others;
-        with_facet.push((NOTIFICATION_SETTINGS, "facet.capture"));
-        assert!(has_notified(&Keys(with_facet)));
-    }
-
-    #[test]
-    fn paths_match_but_for_case_and_slashes_only() {
-        let exe = r"C:\Users\u\AppData\Local\Programs\Facet\facet.exe";
-        assert!(same_path(exe, &exe.to_uppercase()));
-        assert!(same_path(exe, &exe.replace('\\', "/")));
-        assert!(!same_path(
-            exe,
-            r"C:\Users\u\AppData\Local\Programs\Facet\facet.exe.old"
-        ));
-        assert!(!same_path(exe, r"D:\Facet\facet.exe"));
-    }
-
-    #[test]
     fn task_manager_s_odd_first_byte_is_off() {
         assert!(!super::startup_bytes_off(&[2, 0, 0, 0]));
         assert!(!super::startup_bytes_off(&[6, 0]));

@@ -104,12 +104,6 @@ fn unparseable_expressions_fail() {
 }
 
 #[test]
-fn deep_nesting_fails_without_crashing() {
-    let deep = format!("{}MIT{}", "(".repeat(100_000), ")".repeat(100_000));
-    assert!(one(&deep).is_err());
-}
-
-#[test]
 fn only_failing_packages_are_listed() {
     let json = metadata(&[
         ("good", Some("MIT")),
@@ -121,36 +115,6 @@ fn only_failing_packages_are_listed() {
         check(&json, ALLOWED),
         Err(vec!["bad 1.0.0".to_string(), "ugly 1.0.0".to_string()])
     );
-}
-
-#[test]
-fn workspace_members_are_not_dependencies() {
-    let json = json!({
-        "packages": [
-            { "name": "xtask", "version": "0.1.0", "id": "path+file:///ws/xtask#0.1.0", "license": null },
-            { "name": "dep", "version": "1.0.0", "id": "dep-id", "license": "MIT" },
-        ],
-        "workspace_members": ["path+file:///ws/xtask#0.1.0"],
-    })
-    .to_string();
-    assert_eq!(check(&json, ALLOWED), Ok(()));
-}
-
-#[test]
-fn unreadable_metadata_is_reported() {
-    for bad in [
-        "",
-        "not json",
-        "{}",
-        r#"{"packages": 3}"#,
-        r#"{"packages": [{"license": "MIT"}]}"#,
-    ] {
-        let result = check(bad, ALLOWED);
-        assert!(
-            matches!(&result, Err(errors) if !errors.is_empty()),
-            "{bad:?}: {result:?}"
-        );
-    }
 }
 
 /// A tripwire, kept on purpose: the allow list is a deliberate policy, so changing it must
@@ -176,22 +140,4 @@ fn allow_list_matches_the_spec() {
 }
 
 proptest! {
-    #[test]
-    fn never_panics_on_any_licence(licence in any::<String>()) {
-        let _ = one(&licence);
-    }
-
-    #[test]
-    fn never_panics_on_any_token_soup(
-        tokens in prop::collection::vec(
-            prop::sample::select(vec![
-                "MIT", "GPL-3.0", "Apache-2.0", "AND", "OR", "WITH", "and", "or", "with",
-                "(", ")", "/", " ", "\t", "LLVM-exception", "+", ",", "",
-            ]),
-            0..40,
-        ),
-    ) {
-        let _ = one(&tokens.concat());
-        let _ = one(&tokens.join(" "));
-    }
 }

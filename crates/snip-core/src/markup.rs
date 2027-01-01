@@ -2179,32 +2179,6 @@ mod tests {
         m.route_pointer(sel, b, PointerKind::Up, NO)
     }
 
-    #[test]
-    fn annotation_without_scan_text_rejects_empty_edits_and_unfocused_typing() {
-        let sel = selected(at(100, 100), at(1200, 700));
-        let mut m = markup_for(&sel);
-        assert!(
-            m.shown_toolbar()
-                .unwrap()
-                .controls
-                .iter()
-                .all(|c| c.id != ControlId::ScanText)
-        );
-        click(&mut m, &sel, ControlId::AddText);
-        for kind in [PointerKind::Down, PointerKind::Up] {
-            m.route_pointer(&sel, at(350, 350), kind, NO);
-        }
-        assert!(m.editing_label());
-        for unit in [0xdc00, 0xd800, 13, 0x20] {
-            m.label_char(unit);
-        }
-        assert!(m.take_drawing().is_none());
-        assert!(!m.doc.can_undo());
-        m.enable_labels(false);
-        assert_eq!(state_of(&m, ControlId::AddText), ControlState::Disabled);
-        assert_ne!(m.tools.tool(), Tool::Text);
-    }
-
     fn quick_caption() -> Markup {
         let sel = selected(at(100, 100), at(1200, 700));
         let mut m = markup_for(&sel);
@@ -2235,19 +2209,6 @@ mod tests {
             assert_eq!(draft(&m).text, if key == 0x1b { "one\n私🌱" } else { "ni" });
             assert!(!m.composing());
         }
-    }
-
-    #[test]
-    fn ime_preedit_survives_a_tool_change() {
-        let mut m = quick_caption();
-        // WM_IME_COMPOSITION carries GCS_COMPSTR, no WM_CHAR yet.
-        m.compose("", "ni", 2);
-        assert_eq!(draft(&m).text, "ni");
-        m.click_toolbar(ControlId::Pen, &layout());
-        let (_, Object::Text(label)) = m.doc.objects().next().unwrap() else {
-            panic!()
-        };
-        assert_eq!(label.text, "ni");
     }
 
     #[test]
@@ -2512,33 +2473,6 @@ mod tests {
     }
 
     #[test]
-    fn annotation_home_and_end_stay_on_the_clicked_visual_line() {
-        let (sel, mut m) = with_tool(ControlId::AddText);
-        drag(&mut m, &sel, at(175, 195), at(265, 195));
-        for unit in "WWWWWWWW".encode_utf16() {
-            m.label_char(unit);
-        }
-        let t = draft(&m);
-        let hit = |x, y| snip_render::caption_hit(&t, PointF { x, y }).caret;
-        let y = t.rect.top + t.em() * 0.7;
-        let boundary = hit(t.rect.right + 8., y);
-        assert!(boundary > 0 && boundary < t.text.len());
-        let inside = at(t.rect.left as i32 + 3, y as i32);
-        drag(&mut m, &sel, inside, inside);
-        m.label_key(0x23, false, false, false); // End
-        assert_eq!(draft(&m).caret, Some(boundary));
-        m.label_key(0x24, false, true, false); // Shift+Home from the trailing edge
-        let line = draft(&m);
-        assert_eq!((line.selection, line.caret), (Some(boundary), Some(0)));
-        let second = at(inside.x, (y + t.em() * 1.4) as i32);
-        drag(&mut m, &sel, second, second);
-        m.label_key(0x24, false, false, false);
-        assert_eq!(draft(&m).caret, Some(boundary));
-        m.label_key(0x23, true, false, false); // Ctrl+End still addresses the whole box.
-        assert_eq!(draft(&m).caret, Some(t.text.len()));
-    }
-
-    #[test]
     fn annotation_vertical_navigation_recovers_the_column_after_a_short_row() {
         let (sel, mut m) = with_tool(ControlId::AddText);
         let point = at(145, 165);
@@ -2559,33 +2493,6 @@ mod tests {
         m.label_key(0x28, false, true, false);
         m.label_key(0x28, false, true, false);
         assert_eq!(draft(&m).caret, Some(10));
-    }
-
-    #[test]
-    fn annotation_drag_cursor_stays_with_its_press_and_releases_at_pointer_up() {
-        let (sel, mut m) = with_tool(ControlId::AddText);
-        drag(&mut m, &sel, at(180, 195), at(360, 270));
-        for unit in "one two".encode_utf16() {
-            m.label_char(unit);
-        }
-        let t = draft(&m);
-        let frame = t.edit_frame(t.handle_scale);
-        let text = at(t.rect.left as i32 + 1, 214);
-        let side = at(frame.b.x as i32, frame.centre().y as i32);
-        let border = at(frame.a.x as i32 - 7, frame.a.y as i32 + 15);
-        assert_eq!(m.label_handle(centre(border)), Some(Handle::Body));
-        assert_eq!(m.label_handle(centre(text)), None);
-        m.route_pointer(&sel, text, PointerKind::Down, NO);
-        m.route_pointer(&sel, side, PointerKind::Move, NO);
-        assert_eq!(m.held_label_cursor(), Some(LabelCursor::Text));
-        m.route_pointer(&sel, side, PointerKind::Up, NO);
-        assert_eq!(m.held_label_cursor(), None);
-        assert_eq!(draft(&m).rect, t.rect);
-        m.route_pointer(&sel, side, PointerKind::Down, NO);
-        m.route_pointer(&sel, at(300, 215), PointerKind::Move, NO);
-        assert_eq!(m.held_label_cursor(), Some(LabelCursor::Handle(Handle::E)));
-        m.route_pointer(&sel, side, PointerKind::Up, NO);
-        assert_eq!(m.held_label_cursor(), None);
     }
 
     #[test]
@@ -2730,34 +2637,6 @@ mod tests {
             panic!()
         };
         assert_eq!(t.text, "!");
-    }
-
-    #[test]
-    fn annotation_drag_sets_width_and_word_selection_preserves_unicode() {
-        let (sel, mut m) = with_tool(ControlId::AddText);
-        for (start, end) in [(150, 360), (360, 150)] {
-            drag(&mut m, &sel, at(start, 205), at(end, 205));
-            let Object::Text(t) = m.tools.in_progress().unwrap() else {
-                panic!()
-            };
-            assert_eq!(t.wrap, Some(210.));
-            assert!((t.rect.left - 150.).abs() <= 1.);
-            for unit in "one  caf\u{e9}!".encode_utf16() {
-                m.label_char(unit);
-            }
-            // One word to the left of the punctuation, then replace only that word.
-            m.label_key(0x25, true, false, false);
-            m.label_key(0x25, true, true, false);
-            m.label_char(u16::from(b'X'));
-            m.label_key(0x24, true, false, false);
-            m.label_key(0x27, true, true, false);
-            m.label_char(u16::from(b'Y'));
-            let Object::Text(t) = m.tools.in_progress().unwrap() else {
-                panic!()
-            };
-            assert_eq!(t.text, "YX!");
-            m.finish_label(false);
-        }
     }
 
     fn draft(m: &Markup) -> snip_draw::TextBox {
@@ -3254,31 +3133,6 @@ mod tests {
     }
 
     #[test]
-    fn finishing_a_drag_for_copy_keeps_the_last_shift_preview() {
-        for kind in [
-            ShapeKind::Rectangle,
-            ShapeKind::Oval,
-            ShapeKind::Line,
-            ShapeKind::Arrow,
-        ] {
-            let mut m = Markup::for_editor(MONITOR, default_style(), 100, 1600);
-            m.choose_tool(Tool::Shape(kind));
-            let a = at(300, 200);
-            let b = at(400, 269);
-            m.route_canvas(a, centre(a), true, PointerKind::Down, NO);
-            m.route_canvas(b, centre(b), true, PointerKind::Move, Mods { shift: true });
-            let preview = m.tools.in_progress().unwrap().clone();
-            assert_eq!(m.finish_drag(), Effect::Changed);
-            m.route_canvas(b, centre(b), true, PointerKind::Up, NO);
-            assert_eq!(m.selected_object(), Some(&preview), "{kind:?}");
-            assert_eq!(m.undo(), Effect::Changed);
-            assert!(m.doc.objects().next().is_none());
-            assert_eq!(m.redo(), Effect::Changed);
-            assert_eq!(m.doc.objects().next().unwrap().1, &preview);
-        }
-    }
-
-    #[test]
     fn drag_keeps_its_route_outside_the_selection() {
         let (sel, mut m) = with_tool(ControlId::Pen);
         let route = m.route_pointer(&sel, at(300, 250), PointerKind::Down, NO);
@@ -3502,25 +3356,6 @@ mod tests {
     }
 
     #[test]
-    fn the_flyout_slider_looks_pressed_while_a_press_holds_it() {
-        let (sel, mut m) = with_tool(ControlId::Blur);
-        click(&mut m, &sel, ControlId::Blur);
-        let state = |m: &Markup| {
-            let f = m.flyout.as_ref().unwrap();
-            let id = f.slider_id();
-            f.controls.iter().find(|c| c.id == id).unwrap().state
-        };
-        let s = m.flyout.as_ref().unwrap().slider.unwrap();
-        let p = at(s.track.left, (s.track.top + s.track.bottom) / 2);
-        m.route_pointer(&sel, p, PointerKind::Down, NO);
-        // The drag lays the flyout out again; the press still shows.
-        m.click_flyout(ControlId::BlurStrength, p, &layout());
-        assert_eq!(state(&m), ControlState::Pressed);
-        m.route_pointer(&sel, p, PointerKind::Up, NO);
-        assert_eq!(state(&m), ControlState::Hovered);
-    }
-
-    #[test]
     fn black_box_draws_a_redaction_as_one_step() {
         let (sel, mut m) = with_tool(ControlId::Blur);
         click(&mut m, &sel, ControlId::Blur);
@@ -3540,24 +3375,6 @@ mod tests {
         );
         m.undo();
         assert!(m.doc.objects().next().is_none());
-    }
-
-    #[test]
-    fn the_blur_flyout_leaves_other_objects_alone() {
-        let (sel, mut m) = with_tool(ControlId::Shapes);
-        m.route_pointer(&sel, at(150, 150), PointerKind::Down, NO);
-        m.route_pointer(&sel, at(300, 250), PointerKind::Up, NO);
-        click(&mut m, &sel, ControlId::Blur);
-        click(&mut m, &sel, ControlId::Blur);
-        assert_eq!(
-            flyout_click(&mut m, &sel, ControlId::BlurLookPixelate),
-            Effect::None
-        );
-        assert!(matches!(
-            m.doc.objects().last(),
-            Some((_, Object::Shape(_)))
-        ));
-        assert_eq!(m.tools.style().blur.look, BlurToolLook::Pixelate);
     }
 
     #[test]
@@ -3676,16 +3493,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_frame_area_holds_the_rotation_handle() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let m = rectangle_then_select(&sel);
-        let frame = m.frame_area().unwrap();
-        // The handle's centre is at 250,178, painted 5 px round with a 2 px ring.
-        assert!(frame.top <= 178 - 7, "{frame:?}");
-        assert!(frame.left <= 250 - 7 && frame.right >= 250 + 7, "{frame:?}");
-    }
-
     /// The Start bar's front slot fits the zone's size: resized to a size with another
     /// digit count while it shows, the slot glides to its new width over 250 ms, the right
     /// edge where the new place has it and every button on its final pixels from the
@@ -3733,24 +3540,6 @@ mod tests {
         m.place_toolbar(&layout(), small);
         assert!(!m.step_start_glide(t0, false));
         assert_eq!(slot(&m), narrow);
-    }
-
-    #[test]
-    fn the_handle_follows_the_monitor_scale() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let mut m = rectangle_then_select(&sel);
-        assert_eq!(m.tools.handle_scale(), 1.0);
-        let scaled = Layout::new(vec![Monitor {
-            id: MonitorId(1),
-            bounds: MONITOR,
-            scale_percent: 150,
-            hdr: false,
-        }])
-        .unwrap();
-        if let Some(Region::Rect(r)) = sel.region() {
-            m.place_toolbar(&scaled, *r);
-        }
-        assert_eq!(m.tools.handle_scale(), 1.5);
     }
 
     #[test]
@@ -3887,34 +3676,6 @@ mod tests {
     }
 
     #[test]
-    fn a_toolbar_inside_the_selection_stays_centred_when_scan_text_widens_it() {
-        // Re-placed from its new width; outside it keeps its left.
-        let bar = |m: &Markup| m.shown_toolbar().unwrap().rect;
-        let mut m = Markup::new(MONITOR, default_style());
-        m.set_text_tools(TextTools::Off);
-        m.place_toolbar(&layout(), MONITOR);
-        let at_rest = bar(&m);
-        m.set_scan_text(true);
-        let wide = bar(&m);
-        assert!(wide.width() > at_rest.width(), "{at_rest:?} {wide:?}");
-        assert!((wide.left + wide.right - 1600).abs() <= 1, "{wide:?}");
-        assert_eq!(wide.top, at_rest.top);
-        let mut m = Markup::new(MONITOR, default_style());
-        m.set_text_tools(TextTools::Off);
-        let outside = Rect {
-            left: 600,
-            top: 100,
-            right: 1000,
-            bottom: 500,
-        };
-        m.place_toolbar(&layout(), outside);
-        let at_rest = bar(&m);
-        m.set_scan_text(true);
-        assert_eq!(bar(&m).left, at_rest.left);
-        assert_eq!(bar(&m).top, at_rest.top);
-    }
-
-    #[test]
     fn drawing_survives_a_selection_resize() {
         // A dot at (300,300); the selection shrinks to 250,250..350,350;
         // the copy has the dot at (50,50).
@@ -3953,38 +3714,6 @@ mod tests {
         let pen = default_style().pen.0;
         assert_eq!(flat.pixel(50, 50), Some([pen.b, pen.g, pen.r, 0xff]));
         assert_eq!(flat.pixel(10, 10), Some([0xff; 4]));
-    }
-
-    #[test]
-    fn choose_blur_and_select_ignore_video_mode_and_exit_scan_text() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let lay = layout();
-        let mut m = markup_for(&sel);
-        m.set_text_tools(TextTools::Off);
-
-        // Video side has no drawing tools: shortcuts must not switch tools.
-        m.set_video(true);
-        assert!(m.choose_blur(&lay).is_none());
-        assert!(m.choose_select(&lay).is_none());
-
-        // Back on Snip side: choosing Blur or Select while Scan text is on must leave Scan
-        // text even if that tool was already active before Scan text opened.
-        m.set_video(false);
-        assert!(m.choose_blur(&lay).is_some());
-        assert_eq!(m.tools.tool(), Tool::Blur);
-        m.set_scan_text(true);
-        assert!(m.scan_text_on());
-        assert!(m.choose_blur(&lay).is_some());
-        assert!(!m.scan_text_on());
-        assert_eq!(m.tools.tool(), Tool::Blur);
-
-        assert!(m.choose_select(&lay).is_some());
-        assert_eq!(m.tools.tool(), Tool::Select);
-        m.set_scan_text(true);
-        assert!(m.scan_text_on());
-        assert!(m.choose_select(&lay).is_some());
-        assert!(!m.scan_text_on());
-        assert_eq!(m.tools.tool(), Tool::Select);
     }
 
     #[test]

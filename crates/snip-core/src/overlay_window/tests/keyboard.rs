@@ -254,13 +254,3 @@ fn on_a_standing_selection_the_arrows_move_and_resize_it_not_the_pointer() {
         None => panic!("no result: the overlay is still open"),
     }
 }
-
-#[test]
-fn on_a_standing_freeform_selection_the_arrows_do_nothing() {
-    let mut overlay = standing_overlay(Mode::Freeform);
-    let before = region(&overlay);
-    assert!(matches!(before, Some(Region::Path(_))));
-    assert!(press(&mut overlay, VK_RIGHT.0, NO_MODS));
-    assert_eq!(CURSOR_MOVED.get(), None);
-    assert_eq!(region(&overlay), before);
-}

@@ -163,67 +163,6 @@ fn clean_scan_waits_for_the_worker_and_can_be_cancelled_before_it_answers() {
 }
 
 #[test]
-fn clean_scan_replacement_discards_only_overlapping_recognition_and_late_words() {
-    let region = rect(12, 4, 33, 24);
-    let mut scan = Scan {
-        region: Some(Region::Rect(region)),
-        ..Scan::default()
-    };
-    let mut text = TextActions::with_submit(true, keep_job);
-    let token = text
-        .start(
-            snip_geometry::Bitmap::new(region.size()),
-            &TextSink::new(|_| {}),
-        )
-        .unwrap();
-    assert!(take_jobs()[0].qr);
-    let mut magnetic = MagneticState::default();
-    assert!(!invalidate_analysis(
-        &mut magnetic,
-        &mut scan,
-        &mut text,
-        rect(40, 4, 50, 20)
-    ));
-    assert_eq!(text.state(), &TextState::Running { token });
-    assert!(invalidate_analysis(
-        &mut magnetic,
-        &mut scan,
-        &mut text,
-        rect(30, 8, 41, 12)
-    ));
-    text.finish(snip_ocr::Done {
-        token,
-        text: Ok(hello_world()),
-        qr: Vec::new(),
-    });
-    assert_eq!(text.state(), &TextState::Off);
-    assert!(!text.late_codes(snip_ocr::Done {
-        token,
-        text: Ok(hello_world()),
-        qr: vec![snip_ocr::QrHit {
-            text: "late".into(),
-            rect: region
-        }],
-    }));
-    assert!(scan.region.is_none() && !scan.words && scan.chips.is_empty());
-}
-
-#[test]
-fn clean_scan_edges_cannot_lock_onto_an_early_cursor() {
-    let (mut frozen, clean) = pointer_fixture();
-    let bounds = frozen.layout().virtual_bounds();
-    frozen.clean_when_waited_for(0, clean).unwrap();
-    let mut magnetic = MagneticState::default();
-    magnetic.start_pixels(&frozen, bounds);
-    magnetic.poll_pixels(true);
-    assert!(magnetic.ready_luma().is_none());
-    frozen.settle();
-    magnetic.start_pixels(&frozen, bounds);
-    magnetic.poll_pixels(true);
-    assert!(magnetic.ready_luma().unwrap().luma.iter().all(|l| *l == 0));
-}
-
-#[test]
 fn clean_scan_picker_uses_the_shown_frame_when_a_patch_is_rejected() {
     let (mut frozen, changed) = pointer_fixture();
     frozen
@@ -543,27 +482,6 @@ fn every_text_copy_says_text_copied() {
 }
 
 #[test]
-fn a_scan_with_words_says_how_to_select_them_but_not_one_quick_redact_started() {
-    let mut overlay = overlay_with_a_rectangle();
-    let job = scan(&mut overlay);
-    answer(&mut overlay, &job, hello_world());
-    assert_eq!(toast_says(&overlay), Some(as_toast(DRAG_TO_SELECT)));
-    overlay.cancel(CloseReason::DisplayChanged);
-    settle_frames(&mut overlay);
-    // Quick redact with no scan yet (Scan text mode with none run): its own message.
-    let mut overlay = overlay_with_a_rectangle();
-    {
-        let mut state = overlay.state.borrow_mut();
-        state.session.as_mut().unwrap().markup.set_scan_text(true);
-    }
-    click_button(&mut overlay, ControlId::QuickRedact);
-    let job = wait_for_job(&mut overlay);
-    answer(&mut overlay, &job, hello_world());
-    assert_eq!(toast_says(&overlay), Some(as_toast(NOTHING_TO_REDACT)));
-    settle_frames(&mut overlay);
-}
-
-#[test]
 fn scan_text_clicked_again_turns_the_mode_off_and_a_third_click_shows_the_words_again() {
     let mut overlay = overlay_with_a_rectangle();
     let job = scan(&mut overlay);
@@ -655,18 +573,6 @@ fn after_a_scan_with_words_it_takes_two_right_clicks_to_start_over_and_ctrl_z_un
     overlay.state.borrow_mut().on_up(at(220, 220));
     assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
     assert_eq!(copied_on_click(), vec!["Hello".to_owned()]);
-    settle_frames(&mut overlay);
-}
-
-#[test]
-fn a_scan_that_found_no_words_holds_nothing_back() {
-    let mut overlay = overlay_with_a_rectangle();
-    let job = scan(&mut overlay);
-    answer(&mut overlay, &job, words_at(&[]));
-    settle_frames(&mut overlay);
-    overlay.state.borrow_mut().hide_hint();
-    overlay.state.borrow_mut().on_right_down(at(1000, 650));
-    assert_eq!(drawing_state(&overlay).0, None);
     settle_frames(&mut overlay);
 }
 

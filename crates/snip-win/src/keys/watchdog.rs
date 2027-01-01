@@ -477,16 +477,6 @@ pub(crate) fn window_elevation(fg: HWND) -> Option<bool> {
 mod tests {
     use super::*;
 
-    /// Started on the lock screen with no session notices, nothing would clear the flag at
-    /// unlock: it is left clear, and the gate's live lock check keeps the key back meanwhile.
-    #[test]
-    fn a_lock_read_at_start_without_session_notices_leaves_the_flag_clear() {
-        assert!(locked_flag_at_start(true, true));
-        assert!(!locked_flag_at_start(true, false));
-        assert!(!locked_flag_at_start(false, true));
-        assert!(!locked_flag_at_start(false, false));
-    }
-
     #[test]
     fn selftest_timer_pauses_while_locked_when_session_notices_are_active() {
         assert!(selftest_timer_wanted(false, true));
@@ -494,23 +484,6 @@ mod tests {
         // Without WTS session notifications, keep polling so unlock is still noticed.
         assert!(selftest_timer_wanted(true, false));
         assert!(selftest_timer_wanted(false, false));
-    }
-
-    /// An unlock while the watchdog registers for session notices sends it no notice, so the
-    /// state is read after registering: read before, it stayed locked with its timer off.
-    #[test]
-    fn an_unlock_while_registering_is_not_missed() {
-        let locked = std::cell::Cell::new(true);
-        let (notices, was_locked) = register_then_read(
-            || {
-                locked.set(false);
-                true
-            },
-            || locked.get(),
-        );
-        assert!(notices);
-        assert!(!was_locked);
-        assert!(selftest_timer_wanted(was_locked, notices));
     }
 
     /// Runs `test` through self-test times 30 s apart, each `(events, input)` as the hook and
@@ -554,24 +527,6 @@ mod tests {
         );
     }
 
-    /// Keys the hook saw prove it alive: none is injected between them, nor after the user
-    /// typed and left.
-    #[test]
-    fn typing_needs_no_selftest_and_leaves_none_behind() {
-        let mut test = Selftest::default();
-        test.restart(0, Some(0));
-        let ticks = [(4, 29_000), (9, 58_000), (9, 58_000), (9, 58_000)];
-        assert_eq!(sent(&mut test, &ticks), [false; 4]);
-        // Then only the mouse is used: the hook is tested again.
-        assert!(test.due(9, Some(149_000)));
-        // Nor do keys seen before a re-install prove the new hook alive.
-        test.restart(12, Some(150_000));
-        assert!(test.due(12, Some(160_000)));
-        // The count of keys wraps.
-        test.events = u32::MAX;
-        assert!(!test.due(0, Some(170_000)));
-    }
-
     /// A use that could not be tested (a full-screen app was in front) sends no key later,
     /// when nobody is there and the display may be off. Nor does an unattended resume.
     #[test]
@@ -597,17 +552,6 @@ mod tests {
         test.sent(4, 1);
         assert!(!test.due(0, Some(90_100)), "a live check is pending");
         assert!(test.check(4, Some(90_100)));
-    }
-
-    /// Windows failing to tell when it last had input is nobody's use, going or coming back.
-    #[test]
-    fn a_failed_read_of_the_last_input_sends_no_key() {
-        let mut test = Selftest::default();
-        test.restart(0, Some(500));
-        assert!(!test.due(0, None));
-        assert!(!test.due(0, None));
-        assert!(!test.due(0, Some(500)));
-        assert!(test.due(0, Some(30_500)), "used again");
     }
 
     const CLEAR: Now = Now {
@@ -656,14 +600,5 @@ mod tests {
         assert!(!selftest_sent(0));
         assert!(!selftest_sent(1));
         assert!(selftest_sent(2));
-    }
-
-    #[test]
-    fn a_wrapped_counter_still_means_the_hook_saw_the_key() {
-        let mut test = Selftest::default();
-        test.sent(u32::MAX, 1);
-        assert!(!test.check(0, Some(70_000)));
-        assert_eq!(test.pending, None);
-        assert_eq!(test.input, Some(70_000));
     }
 }

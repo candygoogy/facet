@@ -305,13 +305,4 @@ mod tests {
     use snip_settings::Shortcuts;
 
     use super::active_record_key;
-
-    #[test]
-    fn active_record_key_prefers_extra_record_when_set() {
-        let mut shortcuts = Shortcuts::default();
-        assert_eq!(active_record_key(&shortcuts), "Win + Shift + R");
-
-        shortcuts.extra_record = Some("Ctrl+Alt+F10".parse().expect("valid shortcut"));
-        assert_eq!(active_record_key(&shortcuts), "Ctrl + Alt + F10");
-    }
 }

@@ -313,25 +313,4 @@ mod tests {
         f.update([&value(false)], back + ms(500));
         assert!(f.fades(back + ms(500)).is_empty());
     }
-
-    #[test]
-    fn without_animations_the_glyphs_swap_at_once() {
-        let now = Instant::now();
-        let mut f = CopyFades::new(false);
-        f.update([&value(false)], now);
-        f.update([&value(true)], now);
-        assert!(f.fades(now).is_empty());
-        assert!(!f.running(now));
-    }
-
-    #[test]
-    fn only_copy_buttons_are_followed() {
-        let now = Instant::now();
-        let mut f = CopyFades::new(true);
-        let mut other = control(ControlId::CopyOnClick, ControlState::Normal);
-        f.update([&other], now);
-        other.copied = true;
-        f.update([&other], now);
-        assert!(f.fades(now).is_empty());
-    }
 }

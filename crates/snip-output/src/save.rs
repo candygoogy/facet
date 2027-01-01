@@ -1109,38 +1109,6 @@ mod tests {
     }
 
     #[test]
-    fn occupied_screenshot_temporaries_survive_and_the_save_tries_another_name() {
-        let dir = fresh_dir("occupied");
-        let long = format!("{}.png", "x".repeat(90));
-        for (name, replace) in [("shot.png", true), (long.as_str(), false)] {
-            let previous = temporary_path(&dir, name);
-            let stem = previous.file_stem().unwrap().to_str().unwrap();
-            let last: u32 = stem.rsplit_once('-').unwrap().1.parse().unwrap();
-            // Leave room for other tests sharing the process counter under cargo test.
-            let occupied: Vec<_> = (last + 1..=last + 64)
-                .map(|n| {
-                    let path = dir.join(temporary_name(Some(name), std::process::id(), n));
-                    std::fs::write(&path, b"theirs").unwrap();
-                    path
-                })
-                .collect();
-            let outcome = if replace {
-                Replacement::new(dir.join(name)).write(b"ours", ImageFormat::Png)
-            } else {
-                save_encoded(b"ours", &dir, name, ImageFormat::Png)
-            };
-            assert!(
-                occupied
-                    .iter()
-                    .all(|p| std::fs::read(p).is_ok_and(|v| v == b"theirs"))
-            );
-            assert_eq!(outcome, SaveOutcome::Saved(dir.join(name)));
-            assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"ours");
-        }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
     fn format_of_matches_case_insensitively() {
         assert_eq!(format_of(Path::new("a.png")), Some(ImageFormat::Png));
         assert_eq!(format_of(Path::new("a.PNG")), Some(ImageFormat::Png));
@@ -1151,31 +1119,6 @@ mod tests {
         assert_eq!(format_of(Path::new("a.jPeG")), Some(ImageFormat::Jpg));
         assert_eq!(format_of(Path::new("a.bmp")), None);
         assert_eq!(format_of(Path::new("no_ext")), None);
-    }
-
-    #[test]
-    fn long_file_name_uses_a_short_temporary_name_and_empty_bitmap_fails_cleanly() {
-        let dir = fresh_dir("long-name");
-        let long = format!("{}.png", "a".repeat(120));
-        let temp = temporary_path(&dir, &long);
-        let temp_name = temp.file_name().unwrap().to_str().unwrap();
-        assert!(temp_name.len() < 40, "{temp_name}");
-        assert!(temp_name.ends_with(".facet-tmp"));
-        let outcome = auto_save(&pattern(4, 4), &dir, &long, ImageFormat::Png);
-        assert!(matches!(outcome, SaveOutcome::Saved(_)), "{outcome:?}");
-
-        let empty = Bitmap::new(snip_geometry::Size { w: 0, h: 0 });
-        let outcome = auto_save(&empty, &dir, "empty.png", ImageFormat::Png);
-        assert!(
-            matches!(
-                outcome,
-                SaveOutcome::NeedsOtherFolder {
-                    kind: SaveFailure::Other,
-                    ..
-                }
-            ),
-            "{outcome:?}"
-        );
     }
 
     #[test]

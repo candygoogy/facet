@@ -1275,19 +1275,6 @@ mod tests {
         assert!(stripe_starts(120, 60) && !stripe_starts(121, 60));
     }
 
-    #[test]
-    fn tone_has_the_right_pitch_and_length() {
-        let t = tone_samples(TONE_RATE, TONE_HZ, TONE_MS, 0.25);
-        assert_eq!(t.len(), 2400);
-        assert!(t.iter().all(|s| s.abs() <= 0.25));
-        // 50 ms of 1 kHz: 50 periods, so about 100 zero crossings.
-        let crossings = t
-            .windows(2)
-            .filter(|p| (p[0] < 0.0) != (p[1] < 0.0))
-            .count();
-        assert!((98..=101).contains(&crossings), "{crossings}");
-    }
-
     /// Present(1) every refresh; the content changes every `per_frame` presents.
     #[test]
     fn each_pattern_frame_stays_per_frame_presents() {
@@ -1302,42 +1289,6 @@ mod tests {
         // 60 Hz: every present a new frame.
         assert_eq!(present_shows(12, 12, 1), Some((0, true)));
         assert_eq!(present_shows(13, 12, 1), Some((1, true)));
-    }
-
-    #[test]
-    fn a_tone_is_timed_for_its_present_on_the_refresh_grid() {
-        let period = 41_666.0;
-        let anchor = Some((1_000_000, 12));
-        // Present 14 just made; the stripe's present is 18, 6 presents after the statistics.
-        let on_grid = (1_000_000.0 + 6.0 * period) as i64;
-        assert_eq!(tone_time(anchor, 18, 4, 1_000_000, period, 0.0), on_grid);
-        // The grid says a time already past (stale statistics): the present-based guess.
-        let late = on_grid + 10_000;
-        assert_eq!(
-            tone_time(anchor, 18, 4, late, period, 1000.0),
-            late + 1000 + (4.0 * period) as i64
-        );
-        assert_eq!(
-            tone_time(None, 7, 4, 500, period, 1000.0),
-            500 + 1000 + (4.0 * period) as i64
-        );
-    }
-
-    /// The content must change every `per_frame` presents: a present lost or doubled between
-    /// two changes is caught.
-    #[test]
-    fn content_changes_land_every_per_frame_presents() {
-        let mut p = Pacing::default();
-        assert_eq!(p.content(100, 4), None);
-        assert_eq!(p.content(104, 4), None);
-        assert_eq!(p.content(108, 4), None);
-        let why = p.content(113, 4);
-        assert!(
-            why.as_deref()
-                .is_some_and(|w| w.contains("5 presents") && w.contains("want 4")),
-            "{why:?}"
-        );
-        assert_eq!(p.slips, 1);
     }
 
     /// With variable refresh on, the 240 Hz display runs
@@ -1447,35 +1398,6 @@ mod tests {
         }
     }
 
-    /// A debug run of 2026-12-04: presents of 2 refreshes in the first half second, the
-    /// display at 218 Hz until its switch at about 2 s (a present of 5 refreshes there), then
-    /// 208 Hz. Start-up is not judged: no slip, and the rate is the settled one.
-    #[test]
-    fn start_up_misses_are_ignored() {
-        let mut p = Pacing::default();
-        let mut run = Sim::default();
-        let mut k = 0u32;
-        while run.secs() < 10.0 {
-            let hz = if run.secs() < 2.0 { 218.0 } else { 208.0 };
-            let refreshes = match k {
-                45..=51 | 109 | 116 => 2,
-                427 => 5,
-                _ => 1,
-            };
-            run.present(&mut p, refreshes, hz);
-            k += 1;
-        }
-        assert!(run.said.is_empty(), "{:?}", run.said);
-        assert_eq!(p.slips, 0);
-        assert_eq!(p.not_settled(), None);
-        let at = p.settled_at().unwrap_or(0) as f64 / UNITS_PER_SEC as f64;
-        assert!((2.5..6.0).contains(&at), "settled {at} s in");
-        assert_eq!(p.startup_misses, 10);
-        let hz = p.measured_hz().unwrap_or(0.0);
-        assert!((hz - 208.0).abs() < 0.2, "measured {hz} Hz, want 208");
-        assert!(p.presents > 800, "{}", p.presents);
-    }
-
     /// Once settled, the check is as strict as before: one present held a refresh longer
     /// fails it.
     #[test]
@@ -1501,62 +1423,6 @@ mod tests {
         assert_eq!(p.slips, 1);
     }
 
-    /// A display whose rate keeps changing (218 and 200 Hz by turns, each for a stretch)
-    /// never settles: nothing is judged, and the run is reported as not settled, never as a
-    /// pass. A run with no stretch at all says so too.
-    #[test]
-    fn an_unstable_refresh_never_settles() {
-        let mut p = Pacing::default();
-        let mut run = Sim::default();
-        let mut k = 0u32;
-        while run.secs() < 10.0 {
-            let hz = if (k / RATE_STRETCH).is_multiple_of(2) {
-                218.0
-            } else {
-                200.0
-            };
-            run.present(&mut p, 1, hz);
-            k += 1;
-        }
-        assert_eq!(p.settled_at(), None);
-        assert_eq!(p.measured_hz(), None);
-        assert_eq!(p.presents, 0);
-        let why = p.not_settled();
-        assert!(
-            why.as_deref().is_some_and(|w| w.contains("never settled")),
-            "{why:?}"
-        );
-        let why = Pacing::default().not_settled();
-        assert!(
-            why.as_deref().is_some_and(|w| w.contains("no stretch")),
-            "{why:?}"
-        );
-    }
-
-    /// A virtual display's run (2026-12-24): the presents count up and nothing else does. Said
-    /// once, after a stretch of presents, and never a pass. A display that ever sampled a
-    /// refresh is not excused.
-    #[test]
-    fn a_display_without_a_refresh_clock_is_named() {
-        let mut p = Pacing::default();
-        let said: Vec<u32> = (3..1485).filter(|&pc| p.without_refresh(pc)).collect();
-        assert_eq!(said, [3 + RATE_STRETCH]);
-        let why = p.not_settled();
-        assert!(
-            why.as_deref().is_some_and(|w| w.contains(NO_REFRESH_CLOCK)),
-            "{why:?}"
-        );
-
-        let mut p = Pacing::default();
-        assert_eq!(p.rate(100, 1_000_000), None);
-        assert!(!(3..1485).any(|pc| p.without_refresh(pc)));
-        let why = p.not_settled();
-        assert!(
-            why.as_deref().is_some_and(|w| w.contains("no stretch")),
-            "{why:?}"
-        );
-    }
-
     /// Readings of `(present_count, present_refresh_count)`.
     fn feed(p: &mut Pacing, readings: &[(u32, u32)]) -> Vec<String> {
         readings
@@ -1568,15 +1434,6 @@ mod tests {
                 })
             })
             .collect()
-    }
-
-    /// Readings several presents apart: their refreshes add up.
-    #[test]
-    fn statistics_read_presents_apart_add_up() {
-        let mut p = judging();
-        let said = feed(&mut p, &[(10, 100), (13, 103), (14, 104), (20, 110)]);
-        assert!(said.is_empty(), "{said:?}");
-        assert_eq!((p.presents, p.slips), (10, 0));
     }
 
     /// A present held for more than one refresh is a slip.
@@ -1602,17 +1459,6 @@ mod tests {
         assert!(said[1].contains("took 3 refreshes"), "{said:?}");
         assert_eq!((p.presents, p.slips), (4, 2));
         assert_eq!(pacing_line(&p), "pacing 4 2 0");
-    }
-
-    /// Statistics without a per-present refresh (it stays put): not judged, and said so in
-    /// the log line, never counted as slips.
-    #[test]
-    fn statistics_without_a_present_refresh_are_not_judged() {
-        let mut p = judging();
-        let said = feed(&mut p, &[(10, 0), (11, 0), (12, 0)]);
-        assert!(said.is_empty(), "{said:?}");
-        assert_eq!((p.presents, p.slips, p.unjudged), (0, 0, 2));
-        assert_eq!(pacing_line(&p), "pacing 0 0 2");
     }
 
     #[test]

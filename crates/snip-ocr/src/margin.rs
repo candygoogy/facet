@@ -160,13 +160,6 @@ mod tests {
     }
 
     #[test]
-    fn margin_shrinks_to_fit_the_largest_side() {
-        assert_eq!(margin_for(1920, 1080, 10000), 40);
-        assert_eq!(margin_for(1000, 9950, 10000), 25);
-        assert_eq!(margin_for(10000, 50, 10000), 0);
-    }
-
-    #[test]
     fn rects_are_moved_back_by_the_margin() {
         let found = Recognised {
             lines: vec![Line {

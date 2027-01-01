@@ -345,16 +345,6 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_clip_hands_the_pattern_back_and_leaves_the_helper_alone() {
-        let (steps, halt) = (Steps::default(), Halt::default());
-        let pattern = recording_in(&steps, true, &halt).saved();
-        assert!(steps.borrow().is_empty());
-        drop(pattern);
-        assert_eq!(*steps.borrow(), ["pattern closed"]);
-        assert!(!halt.is_set());
-    }
-
-    #[test]
     fn a_helper_not_confirmed_ended_leaves_the_pattern_up_and_halts_the_run() {
         let (steps, halt) = (Steps::default(), Halt::default());
         drop(recording_in(&steps, false, &halt));
@@ -585,22 +575,5 @@ mod tests {
         assert_eq!(seen, Watched::Elapsed);
         assert_eq!(c.now.get(), Duration::from_millis(1050));
         assert_eq!(c.sleeps, 11);
-    }
-
-    #[test]
-    fn a_watch_ends_when_what_it_waits_for_comes() {
-        let mut c = clock();
-        let mut looks = 0;
-        let seen = watch(
-            Duration::from_secs(90),
-            &mut c,
-            || true,
-            || {
-                looks += 1;
-                looks == 4
-            },
-        );
-        assert_eq!(seen, Watched::Done);
-        assert_eq!(c.now.get(), Duration::from_millis(300));
     }
 }

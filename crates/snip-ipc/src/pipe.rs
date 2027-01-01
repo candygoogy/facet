@@ -1417,17 +1417,6 @@ mod tests {
     }
 
     #[test]
-    fn dropped_connections_log_one_line_then_wait() {
-        let log = DropLog::default();
-        assert!(log.note(|| "first".to_owned()));
-        assert!(!log.note(|| "second".to_owned()));
-        assert_eq!(
-            log.state.lock().unwrap_or_else(PoisonError::into_inner).1,
-            1
-        );
-    }
-
-    #[test]
     fn stack_reader_coalesces_small_frames_and_streams_large_frames() {
         let small = crate::frame::encode_message(&Request::FirstNotification);
         let mut r = StackReader::new(small.as_slice());

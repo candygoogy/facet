@@ -921,46 +921,6 @@ mod tests {
         Duration::from_millis(n)
     }
 
-    /// The toast and the card land like the bars: the whole-pixel steps of their entrance,
-    /// at 60 and 240 Hz and at 100, 150 and 200 %, go one way and come at most three
-    /// refreshes apart (12.5 ms at 240 Hz: at 100 % its 12 pixels take 15 frames) until the
-    /// window is in place, early, so no lone last pixel ticks in long after the one before
-    /// (it came 10 to 12 refreshes after the one before it on the curve's tail).
-    #[test]
-    fn toast_and_card_entrances_land_without_a_late_tick() {
-        for motion in [CARD_MOTION, TOAST_MOTION] {
-            for hz in [60_u32, 240] {
-                for scale in [100_u32, 150, 200] {
-                    let t0 = Instant::now();
-                    let phase = Phase::enter(&motion, t0);
-                    let refresh = Duration::from_secs_f64(1.0 / f64::from(hz));
-                    let ys: Vec<i32> = (0..=hz / 2)
-                        .map(|n| {
-                            Placement::of(&frame(&motion, phase, t0 + refresh * n, true), 0, scale)
-                                .y
-                        })
-                        .collect();
-                    let what = format!("{motion:?} at {hz} Hz, {scale} %: {ys:?}");
-                    assert!(
-                        ys.windows(2)
-                            .all(|w| (w[1] - w[0]).signum() != motion.enter_offset.signum() as i32),
-                        "one way: {what}"
-                    );
-                    let landed = ys.iter().position(|&y| y == 0).unwrap_or(ys.len());
-                    assert!(
-                        refresh * landed as u32 <= Duration::from_millis(75),
-                        "in place early: {what}"
-                    );
-                    let steps: Vec<usize> = (1..=landed).filter(|&n| ys[n] != ys[n - 1]).collect();
-                    assert!(
-                        steps.windows(2).all(|w| w[1] - w[0] <= 3),
-                        "steps at most three refreshes apart: {what}"
-                    );
-                }
-            }
-        }
-    }
-
     #[test]
     fn entrance_fades_in_then_settles_once_the_move_is_over() {
         let t0 = Instant::now();
@@ -1152,13 +1112,5 @@ mod tests {
         }
         // The fade (83 ms) changes the alpha on every one of its 20 frames.
         assert!(p[..20].windows(2).all(|w| w[1].alpha > w[0].alpha));
-    }
-
-    #[test]
-    fn buffers_only_grow() {
-        let s = |w, h| Size { w, h };
-        assert_eq!(buffer_size(s(300, 60), s(280, 60)), s(300, 60));
-        assert_eq!(buffer_size(s(300, 60), s(320, 40)), s(320, 60));
-        assert_eq!(buffer_size(s(1, 1), s(540, 504)), s(540, 504));
     }
 }

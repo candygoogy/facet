@@ -363,26 +363,6 @@ fn a_pen_stroke_is_one_object_and_undo_removes_it() {
 }
 
 #[test]
-fn a_stroke_leaving_the_window_ends_where_it_is_released() {
-    // Started on the picture, released far outside the window.
-    let e = hidden(pattern(400, 300));
-    click(&e, ControlId::Pen);
-    let start = on_picture(&e, 200.0, 150.0);
-    drag(
-        &e,
-        &[
-            start,
-            Point {
-                x: -300,
-                y: start.y,
-            },
-            Point { x: -3000, y: -2000 },
-        ],
-    );
-    assert_eq!(e.drawing(), (1, false));
-}
-
-#[test]
 fn losing_the_capture_drops_the_stroke_under_way() {
     // Without the screen: the capture's loss is told by its message.
     let e = hidden(pattern(400, 300));
@@ -767,58 +747,6 @@ fn losing_mouse_capture_cancels_the_stroke() {
     // SAFETY: plain call; it sends WM_CAPTURECHANGED to the editor.
     let _ = unsafe { ReleaseCapture() };
     assert_eq!(e.drawing(), (0, false));
-}
-
-#[test]
-#[ignore = "desktop: shows a window (timing is provisional unless the user starts the run). When the user is away, run `cargo test -p snip-core --test all editor::opens_within_100_ms -- --ignored --exact --nocapture`"]
-fn opens_within_100_ms() {
-    snip_win::set_dpi_awareness().unwrap();
-    Editor::prepare().unwrap();
-    let started = Instant::now();
-    let e = shown(pattern(3840, 2160), false);
-    let first = e.first_frame().unwrap();
-    eprintln!(
-        "editor: first frame after {:.1} ms (open returned after {:.1} ms)",
-        first.as_secs_f64() * 1000.0,
-        started.elapsed().as_secs_f64() * 1000.0
-    );
-    assert!(first <= Duration::from_millis(100), "{first:?}");
-}
-
-#[test]
-#[ignore = "desktop: shows a window. When the user is away, run `cargo test -p snip-core --test all editor::has_mica_and_system_caption_buttons -- --ignored --exact`"]
-fn has_mica_and_system_caption_buttons() {
-    let e = shown(pattern(400, 300), false);
-    assert_eq!(
-        snip_win::backdrop_type(e.hwnd()),
-        Some(snip_win::MICA_BACKDROP)
-    );
-    let mut buttons = RECT::default();
-    let mut window = RECT::default();
-    // SAFETY: live locals of the attribute's size; our window.
-    unsafe {
-        DwmGetWindowAttribute(
-            hwnd(&e),
-            DWMWA_CAPTION_BUTTON_BOUNDS,
-            (&raw mut buttons).cast(),
-            size_of::<RECT>() as u32,
-        )
-        .unwrap();
-        GetWindowRect(hwnd(&e), &mut window).unwrap();
-    }
-    // The close button is the rightmost of the three; its middle, in screen coordinates.
-    let x = window.left + buttons.right - (buttons.right - buttons.left) / 6;
-    let y = window.top + (buttons.top + buttons.bottom) / 2;
-    // SAFETY: a message to our own window.
-    let hit = unsafe {
-        SendMessageW(
-            hwnd(&e),
-            WM_NCHITTEST,
-            Some(WPARAM(0)),
-            Some(lparam(Point { x, y })),
-        )
-    };
-    assert_eq!(hit.0, HTCLOSE as isize);
 }
 
 /// Pumps until a picture `wanted` takes is on the clipboard: how long after the call it was

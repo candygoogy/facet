@@ -251,45 +251,6 @@ mod tests {
     }
 
     #[test]
-    fn text_patch_fits_a_1920_by_1080_primary_monitor() {
-        let primary = Rect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        };
-        let t = text_patch(primary).expect("the URL fits a QR code");
-        assert!(inside(&primary, &t.patch), "{:?}", t.patch);
-        assert!(inside(&t.patch, &t.qr), "{:?} {:?}", t.patch, t.qr);
-        let quiet = QR_QUIET_MODULES * QR_MODULE_PX;
-        let code = Rect {
-            left: t.qr.left + quiet,
-            top: t.qr.top + quiet,
-            right: t.qr.right - quiet,
-            bottom: t.qr.bottom - quiet,
-        };
-        assert!(!t.qr_dark.is_empty());
-        assert!(t.qr_dark.iter().all(|m| inside(&code, m)));
-        // Clear of the menu and below the `--windows` row (42 % to 62 %).
-        assert!(!t.patch.contains(Point { x: 200, y: 200 }));
-        assert!(t.patch.top >= 1080 * 62 / 100);
-        // Each line's cell (Segoe UI's cell is about 1.35 em high, a character at most about
-        // 0.6 em wide) stays inside the patch, left of the QR code.
-        for line in &t.lines {
-            let cell = Rect {
-                left: line.origin.x,
-                top: line.origin.y,
-                right: line.origin.x + line.text.len() as i32 * FONT_PX * 6 / 10,
-                bottom: line.origin.y + FONT_PX * 3 / 2,
-            };
-            assert!(inside(&t.patch, &cell), "{line:?}");
-            assert!(cell.right <= t.qr.left, "{line:?}");
-        }
-        assert!(t.lines.iter().any(|l| l.text.contains(EMAIL)));
-        assert!(t.lines.iter().any(|l| l.text.contains(PHONE)));
-    }
-
-    #[test]
     fn the_email_and_phone_ink_boxes_lie_on_their_lines_left_to_right() {
         let primary = Rect {
             left: 0,

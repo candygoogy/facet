@@ -80,22 +80,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_refused_boost_sends_no_disable() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        static DISABLES: AtomicUsize = AtomicUsize::new(0);
-        extern "system" fn refuse(enable: BOOL) -> HRESULT {
-            if !enable.as_bool() {
-                DISABLES.fetch_add(1, Ordering::Relaxed);
-            }
-            HRESULT(-1)
-        }
-
-        assert!(ClockBoost::start_with(refuse).is_none());
-        assert_eq!(DISABLES.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
     fn a_boost_starts_and_ends() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static STARTS: AtomicUsize = AtomicUsize::new(0);

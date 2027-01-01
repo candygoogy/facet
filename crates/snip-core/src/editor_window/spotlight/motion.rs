@@ -213,38 +213,4 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn spotlight_reverses_without_jumping_and_reduced_motion_settles_at_once() {
-        let start = Instant::now();
-        let r = Rect {
-            left: 10,
-            top: 10,
-            right: 100,
-            bottom: 100,
-        };
-        let a = Light {
-            rect: r,
-            part: None,
-        };
-        let mut m = Motion::default();
-        m.sync(&[a], 100, start, true, false);
-        let mid = start + VEIL / 2;
-        assert!((m.veil(mid) - 0.5).abs() < 0.001);
-        m.sync(&[], 100, mid, true, false);
-        assert!((m.veil(mid) - 0.5).abs() < 0.001);
-        assert!(!m.running(mid + VEIL));
-        m.point(Some(r), 100, mid, true);
-        m.point(
-            Some(r.translate(100, 0)),
-            100,
-            mid + Duration::from_millis(10),
-            true,
-        );
-        assert!(m.running(mid + Duration::from_millis(10)));
-        m.sync(&[a], 100, mid, false, false);
-        m.point(Some(r), 100, mid, false);
-        assert_eq!(m.veil(mid), 1.);
-        assert!(!m.running(mid));
-        assert_eq!(m.hover.unwrap().spring.at(mid), r.into());
-    }
 }

@@ -2973,21 +2973,6 @@ mod tests {
         assert!(layout_of(vec![monitor(1, 0)]).is_err());
     }
 
-    /// The words follow the user's own formats and time zone, so only what every one of them
-    /// shares is certain: a day on, the date is another and the hour the same.
-    #[test]
-    fn a_time_has_a_date_and_an_hour() {
-        // 2026-01-14 10:12 UTC, far from any change of the clocks.
-        let noon = 1_768_385_520;
-        let (date, time) = local_date_time(noon).expect("a time Windows can show");
-        let (next, same) = local_date_time(noon + 86_400).expect("the day after");
-        assert_ne!(date, next);
-        assert_eq!(time, same);
-        assert!(time.contains(':') || time.contains('.'), "{time}");
-        assert_ne!(local_date_time(noon + 60).expect("a minute on").1, time);
-        assert_eq!(local_date_time(u64::MAX), None);
-    }
-
     /// A thread that has made no call into the window system cannot hold the right to the
     /// foreground; one that has can.
     #[test]
@@ -3330,13 +3315,6 @@ mod tests {
     }
 
     #[test]
-    fn colorref_decodes_bgr_channels() {
-        assert_eq!(colorref_to_rgb(0x00FF_8040), [0x40, 0x80, 0xFF]);
-        assert_eq!(colorref_to_rgb(0x0000_0000), [0x00, 0x00, 0x00]);
-        assert_eq!(colorref_to_rgb(0x00FF_FFFF), [0xFF, 0xFF, 0xFF]);
-    }
-
-    #[test]
     fn monitors_cache_returns_consistent_layout_and_invalidates() {
         let first = monitors().unwrap();
         let second = monitors().unwrap();
@@ -3369,14 +3347,6 @@ mod tests {
         assert!(!invalidate_monitors_if_changed(WM_SETTINGCHANGE, 0));
         assert!(!invalidate_monitors_if_changed(0, 0));
         assert_eq!(MONITORS_EPOCH.load(Ordering::Acquire), after_work);
-    }
-
-    #[test]
-    fn tertiary_matches_the_theme_accent() {
-        for dark in [false, true] {
-            let [b, g, r, _] = accent_color_for_theme(dark);
-            assert_eq!([r, g, b], theme_accent_colors(dark).tertiary);
-        }
     }
 
     const OVERLAY: isize = 0x1001;

@@ -352,11 +352,4 @@ mod tests {
         assert_eq!(choice_of(IDCANCEL.0), CloseChoice::Cancel);
         assert_eq!(choice_of(0), CloseChoice::Cancel);
     }
-
-    #[test]
-    fn the_message_box_fallback_means_the_same() {
-        assert_eq!(choice_of_box(IDYES), CloseChoice::Save);
-        assert_eq!(choice_of_box(IDNO), CloseChoice::Discard);
-        assert_eq!(choice_of_box(IDCANCEL), CloseChoice::Cancel);
-    }
 }

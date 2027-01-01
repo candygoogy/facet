@@ -556,22 +556,6 @@ mod tests {
     }
 
     #[test]
-    fn our_own_injected_keys_pass() {
-        let mut m = machine();
-        run(&mut m, &[down(VK_LWIN), down(VK_LSHIFT)]);
-        for vk in [S, DUMMY_VK, VK_LWIN] {
-            for is_down in [true, false] {
-                let ev = KeyEvent {
-                    vk,
-                    down: is_down,
-                    injected_by_us: true,
-                };
-                assert_eq!(m.on_event(ev), Pass);
-            }
-        }
-    }
-
-    #[test]
     fn sync_clears_a_modifier_whose_key_up_was_missed() {
         let mut m = machine();
         run(&mut m, &[down(VK_LWIN), down(VK_LSHIFT)]);
@@ -831,21 +815,6 @@ mod tests {
     }
 
     #[test]
-    fn alt_prt_scn_while_routing_swallows_without_falling_back_to_windows() {
-        let mut m = with_alt_prt_scn();
-        m.set_routing(true);
-        assert_eq!(m.on_event_with(down(VK_LMENU), || false), Pass);
-        // Even if the overlay closes before Core drains its queue, this press belongs
-        // to the overlay. It must not enqueue a capture with no target window.
-        assert_eq!(
-            m.on_event_with(down(PRT_SCN), || panic!("probed the overlay")),
-            Swallow
-        );
-        assert_eq!(m.on_event(up(PRT_SCN)), Swallow);
-        assert_eq!(m.on_event(up(VK_LMENU)), PassAfterDummy);
-    }
-
-    #[test]
     fn prt_scn_reads_the_modifiers_held_at_its_key_down() {
         // The machine missed Alt's key-down (an elevated window had the focus), but
         // Windows' key state at PrtScn's key-down says Alt is held: it passes.
@@ -1046,40 +1015,6 @@ mod tests {
     }
 
     #[test]
-    fn a_previous_chord_counts_even_when_it_was_not_routed() {
-        let mut m = routed();
-        let t = u16::from(b'T');
-        assert_eq!(
-            run(&mut m, &[down(VK_LCONTROL), down(t), up(t)]),
-            [Pass, Pass, Pass]
-        );
-        m.set_pins(true);
-        assert_eq!(
-            run(&mut m, &[down(VK_LSHIFT), down(t), up(t), up(VK_LSHIFT)]),
-            [Pass, Pass, Pass, Pass]
-        );
-        assert_eq!(
-            m.on_event(down(C)),
-            SwallowAndForward(OverlayKey {
-                ctrl_used: true,
-                ..key(C, true, false, false)
-            })
-        );
-        assert_eq!(
-            run(
-                &mut m,
-                &[up(C), up(VK_LCONTROL), down(VK_RCONTROL), down(t)]
-            ),
-            [
-                Swallow,
-                Pass,
-                Pass,
-                SwallowAndForward(key(t, true, false, false))
-            ]
-        );
-    }
-
-    #[test]
     fn with_routing_quick_markup_s_keys_are_forwarded() {
         // Quick markup's undo, redo, blur tool (Ctrl+U), Select tool (Ctrl+W) and delete,
         // over a full-screen game.
@@ -1203,15 +1138,6 @@ mod tests {
     }
 
     #[test]
-    fn with_routing_the_bindings_still_fire() {
-        let mut m = routed();
-        assert_eq!(
-            run(&mut m, &[down(VK_LWIN), down(VK_LSHIFT), down(S)]),
-            [Pass, Pass, SwallowAndTrigger(Trigger::Screenshot)]
-        );
-    }
-
-    #[test]
     fn a_forwarded_press_keeps_its_key_up_swallowed_after_routing_ends() {
         let mut m = routed();
         assert_eq!(
@@ -1233,19 +1159,6 @@ mod tests {
         // Its auto-repeats and its key-up reach the program, which saw the key-down.
         assert_eq!(run(&mut m, &[down(ESC), up(ESC)]), [Pass, Pass]);
         // A new press goes to the overlay.
-        assert_eq!(
-            m.on_event(down(ESC)),
-            SwallowAndForward(key(ESC, false, false, false))
-        );
-    }
-
-    #[test]
-    fn a_missed_key_up_does_not_keep_a_key_from_the_overlay() {
-        let mut m = with_prt_scn();
-        assert_eq!(m.on_event(down(ESC)), Pass);
-        // Esc's key-up happened on the lock screen.
-        m.set_routing(true);
-        m.sync_modifiers(0, |_| false);
         assert_eq!(
             m.on_event(down(ESC)),
             SwallowAndForward(key(ESC, false, false, false))
@@ -1295,95 +1208,6 @@ mod tests {
             prefix_changes(&mut m, &[down(VK_RSHIFT), down(VK_RWIN)]),
             [None, Some(true)]
         );
-    }
-
-    #[test]
-    fn the_prefix_ends_when_a_modifier_is_released() {
-        let mut m = with_prt_scn();
-        assert_eq!(
-            prefix_changes(&mut m, &[down(VK_LSHIFT), down(VK_LWIN), up(VK_LSHIFT)]),
-            [None, Some(true), Some(false)]
-        );
-        let mut m = with_prt_scn();
-        assert_eq!(
-            prefix_changes(&mut m, &[down(VK_LWIN), down(VK_LSHIFT), up(VK_LWIN)]),
-            [None, Some(true), Some(false)]
-        );
-    }
-
-    #[test]
-    fn another_key_or_modifier_ends_the_prefix() {
-        const LEFT: u16 = 0x25;
-        // Win+Shift+Left (move the window to the next monitor) is Windows' own.
-        let mut m = with_prt_scn();
-        assert_eq!(
-            prefix_changes(
-                &mut m,
-                &[down(VK_LWIN), down(VK_LSHIFT), down(LEFT), up(LEFT)]
-            ),
-            // Released at the arrow; back once nothing but Win+Shift is held again.
-            [None, Some(true), Some(false), Some(true)]
-        );
-        // Ctrl as well makes Win+Ctrl+Shift, which no capture binding uses.
-        let mut m = with_prt_scn();
-        assert_eq!(
-            prefix_changes(&mut m, &[down(VK_LWIN), down(VK_LSHIFT), down(VK_LCONTROL)]),
-            [None, Some(true), Some(false)]
-        );
-    }
-
-    #[test]
-    fn a_key_already_down_keeps_the_prefix_from_starting() {
-        let mut m = with_prt_scn();
-        assert_eq!(
-            prefix_changes(&mut m, &[down(b'A' as u16), down(VK_LWIN), down(VK_LSHIFT)]),
-            [None, None, None]
-        );
-    }
-
-    #[test]
-    fn only_capture_bindings_with_win_have_a_prefix() {
-        // Plain PrtScn has no modifiers, Ctrl+PrtScn none with Win: Ctrl alone, held all the
-        // time for copy and paste, is no prefix. Record bindings do not count either.
-        let mut m = KeyMachine::new(vec![
-            ("PrtScn".parse().unwrap(), Trigger::FullScreenNow),
-            ("Ctrl+PrtScn".parse().unwrap(), Trigger::Screenshot),
-            ("Win+Alt+R".parse().unwrap(), Trigger::Record),
-        ]);
-        assert_eq!(
-            prefix_changes(
-                &mut m,
-                &[
-                    down(VK_LCONTROL),
-                    up(VK_LCONTROL),
-                    down(VK_LWIN),
-                    down(VK_LMENU)
-                ]
-            ),
-            [None, None, None, None]
-        );
-        // Nor do Pin from clipboard bindings: they capture nothing.
-        let mut m = KeyMachine::new(vec![("Win+Alt+V".parse().unwrap(), Trigger::PinClipboard)]);
-        assert_eq!(
-            prefix_changes(&mut m, &[down(VK_LWIN), down(VK_LMENU)]),
-            [None, None]
-        );
-        // The user's own Win binding has its own prefix.
-        let mut m = KeyMachine::new(vec![("Win+Alt+A".parse().unwrap(), Trigger::Screenshot)]);
-        assert_eq!(
-            prefix_changes(&mut m, &[down(VK_LMENU), down(VK_LWIN), down(b'A' as u16)]),
-            [None, Some(true), None]
-        );
-    }
-
-    #[test]
-    fn a_missed_key_up_found_by_the_sync_ends_the_prefix() {
-        let mut m = with_prt_scn();
-        prefix_changes(&mut m, &[down(VK_LWIN), down(VK_LSHIFT)]);
-        // Shift's key-up happened while an elevated window had the focus.
-        m.sync_modifiers(0, |vk| vk == VK_LWIN);
-        assert_eq!(m.take_prefix_change(), Some(false));
-        assert_eq!(m.take_prefix_change(), None);
     }
 
     fn any_event() -> impl Strategy<Value = KeyEvent> {

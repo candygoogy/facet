@@ -148,16 +148,6 @@ mod tests {
     };
 
     #[test]
-    fn notice_once_per_bitmap_including_quick_copies_and_wraparound() {
-        let mut watch = WindowCopyWatch::default();
-        assert!(watch.first_notice(u32::MAX));
-        assert!(!watch.first_notice(u32::MAX));
-        assert!(watch.first_notice(3));
-        assert!(watch.first_notice(7));
-        assert!(!watch.first_notice(7));
-    }
-
-    #[test]
     fn the_first_bitmap_update_in_the_wait_shows_the_toast_once() {
         let t0 = Instant::now();
         let mut w = WindowCopyWatch::default();

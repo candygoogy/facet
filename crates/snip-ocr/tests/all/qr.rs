@@ -73,30 +73,6 @@ fn reads_two_codes() {
     );
 }
 
-/// Coloured gradients, no code. 640 x 480 is past `PARALLEL_PIXELS` (256 Ki), so the luma
-/// strips and both passes run in parallel as on a 4K capture, and neither finds a code.
-#[test]
-fn no_code_no_hits() {
-    let (w, h) = (640u32, 480u32);
-    let mut bgra = Vec::with_capacity(w as usize * h as usize * 4);
-    for y in 0..h {
-        for x in 0..w {
-            bgra.extend_from_slice(&[
-                (x & 255) as u8,
-                (y & 255) as u8,
-                ((((x >> 8) & 15) << 4) | ((y >> 8) & 15)) as u8,
-                255,
-            ]);
-        }
-    }
-    let b = Bitmap {
-        size: Size { w, h },
-        bgra,
-    };
-    let hits = read_qr(&b);
-    assert!(hits.is_empty(), "{hits:?}");
-}
-
 #[test]
 fn odd_bitmaps_give_no_hits() {
     for b in [

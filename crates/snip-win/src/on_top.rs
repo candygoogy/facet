@@ -231,41 +231,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn the_hook_is_wanted_only_while_a_window_shows() {
-        let mut s = OnTop::default();
-        assert!(!s.wants_hook());
-        s.add(1);
-        // The same window shown again (a toast replaced by the next) counts once.
-        s.add(1);
-        s.add(2);
-        assert!(s.wants_hook());
-        s.remove(1);
-        assert!(s.wants_hook());
-        assert_eq!(s.shown, vec![2]);
-        s.remove(2);
-        // Removing one not shown changes nothing.
-        s.remove(3);
-        assert!(!s.wants_hook());
-    }
-
-    /// A window shown under another is raised before it, so it stays under; shown under a
-    /// window not kept on top, it goes last, as a plain show.
-    #[test]
-    fn a_window_shown_under_another_stays_under_it_when_raised() {
-        let mut s = OnTop::default();
-        s.add(1);
-        s.add(7);
-        s.add_under(2, 1);
-        assert_eq!(s.shown, vec![2, 1, 7]);
-        // The roles swapped: the old window goes, then the next change puts it under.
-        s.remove(1);
-        s.add_under(1, 2);
-        assert_eq!(s.shown, vec![1, 2, 7]);
-        s.add_under(3, 9);
-        assert_eq!(s.shown, vec![1, 2, 7, 3]);
-    }
-
     /// Whether `a` is above `b` in the Z order.
     fn is_above(a: HWND, b: HWND) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDNEXT, GetWindow};

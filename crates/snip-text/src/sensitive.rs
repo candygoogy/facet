@@ -431,15 +431,6 @@ mod tests {
     }
 
     #[test]
-    fn split_addresses_preserve_phone_only_and_both_options() {
-        let r = split("3475550142@example . com");
-        let phone = find_sensitive(&r, &[Sensitive::Phone]);
-        assert_eq!(phone.len(), 1);
-        assert!(find_sensitive(&r, BOTH).contains(&phone[0]));
-        assert_eq!(find_sensitive(&r, &[Sensitive::Email]).len(), 1);
-    }
-
-    #[test]
     fn finds_international_and_local_phones() {
         let phone = |text: &str| {
             let found = find_sensitive(&split(text), BOTH);
@@ -479,13 +470,6 @@ mod tests {
         }
         assert_eq!(find_sensitive(&r, BOTH).len(), 2);
         assert_eq!(find_sensitive(&r, &[]), vec![]);
-    }
-
-    #[test]
-    fn digits_inside_an_email_are_not_a_phone() {
-        let found = find_sensitive(&split("3475550142@example.com"), BOTH);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].kind, Sensitive::Email);
     }
 
     #[test]

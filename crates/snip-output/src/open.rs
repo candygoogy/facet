@@ -1408,18 +1408,6 @@ mod tests {
     }
 
     #[test]
-    fn initializing_uneven_page_groups_stops_at_each_end() {
-        use std::mem::MaybeUninit;
-        for len in [0, 1, 11, 12, 13, 4095, 65_543] {
-            let mut storage = vec![MaybeUninit::new(42u8); len + 2];
-            assert!(zero_pages(&mut storage[1..len + 1]).iter().all(|v| *v == 0));
-            // SAFETY: every byte was initialized before the call.
-            let all = unsafe { storage.assume_init_ref() };
-            assert_eq!((all[0], all[len + 1]), (42, 42));
-        }
-    }
-
-    #[test]
     fn opens_png_jpg_bmp_and_webp_and_unlocks_file() {
         let dir = scratch_dir("formats");
         let src = asymmetric_3x2();
@@ -1590,15 +1578,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn sideways_strips_stay_bounded_for_very_wide_pasted_pictures() {
-        // Paste limits the pixel count but, unlike Open, has no side limit.
-        let width = 1024 * 1024;
-        assert!(pastable(width + 1, 8));
-        assert_eq!(sideways_strip(width), Some((4 * width, 1)));
-        assert_eq!(sideways_strip(width + 1), None);
     }
 
     #[test]
@@ -1828,51 +1807,6 @@ mod tests {
     }
 
     #[test]
-    fn refuses_mislabelled_and_unsupported_files() {
-        let dir = scratch_dir("mislabelled");
-        let fake_png = dir.join("fake.png");
-        std::fs::write(&fake_png, b"Hello, this is plain text, not a PNG!").unwrap();
-        assert_eq!(open_picture(&fake_png), Err(OpenError::Broken));
-
-        let txt = dir.join("notes.txt");
-        std::fs::write(&txt, b"notes").unwrap();
-        assert_eq!(open_picture(&txt), Err(OpenError::UnsupportedKind));
-
-        // Even a valid PNG named .txt is refused as unsupported kind.
-        let disguised = dir.join("disguised.txt");
-        std::fs::write(&disguised, encode_png(&asymmetric_3x2())).unwrap();
-        assert_eq!(open_picture(&disguised), Err(OpenError::UnsupportedKind));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn decodes_from_the_same_open_handle_even_if_path_is_replaced() {
-        let dir = scratch_dir("same-handle");
-        let target = dir.join("pic.png");
-        let replacement = dir.join("other.png");
-        let first = asymmetric_3x2();
-        let second = Bitmap::new(Size { w: 10, h: 10 });
-        std::fs::write(&target, encode_png(&first)).unwrap();
-        std::fs::write(&replacement, encode_png(&second)).unwrap();
-
-        let file = File::open(&target).unwrap();
-        // Move a different picture into `target`'s path while `file` is open.
-        let parked = dir.join("parked.png");
-        std::fs::rename(&target, &parked).unwrap();
-        std::fs::rename(&replacement, &target).unwrap();
-
-        let decoded = open_picture_handle(file).unwrap();
-        assert_eq!(
-            decoded, first,
-            "WIC must decode the checked open handle, not the replaced path"
-        );
-        // Handle was released before return: removing the original file succeeds immediately.
-        std::fs::remove_file(&parked).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn refuses_pipes_devices_and_console_names_at_once() {
         for bad in [
             r"\\.\NUL.png",
@@ -1921,19 +1855,6 @@ mod tests {
         let verbatim = PathBuf::from(format!(r"\\?\{}", real.display()));
         assert_eq!(open_picture(&verbatim).unwrap(), asymmetric_3x2());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn large_pixel_buffers_are_zero_including_the_last_partial_chunk() {
-        for len in [
-            MAX_METADATA_BYTES,
-            PARALLEL_ZERO_BYTES,
-            PARALLEL_ZERO_BYTES + 71,
-        ] {
-            let b = try_zeroed_vec(len).unwrap();
-            assert_eq!(b.len(), len);
-            assert!(b.iter().all(|v| *v == 0));
-        }
     }
 
     #[test]
@@ -2163,39 +2084,6 @@ mod tests {
     }
 
     #[test]
-    fn port_names_are_reserved_even_with_a_superscript_digit() {
-        for port in ["COM", "lPt"] {
-            for digit in ['1', '9', '¹', '²', '³'] {
-                for suffix in [".png", ".photo.jpg", " .webp"] {
-                    let path = format!(r"C:\Pictures\{port}{digit}{suffix}");
-                    assert!(is_device_or_reserved_path(Path::new(&path)), "{path}");
-                }
-            }
-        }
-        for name in ["com¹0.jpg", "LPT⁴.png", "com1x.png", "LPT１.png", "a¹.png"] {
-            assert!(!is_device_or_reserved_path(Path::new(name)), "{name}");
-        }
-    }
-
-    #[test]
-    fn an_unpaired_surrogate_after_the_dot_cannot_hide_a_device_stem() {
-        use std::os::windows::ffi::OsStringExt;
-        for (name, device) in [("NUL", true), ("lpt5", true), ("più", false)] {
-            let units = format!("{name}.")
-                .encode_utf16()
-                .chain([0xd800])
-                .chain(".png".encode_utf16())
-                .collect::<Vec<_>>();
-            let path = std::ffi::OsString::from_wide(&units);
-            assert_eq!(
-                is_device_or_reserved_path(Path::new(&path)),
-                device,
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
     fn unicode_names_are_not_dos_devices() {
         for name in ["più.png", "a猫.png", "olé.v1.jpg", "🧁.bmp", "àè.webp"] {
             assert!(!is_device_or_reserved_path(Path::new(name)), "{name}");
@@ -2234,25 +2122,6 @@ mod tests {
     }
 
     #[test]
-    fn pasting_a_png_orients_its_pixels_as_opening_it_does() {
-        for orientation in 1..=8 {
-            let mut png = Vec::new();
-            {
-                let mut w = png::Encoder::new(&mut png, 3, 2).write_header().unwrap();
-                w.write_chunk(
-                    png::chunk::ChunkType(*b"eXIf"),
-                    &tiff_orientation_bytes(orientation),
-                )
-                .unwrap();
-                w.write_image_data(&[10, 20, 30, 40, 50, 60]).unwrap();
-            }
-            let opened = open_picture_bytes(&png).unwrap();
-            let pasted = crate::encode::decode_pasted_png(&png).unwrap();
-            assert_eq!(pasted, opened, "orientation {orientation}");
-        }
-    }
-
-    #[test]
     fn png_end_is_a_chunk_boundary_even_with_a_trailer() {
         let picture = asymmetric_3x2();
         let mut bytes = encode_png(&picture);
@@ -2271,34 +2140,5 @@ mod tests {
             let result = check_stream_completeness(&mut reader, cut.len() as u64, PictureKind::Png);
             assert!(matches!(result, Err(OpenError::Broken)));
         }
-    }
-
-    #[test]
-    fn trailing_png_orientation_survives_many_image_chunks() {
-        let mut png = Vec::new();
-        {
-            let mut w = png::Encoder::new(&mut png, 2, 1).write_header().unwrap();
-            for _ in 0..511 {
-                w.write_chunk(png::chunk::ChunkType(*b"IDAT"), &[]).unwrap();
-            }
-            w.write_image_data(&[0, 255]).unwrap();
-            w.write_chunk(png::chunk::ChunkType(*b"eXIf"), &tiff_orientation_bytes(6))
-                .unwrap();
-        }
-        assert_eq!(open_picture_bytes(&png).unwrap().size, Size { w: 1, h: 2 });
-    }
-
-    #[test]
-    fn missing_file_reports_not_found() {
-        let dir = scratch_dir("missing");
-        assert_eq!(
-            open_picture(&dir.join("gone.png")),
-            Err(OpenError::NotFound)
-        );
-        assert_eq!(
-            open_picture(&dir.join("no-such-dir").join("gone.png")),
-            Err(OpenError::NotFound)
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

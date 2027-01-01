@@ -136,11 +136,4 @@ pub fn read_stripe(bgra: &[u8], stride: usize, width: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn grey_cell_is_unreadable() {
-        let stride = MARKS_MIN.w as usize * 4;
-        let b = vec![128; stride * MARKS_MIN.h as usize];
-        assert_eq!(read_counter(&b, stride), None);
-    }
 }

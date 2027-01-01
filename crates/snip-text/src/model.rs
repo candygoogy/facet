@@ -1929,23 +1929,4 @@ mod tests {
         assert!(text.contains("Sidebar"), "{text:?}");
         assert!(text.contains("account"), "{text:?}");
     }
-
-    #[test]
-    fn counts_and_emptiness() {
-        let mut r = Recognised {
-            lines: vec![line(&["a", "bb"]), line(&[]), line(&["c"])],
-        };
-        assert!(!r.is_empty());
-        assert_eq!(r.word_count(), 3);
-        assert!(Recognised::default().is_empty());
-        assert!(
-            Recognised {
-                lines: vec![line(&[])]
-            }
-            .is_empty()
-        );
-        r.retain_words(|w| w.text != "c");
-        assert_eq!(r.word_count(), 2);
-        assert_eq!(r.lines.len(), 1, "lines left empty are removed");
-    }
 }

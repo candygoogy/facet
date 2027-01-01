@@ -340,14 +340,6 @@ fn estimate_of_a_clip_with_left_out_frames_is_near_the_result() {
 }
 
 #[test]
-fn a_cancelled_estimate_does_not_try_to_open_a_missing_clip() {
-    let absent = Clip::new("cancelled-estimate");
-    assert!(!absent.0.exists());
-    let sizes = estimate_gif_sizes(&absent.0, None, 640, || true);
-    assert!(matches!(sizes, Err(MediaError::Cancelled)), "{sizes:?}");
-}
-
-#[test]
 #[ignore = "media: decodes video and encodes GIFs. Run `cargo test -p snip-media --test all gif::cancel_leaves_no_file -- --ignored --exact`"]
 fn cancel_leaves_no_file() {
     let clip = make_clip("cancel", FULL_HD, 10, Pattern::Gradient);

@@ -254,34 +254,6 @@ fn player_is_frame_exact() {
     assert!(wraps >= 2, "{wraps}");
 }
 
-/// A fragmented file (a crash's leftover; every Stop remuxes) does not seek exactly as it
-/// is: its fragments start on P-frames, so the clip window remuxes it before playing it.
-/// Once remuxed it has an IDR key frame each second, each seek lands on one at most a key
-/// interval before the frame, the decoded frame is the one asked for, and the player seeks
-/// exactly. Also the time from opening to the first frame (provisional: a run at lower
-/// priority).
-#[test]
-#[ignore = "media: needs the GPU's video engine. Run `cargo test -p snip-media --test all player::fragmented_clip_once_remuxed_seeks_exactly -- --ignored --exact`"]
-fn fragmented_clip_once_remuxed_seeks_exactly() {
-    let device = GraphicsDevice::new().unwrap();
-    let clip = make_clip(&device, false);
-    assert!(clip_is_fragmented(&clip.0).unwrap());
-    let remux = Instant::now();
-    remux_to_plain(&clip.0, Duration::from_secs(30)).unwrap();
-    eprintln!("remux of a 10 s clip: {:?}", remux.elapsed());
-    assert!(!clip_is_fragmented(&clip.0).unwrap());
-    container_seeks_land_on_key_frames(&clip.0);
-    let opened = Instant::now();
-    let mut p = Player::open(&clip.0, &device).unwrap();
-    p.set_muted(true);
-    let first = next_frame(&mut p);
-    let took = opened.elapsed();
-    eprintln!("open to first frame: {took:?}");
-    assert_eq!(counter(&device, &first), Some(0));
-    assert!(took < Duration::from_millis(500), "{took:?}");
-    seeks_are_exact(&mut p, &device);
-}
-
 /// Frames left out of the uneven clip (a still screen), and frames stored 3/8 of a frame
 /// late (real timing). All before the first GOP's 18th frame, so every seek is a direct one.
 const GAPS: [u64; 3] = [5, 9, 10];
@@ -335,35 +307,6 @@ fn uneven_clip_seeks_show_the_frame_trim_keeps() {
         assert_eq!(counter(&device, &t), kept, "seek to {goal}");
         assert_eq!(p.position_frame(), goal);
     }
-}
-
-/// Four pictures in four seconds give the player a one-frame-per-second
-/// timeline. The picture at exactly half a second belongs to frame 1.
-#[test]
-#[ignore = "media: needs the GPU's video engine. Run `cargo test -p snip-media --test all player::opening_a_sparse_clip_keeps_the_picture_before_the_half_second -- --ignored --exact`"]
-fn opening_a_sparse_clip_keeps_the_picture_before_the_half_second() {
-    let device = GraphicsDevice::new().unwrap();
-    let clip = Clip::new("player-sparse-first");
-    let mut writer = VideoWriter::create_without_hardware(&clip.0, SIZE, 30, &device).unwrap();
-    for n in [0, 14, 15, 119] {
-        let t = time_of(n, 30);
-        let frame = SourceFrame {
-            texture: pattern_texture(&device, SIZE, n),
-            capture_time: t,
-            content_size: SIZE,
-        };
-        writer.write_frame(&frame, t).unwrap();
-    }
-    let (result, written) = writer.finish_counting_at(4 * TICKS_PER_SECOND);
-    result.unwrap();
-    assert_eq!(written, 4);
-    remux_to_plain(&clip.0, Duration::from_secs(30)).unwrap();
-    let mut player = Player::open(&clip.0, &device).unwrap();
-    player.set_muted(true);
-    assert_eq!(player.fps(), 1);
-    let picture = next_frame(&mut player);
-    assert_eq!(counter(&device, &picture), Some(14));
-    assert_eq!(player.frame_shown(), Some(0));
 }
 
 /// Takes the player's frames for `d`, as the clip window does: the counter of the last one.

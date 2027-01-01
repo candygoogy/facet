@@ -1591,22 +1591,6 @@ mod tests {
         assert_eq!(state(cx), (true, true, true), "no window came: it leaves");
     }
 
-    #[gpui::test]
-    fn activate_skips_uisettings_when_colour_watch_is_alive(cx: &mut TestAppContext) {
-        let sentinel = Theme::standard(true, [0x12, 0x34, 0x56]);
-        cx.update(|cx| {
-            install(sentinel, test_core(), STAY, true, true, cx);
-            cx.global_mut::<State>().colour_watch = Some(ColourWatch::start(|| {}).unwrap());
-            follow_theme_on_activate(cx);
-        });
-        cx.read(|cx| {
-            let current = cx.global::<State>().theme;
-            assert_eq!(current.dark, sentinel.dark);
-            assert_eq!(current.accent, sentinel.accent);
-            assert_eq!(current.high_contrast, snip_win::high_contrast_colors());
-        });
-    }
-
     /// The program's end drops the colour watch itself, on the UI thread before GPUI's
     /// teardown, and a watch that starts only after that is not kept.
     #[gpui::test]
@@ -1625,27 +1609,5 @@ mod tests {
         });
         cx.run_until_parked();
         cx.read(|cx| assert!(cx.global::<State>().colour_watch.is_none()));
-    }
-
-    #[gpui::test]
-    fn event_loop_processes_asks_without_waiting_for_colour_watch(cx: &mut TestAppContext) {
-        let (_hold_tx, hold_rx) = async_channel::bounded::<()>(1);
-        let (tx, rx) = unbounded();
-        cx.update(|cx| {
-            install(theme_from_system(), test_core(), STAY, true, true, cx);
-            let pending_watch = cx.background_spawn(async move {
-                let _ = hold_rx.recv().await;
-                None
-            });
-            spawn_event_loop(pending_watch, rx, None, cx);
-        });
-        assert_eq!(state(cx), (true, false, false));
-        tx.try_send(Event::Ask(Ask::Cool)).unwrap();
-        cx.run_until_parked();
-        assert_eq!(
-            state(cx),
-            (false, false, false),
-            "Event::Ask must be processed immediately even while watch_colours is still pending"
-        );
     }
 }

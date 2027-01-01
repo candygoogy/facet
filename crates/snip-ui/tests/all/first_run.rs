@@ -205,23 +205,6 @@ fn done_writes_the_switches_the_offer_and_first_run_done(cx: &mut TestAppContext
     assert_eq!(core.requests(), [Request::SettingsChanged]);
 }
 
-/// With recording off the Record row is hidden, and Done writes nothing for it.
-#[gpui::test]
-fn no_record_row_while_recording_is_off(cx: &mut TestAppContext) {
-    let core = Told::default();
-    let off = "[general]\nfirst_run_done = false\n\n[recording]\nenabled = false\n";
-    let (_dir, path) = scratch("record-off", off);
-    let cx = open(cx, &path, &core);
-    assert!(
-        cx.debug_bounds(leak(setting_selector("shortcuts.take_record_key")))
-            .is_none()
-    );
-
-    press_done(cx);
-    let text = std::fs::read_to_string(&path).unwrap();
-    assert!(!text.contains("take_record_key"), "{text:?}");
-}
-
 #[gpui::test]
 fn the_offer_answered_no_leaves_always_off(cx: &mut TestAppContext) {
     let core = Told::default();

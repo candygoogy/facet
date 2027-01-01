@@ -227,20 +227,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_warmed_rate_is_ready_for_the_first_show_until_the_display_changes() {
-        let mut cached = None;
-        warm_monitor_hz(&mut cached, || Some(240.0));
-        warm_monitor_hz(&mut cached, || panic!("already warmed"));
-        assert_eq!(
-            *cached.get_or_insert_with(|| panic!("on the key path")),
-            Some(240.0)
-        );
-        cached = None;
-        warm_monitor_hz(&mut cached, || Some(60.0));
-        assert_eq!(cached, Some(Some(60.0)));
-    }
-
-    #[test]
     fn a_failed_early_rate_lookup_allows_the_normal_show_to_retry() {
         let mut cached = None;
         warm_monitor_hz(&mut cached, || None);

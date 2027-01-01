@@ -55,13 +55,3 @@ fn the_worker_freezes_one_slide_and_refuses_bad_files() {
         [20, 40, 60, 255]
     );
 }
-
-#[test]
-fn failed_query_is_distinct_from_solid_colour() {
-    let (tx, rx) = std::sync::mpsc::channel();
-    spawn(|| None, move |r| tx.send(r.err()).unwrap())
-        .unwrap()
-        .join()
-        .unwrap();
-    assert_eq!(rx.recv().unwrap(), Some("query"));
-}

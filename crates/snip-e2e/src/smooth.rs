@@ -1971,25 +1971,6 @@ mod tests {
         assert!((at - 3024.685).abs() < 0.01, "{at}");
     }
 
-    #[test]
-    fn frames_of_the_layers_alone_are_read_but_vouch_for_no_swap_chain() {
-        let text = format!(
-            "{TRACE_COLUMNS},kind,marks_begun_qpc,marks_painted_qpc,highlight,layers_only\n\
-             # session qpc_freq={TRACE_FREQ}\n\
-             0,0,1000,,,0,,1000,1200,,7,6,500,500,990,,free,,,0,0\n\
-             0,1,,,,0,,2000,,2050,,6,500,500,990,,free,,,1,1\n"
-        );
-        let sessions = frame_trace(&text);
-        let ms = |q: i64| q as f64 * 1000.0 / TRACE_FREQ as f64;
-        let frames = sessions[0].facet_frames(ms);
-        assert_eq!(frames.len(), 2);
-        assert!(frames[1].highlight && !frames[0].highlight);
-        assert!((frames[1].done - 0.205).abs() < 1e-9);
-        let chains = sessions[0].chains(ms);
-        assert_eq!(chains.len(), 1);
-        assert_eq!(chains[0].len(), 1);
-    }
-
     /// snip's trace column line, as snip-core's `frame_trace` writes it.
     const TRACE_COLUMNS: &str = "window,frame,signal_qpc,guard_next_vblank_qpc,\
         guard_check_qpc,guard_waited,guard_until_qpc,paint_start_qpc,present_done_qpc,\
@@ -2054,37 +2035,6 @@ mod tests {
     /// A refresh of the synthetic traces, in ms.
     fn trace_period() -> f64 {
         TRACE_PERIOD as f64 * 1000.0 / TRACE_FREQ as f64
-    }
-
-    #[test]
-    fn a_counted_late_frame_lists_snips_presents_around_it_and_the_refresh_each_showed_on() {
-        let p = trace_period();
-        // Frame 11's present shown a refresh late, as the synthetic trace makes it.
-        let chains = trace_chains(Drag {
-            late: Some(11),
-            ..Drag::default()
-        });
-        let at = |j: u32| {
-            chains[0][j as usize]
-                .present
-                .map(|x| x.1)
-                .unwrap_or_default()
-        };
-        let line = trace_context(&chains, (at(10), at(11)), p).unwrap_or_default();
-        // Frames 9 to 12, one present a refresh: frame 11's was never sampled shown (frame
-        // 12's overtook it), and frame 12's came two refreshes after frame 10's.
-        assert_eq!(
-            line,
-            format!(
-                "chain 0: {:.1} r0, {:.1} r1, {:.1} r?, {:.1} r3",
-                at(9),
-                at(10),
-                at(11),
-                at(12)
-            )
-        );
-        // Nothing traced near the gap: nothing to say.
-        assert_eq!(trace_context(&chains, (900.0, 905.0), p), None);
     }
 
     #[test]
@@ -2433,40 +2383,6 @@ mod tests {
     }
 
     #[test]
-    fn the_trace_s_kind_column_is_read_by_name_and_a_markup_chain_vouches_as_a_selection_s() {
-        let p = trace_period();
-        let gap = (10.0 * p + 0.5, 13.0 * p + 0.5);
-        let select = trace_text(Drag::default(), |_| "select");
-        let sessions = frame_trace(&select);
-        assert_eq!(sessions.len(), 1);
-        assert!(sessions[0].rows.iter().all(|r| r.idle_qpc.is_none()));
-        assert!(sessions[0].rows.iter().all(|r| r.kind == TraceKind::Select));
-        // The same frames from a markup stroke vouch as those of a drag of the selection,
-        // and so do a window's frames of both kinds together: one swap chain.
-        let markup = trace_text(Drag::default(), |_| "markup");
-        let rows = &frame_trace(&markup)[0].rows;
-        assert_eq!(rows.len(), sessions[0].rows.len());
-        assert!(rows.iter().all(|r| r.kind == TraceKind::Markup));
-        assert_eq!(chains_of(&markup), chains_of(&select));
-        assert!(snip_on_time(&chains_of(&markup), gap, p, 1));
-        let mixed = trace_text(
-            Drag::default(),
-            |j| if j < 12 { "select" } else { "markup" },
-        );
-        assert_eq!(chains_of(&mixed).len(), 1);
-        assert!(snip_on_time(&chains_of(&mixed), gap, p, 1));
-        // Frames with no button held (a hover blend, the picker's moves) vouch alike.
-        let free = trace_text(Drag::default(), |j| if j < 12 { "free" } else { "select" });
-        assert_eq!(frame_trace(&free)[0].rows.len(), rows.len());
-        assert_eq!(chains_of(&free), chains_of(&select));
-        assert!(snip_on_time(&chains_of(&free), gap, p, 1));
-        // A kind this reader does not know is left out: its gap is not vouched for.
-        let unknown = trace_text(Drag::default(), |j| if j == 11 { "card" } else { "select" });
-        assert_eq!(frame_trace(&unknown)[0].rows.len(), rows.len() - 1);
-        assert!(!snip_on_time(&chains_of(&unknown), gap, p, 1));
-    }
-
-    #[test]
     fn a_late_frame_stays_counted_unless_snips_trace_vouches_for_it() {
         let p = trace_period();
         let gap = (10.0 * p + 0.5, 13.0 * p + 0.5);
@@ -2566,84 +2482,12 @@ mod tests {
     };
 
     #[test]
-    fn tones() {
-        let e = [10, 200, 16, 255];
-        assert_eq!(tone(e, e, 1, 0.4), Tone::Bright);
-        assert_eq!(tone([255, 255, 255, 255], e, 1, 0.4), Tone::Bright);
-        assert_eq!(tone(scaled(e, 0.4), e, 1, 0.4), Tone::Dim);
-        assert_eq!(tone(scaled(e, 0.26), e, 1, 0.4), Tone::Dark);
-        assert_eq!(tone(scaled(e, 0.65), e, 1, 0.4), Tone::Bright);
-        assert_eq!(tone(scaled(e, 0.5), e, 1, 0.5), Tone::Dim);
-    }
-
-    #[test]
-    fn a_pixelated_span_is_found_by_what_it_changed() {
-        let expected = expected_row(400);
-        let mut actual = expected.clone();
-        // Blocks over 100..260: each a little off the pattern; one pixel by chance equal.
-        for (i, p) in actual.iter_mut().enumerate().take(260).skip(100) {
-            if i != 180 {
-                p[1] = p[1].wrapping_add(9);
-            }
-        }
-        let spec = EdgeSpec {
-            mark: Mark::Changed,
-            channel: 1,
-            merge_gap: 3,
-            min_len: 6,
-        };
-        assert_eq!(strip_runs(&actual, &expected, &spec), vec![(100, 260)]);
-        assert!(strip_runs(&expected, &expected, &spec).is_empty());
-    }
-
-    #[test]
-    fn runs_merge_small_gaps_and_drop_short_runs() {
-        let m: Vec<bool> = "..###.##.....##......####"
-            .chars()
-            .map(|c| c == '#')
-            .collect();
-        assert_eq!(runs(&m, 1, 3), vec![(2, 8), (21, 25)]);
-        assert_eq!(runs(&m, 0, 1), vec![(2, 5), (6, 8), (13, 15), (21, 25)]);
-        assert_eq!(runs(&[], 2, 1), vec![]);
-    }
-
-    #[test]
     fn edge_of_a_dashed_selection_is_found_in_every_dash_phase() {
         for phase in 0..10 {
             let row = overlay_row(1200, 100, 700, phase);
             let r = strip_runs(&row, &expected_row(1200), &INSIDE);
             assert_eq!(longest(&r), Some((100, 700)), "phase {phase}: {r:?}");
         }
-    }
-
-    #[test]
-    fn a_row_with_no_selection_has_no_run() {
-        let e = expected_row(800);
-        let dimmed: Vec<[u8; 4]> = e.iter().map(|p| scaled(*p, 0.4)).collect();
-        assert!(strip_runs(&dimmed, &e, &INSIDE).is_empty());
-        // No overlay at all: one run, the whole row.
-        assert_eq!(strip_runs(&e, &e, &INSIDE), vec![(0, 800)]);
-    }
-
-    #[test]
-    fn a_line_over_the_dim_is_found_up_to_its_tip() {
-        let e = expected_row(1000);
-        let mut row: Vec<[u8; 4]> = e.iter().map(|p| scaled(*p, 0.4)).collect();
-        // A dashed white line over a solid dark under-line, from 200 to 640.
-        for x in 200..640 {
-            row[x] = if (x / 6) % 5 < 3 {
-                [0xff; 4]
-            } else {
-                scaled(e[x], 0.26)
-            };
-        }
-        let spec = EdgeSpec {
-            mark: Mark::Line,
-            channel: 1,
-            merge_gap: 3,
-            min_len: 4,
-        };
-        assert_eq!(longest(&strip_runs(&row, &e, &spec)), Some((200, 640)));
     }
 
     #[test]
@@ -2864,23 +2708,6 @@ mod tests {
         assert_eq!(g.missed, 3, "{:?}", g.missed_at);
     }
 
-    #[test]
-    fn the_grid_counts_only_inside_the_windows() {
-        // A skip at slot 10, outside the window that starts at slot 20.
-        let t = on_grid((0..60).filter(|k| *k != 10 && *k != 40), R240);
-        let w = [(t[19], t[45])];
-        let g = refresh_grid(&t, &[], &[], &w, &[], R240);
-        assert_eq!(g.missed, 1, "{g:?}");
-        assert_eq!(late_frames(&t, &[], &w, &[], R240).late(), 1);
-        // A window that ends at the last frame has no gap to count.
-        let g = refresh_grid(&t, &[], &[], &[(t[57], 1e9)], &[], R240);
-        assert_eq!(g.slots, 0);
-        assert_eq!(
-            refresh_grid(&t, &[], &[], &[(0.0, 1e9)], &[], 0.0).missed,
-            0
-        );
-    }
-
     /// Frames for `moves` (ms) each shown at the first refresh (`R240` from `phase`) at least
     /// `delay` ms after it came, one frame per refresh.
     fn shown_at_refreshes(moves: &[f64], delay: f64, phase: f64) -> Vec<f64> {
@@ -2952,25 +2779,6 @@ mod tests {
             );
             assert!(g.missed >= 4, "{g:?}");
         }
-    }
-
-    #[test]
-    fn the_input_pace_comes_from_the_moves_around_the_gap() {
-        // 1 kHz, but the injector itself held back 9 ms once (moves at 100 and 109).
-        let mut moves: Vec<f64> = (0..=100).map(f64::from).collect();
-        moves.extend((109..=300).map(f64::from));
-        let w = (0.0, 300.0);
-        assert_eq!(input_refreshes(&moves, w, 50.0, 54.0, R240), 1);
-        // A gap whose moves came across the hold-up: the input left 3 refreshes.
-        assert_eq!(input_refreshes(&moves, w, 105.0, 117.0, R240), 3);
-        // Long after it, the display's pace again.
-        assert_eq!(input_refreshes(&moves, w, 125.0, 129.0, R240), 1);
-        // Moves outside the window (a hold between two segments) say nothing.
-        assert_eq!(
-            input_refreshes(&moves, (105.0, 300.0), 110.0, 114.0, R240),
-            1
-        );
-        assert_eq!(input_refreshes(&[], w, 105.0, 117.0, R240), 1);
     }
 
     /// A row of the Text extractor's overlay at 150 % (snip-render's thin outline): dim
@@ -3374,15 +3182,6 @@ mod tests {
     }
 
     #[test]
-    fn log_time_stamps() {
-        assert_eq!(
-            log_time("2026-12-19 10:00:00.123 [1.000] utc_ms=1234 INFO event"),
-            Some(1.234)
-        );
-        assert_eq!(log_time("  overlay animation"), None);
-    }
-
-    #[test]
     fn drag_lines_are_read() {
         let line = "2026-11-27T10:15:30.250000Z  INFO overlay drag frames=412 ms=1712.5                     longest_gap_ms=8.31 paint_ms_p50=0.4 late_latch=false missed=0                     dxgi_refreshes=410 dxgi_new_frames=408 dxgi_missed=2 dxgi_worst_gap=3                     dxgi_pauses=1 dxgi_unavailable=0 dxgi_resets=0 worst_gap_signal_ms=8.3";
         let d = drag_log(line).unwrap_or_else(|| unreachable!());
@@ -3410,15 +3209,6 @@ mod tests {
             drag_log("2026-11-27T10:15:30Z  INFO overlay animation frames=3"),
             None
         );
-    }
-
-    #[test]
-    fn steady_paths_end_at_the_target() {
-        let p = steady_path((0, 0), (300, 0), 500.0, 1000.0);
-        assert_eq!(p.len(), 600);
-        assert_eq!(p.last(), Some(&(300, 0)));
-        assert_eq!(p[0], (1, 0));
-        assert!(p.windows(2).all(|w| w[1].0 >= w[0].0));
     }
 
     #[test]

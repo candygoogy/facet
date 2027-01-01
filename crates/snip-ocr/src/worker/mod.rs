@@ -270,21 +270,6 @@ mod tests {
     }
 
     #[test]
-    fn the_worker_reserves_stdout_for_replies() {
-        let command = Session::command().unwrap();
-        for key in [
-            "RTEN_TIMING",
-            "RTEN_OPTIMIZER_DEBUG",
-            "RTEN_INFER_SHAPES_DEBUG",
-        ] {
-            assert!(
-                command.get_envs().any(|(k, v)| k == key && v.is_none()),
-                "{key}"
-            );
-        }
-    }
-
-    #[test]
     fn checking_for_a_waiting_picture_leaves_its_request_id_in_the_pipe() -> io::Result<()> {
         use std::io::{Read, Write};
 

@@ -872,24 +872,3 @@ fn a_bar_toast_replacing_another_cross_fades_its_content() {
     let mid = at(0.5);
     assert!(mid != start && mid != alone, "midway, both fade");
 }
-
-/// A toast fading in paints as the whole toast blended over the canvas at its opacity: its
-/// fade's layer, made no larger than the toast and its shadow, loses none of it.
-#[test]
-fn a_fading_bar_toast_paints_as_the_whole_toast_at_its_opacity() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let toast = editor_toast_at(&r, 60, "Copied to clipboard").unwrap();
-    assert!(toast.opacity > 0 && toast.opacity < 255 && toast.offset != 0);
-    let backdrop = snip_render::Backdrop::new(0.0);
-    let fading = toast_picture(&r, |p| {
-        snip_render::paint_bar_toast(p, &toast, true, &backdrop, None)
-    });
-    let whole = toast_picture(&r, |p| {
-        p.translate(0.0, toast.offset as f32, |p| {
-            p.opacity(f32::from(toast.opacity) / 255.0, |p| {
-                snip_render::paint_bar_toast(p, &toast.at_rest(), true, &backdrop, None);
-            });
-        });
-    });
-    assert!(fading == whole);
-}

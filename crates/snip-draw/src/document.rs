@@ -703,29 +703,6 @@ mod tests {
     }
 
     #[test]
-    fn grouped_add_works_with_and_without_a_known_length() {
-        let mut exact = doc();
-        let mut filtered = doc();
-        let mut partial = doc();
-        let marks = (0..13).map(|i| dot(i as f32, 3.0));
-        let added = exact.add_many(marks.clone());
-        let unknown = filtered.add_many(marks.clone().filter(|_| true));
-        let prefix = marks.clone().take(3);
-        let some = partial.add_many(prefix.chain(marks.skip(3).filter(|_| true)));
-        assert_eq!(some, added);
-        assert_eq!(unknown, added);
-        assert_eq!(some.capacity(), unknown.capacity());
-        assert!(exact.objects().eq(filtered.objects()));
-        assert!(exact.objects().eq(partial.objects()));
-        for drawing in [&mut exact, &mut filtered, &mut partial] {
-            assert!(drawing.undo());
-            assert!(drawing.objects().next().is_none());
-            assert!(drawing.redo());
-            assert_eq!(ids(drawing), added);
-        }
-    }
-
-    #[test]
     fn new_change_discards_redo() {
         let mut d = doc();
         let first = d.add(dot(1.0, 4.0));

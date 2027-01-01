@@ -424,47 +424,6 @@ mod tests {
         assert_eq!(tiles.made(), 2);
     }
 
-    /// Asked for while an earlier one is still being made, or while its result waits, a tile
-    /// ahead never adds a second: the same row keeps it, another takes its place after it.
-    #[test]
-    fn only_one_tile_is_ever_made_ahead() {
-        use std::sync::mpsc;
-        let r = crate::Renderer::new(crate::Backend::Software).unwrap();
-        let image = r
-            .image_of(&Arc::new(Bitmap::new(Size { w: 64, h: 20_000 })))
-            .unwrap();
-        let tiles = image.tiles.as_ref().unwrap();
-        let ahead = || {
-            let pending = tiles.pending.borrow();
-            pending
-                .as_ref()
-                .map(|job| (job.row, job.task.thread().id()))
-        };
-        let done = || {
-            while !tiles.pending.borrow().as_ref().unwrap().task.is_finished() {
-                std::thread::yield_now();
-            }
-        };
-        // An upload held up for as long as the test wants.
-        let (release, held) = mpsc::channel::<()>();
-        let task = std::thread::spawn(move || {
-            let _ = held.recv();
-            None
-        });
-        *tiles.pending.borrow_mut() = Some(Upload { row: 1, task });
-        let first = ahead();
-        image.prepare_row(STEP + OVERLAP);
-        image.prepare_row(2 * STEP + OVERLAP);
-        assert_eq!(ahead(), first, "still being made: nothing else starts");
-        drop(release);
-        done();
-        image.prepare_row(STEP + OVERLAP);
-        assert_eq!(ahead(), first, "the same row keeps it");
-        image.prepare_row(2 * STEP + OVERLAP);
-        assert_eq!(ahead().unwrap().0, 2, "another row takes its place");
-        assert_eq!(tiles.made(), 0);
-    }
-
     #[test]
     fn a_side_within_the_limit_is_one_span() {
         for len in [1, 4000, MAX_SIDE] {

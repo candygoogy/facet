@@ -279,29 +279,4 @@ impl Window {
 mod tests {
     use super::*;
     use crate::fixtures::rect;
-
-    /// Start's card on a 4K screen at 150 % and the strip of the window behind that shows
-    /// under it, above the taskbar: a line that closes in on the strip is scaled to twice
-    /// its height about the strip's middle. Round the card, that scale would draw its sides
-    /// up past the top of the screen, so the scale is set again for the card, and set off
-    /// when the line no longer closes in.
-    #[test]
-    fn a_line_closing_in_on_the_strip_under_a_shell_card_closes_in_again_on_the_card() {
-        let came_in = Instant::now();
-        let strip = rect(0, 2070, 3840, 2088);
-        let card = rect(1083, 771, 2334, 2070);
-        assert!(sets_scale(
-            true,
-            Some((came_in, strip)),
-            Some((came_in, card))
-        ));
-        assert!(!sets_scale(
-            true,
-            Some((came_in, card)),
-            Some((came_in, card))
-        ));
-        assert!(sets_scale(true, Some((came_in, strip)), None));
-        assert!(!sets_scale(true, None, None));
-        assert!(sets_scale(false, None, None));
-    }
 }

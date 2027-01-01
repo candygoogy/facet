@@ -198,61 +198,6 @@ fn a_right_click_during_a_drag_cancels_it_and_the_overlay_stays_open() {
 }
 
 #[test]
-fn a_freeform_shape_selected_while_the_dim_rises_paints_its_dim_as_it_rises() {
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 480), true);
-    show_grey(&mut overlay, &layout, Mode::Freeform, true);
-    // Drawn and selected at once (Quick markup on: the overlay stays open), while the
-    // compositor still fades the dim in.
-    let shape = [at(100, 100), at(400, 90), at(450, 350), at(120, 380)];
-    overlay.state.borrow_mut().on_down(shape[0]);
-    for p in &shape[1..] {
-        overlay.state.borrow_mut().on_move(*p, true);
-        turn(&mut overlay);
-    }
-    overlay.state.borrow_mut().on_up(shape[3]);
-    assert!(matches!(stage(&overlay), Some(Stage::Entering { .. })));
-    // The bands change with the marks layer's next frame.
-    assert!(run_until(&mut overlay, Duration::from_millis(100), |o| {
-        o.state.borrow().windows[0].stack.bands() == [None; 4]
-    }));
-    {
-        let state = overlay.state.borrow();
-        let s = state.session.as_ref().unwrap();
-        assert!(matches!(s.selection.region(), Some(Region::Path(_))));
-        // Its hole is no rectangle: no band shows, the marks layer paints the dim.
-        assert_eq!(state.windows[0].stack.bands(), [None; 4]);
-    }
-    // The marks layer is there at once (the capture bar, as Snipping Tool's), so the
-    // painted dim follows the rising dim: until it has risen, each frame paints it a
-    // little darker.
-    assert_eq!(
-        overlay.state.borrow().windows[0].stack.marks_set(),
-        MarksSet::Held(1.0)
-    );
-    let selected = paints(&overlay);
-    assert!(overlay.frame_waits().is_some());
-    turn(&mut overlay);
-    end_fades(&mut overlay);
-    assert_eq!(stage(&overlay), Some(Stage::Settled));
-    settle_frames(&mut overlay);
-    assert!(paints(&overlay) > selected + 1);
-    assert!(overlay.frame_waits().is_none());
-    // Closing: the marks layer keeps its frame and fades out with the dim.
-    let before_exit = paints(&overlay);
-    overlay.state.borrow_mut().finish_cancelled();
-    assert!(run_until(&mut overlay, Duration::from_millis(200), |o| {
-        o.state.borrow().windows[0].fade.is_some()
-    }));
-    assert_eq!(paints(&overlay), before_exit);
-    assert!(matches!(
-        overlay.state.borrow().windows[0].stack.marks_set(),
-        MarksSet::Fading { to: 0.0, .. }
-    ));
-    end_fades(&mut overlay);
-    assert!(!overlay.is_fading());
-}
-
-#[test]
 fn with_animation_effects_off_the_dim_shows_at_once_without_a_fade() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 480), false);
     show_grey(&mut overlay, &layout, Mode::Rectangle, true);

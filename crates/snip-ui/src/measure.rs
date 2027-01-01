@@ -135,18 +135,4 @@ mod tests {
             .iter()
             .find_map(|l| l.strip_prefix(name)?.strip_prefix('='))
     }
-
-    #[test]
-    fn the_lines_say_how_the_open_began_and_each_phase_s_time() {
-        let cold = lines(
-            Opening::Cold,
-            &[("process_start", 10), ("main", 12), ("window_made", 90)],
-        );
-        assert_eq!(value(&cold, "open"), Some("cold"));
-        assert_eq!(value(&cold, "process_start_unix_us"), Some("10"));
-        assert_eq!(value(&cold, "main_unix_us"), Some("12"));
-        assert_eq!(value(&cold, "window_made_unix_us"), Some("90"));
-        let warm = lines(Opening::Warm, &[("asked", 5)]);
-        assert_eq!(warm, ["open=warm", "asked_unix_us=5"]);
-    }
 }

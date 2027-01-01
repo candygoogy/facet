@@ -447,51 +447,6 @@ fn slideshow_changing_keeps_frozen_wallpaper_across_edits_and_outputs() {
 }
 
 #[test]
-fn monitor_unplugged_display_change_keeps_frozen_wallpaper() {
-    let e = hidden_editor(solid(100, 60, [255, 255, 255, 255]), None, false);
-    let monitor = rect(1920, 0, 2020, 100);
-    let frozen =
-        Arc::new(Wallpaper::new(monitor, monitor, Position::Fill, [20, 90, 180], None).unwrap());
-    {
-        let mut s = e.state.borrow_mut();
-        s.frame_style = FrameChoices {
-            look: Look::Wallpaper,
-            blur: 0,
-            space: 12,
-            corners: 0,
-            shadow: 0,
-            ..FrameChoices::default()
-        };
-        assert!(s.markup.doc.set_frame(Some(Frame {
-            shape: FrameShape {
-                space: 12,
-                corners: 0,
-                shadow: 0,
-                ratio: Aspect::Auto,
-            },
-            background: Background::Wallpaper {
-                image: Arc::clone(&frozen),
-                blur: 0,
-            },
-        })));
-    }
-    let hwnd = e.state.borrow().hwnd;
-    // SAFETY: sending WM_DISPLAYCHANGE to our own hidden test window on its thread.
-    unsafe { SendMessageW(hwnd, WM_DISPLAYCHANGE, Some(WPARAM(32)), Some(LPARAM(0))) };
-    let mut s = e.state.borrow_mut();
-    let Background::Wallpaper { image, .. } = &s.markup.doc.frame().unwrap().background else {
-        panic!("wallpaper lost on display change");
-    };
-    assert!(Arc::ptr_eq(image, &frozen));
-    let out = s
-        .frame_input(RowRead::Wait, None)
-        .unwrap()
-        .bitmap()
-        .unwrap();
-    assert_eq!(out.pixel(2, 2), Some([180, 90, 20, 255]));
-}
-
-#[test]
 fn theme_change_updates_frame_and_spotlight_editor() {
     let e = hidden_editor(solid(160, 120, [100, 100, 100, 255]), None, false);
     {

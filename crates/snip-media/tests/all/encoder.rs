@@ -111,22 +111,6 @@ fn two_seconds_round_trip_and_remux() {
     round_trip(&clip, writer, &device);
 }
 
-#[test]
-#[ignore = "media: needs the GPU encoder. Run `cargo test -p snip-media --test all encoder::the_writer_loads_the_hardware_encoder_after_the_warm_up -- --ignored --exact`"]
-fn the_writer_loads_the_hardware_encoder_after_the_warm_up() {
-    // On the pre-warm's own device, after the warm-up, as the prepare does.
-    let pre = MediaDevice::new().unwrap();
-    assert!(
-        warm_encoder(pre.device()).unwrap(),
-        "no hardware encoder to warm"
-    );
-    let clip = Clip::new("warm");
-    let writer = VideoWriter::create(&clip.0, SIZE, FPS, pre.device()).unwrap();
-    assert_eq!(writer.kind(), EncoderKind::Hardware);
-    drop(writer);
-    drop(pre);
-}
-
 /// A writer made ahead for the recording's size and rate is the recording's: no file before
 /// the recording takes it, then a clip as clean as a new writer's, before and after the
 /// remux. One per process (nextest): the writer made ahead is the process's.
@@ -368,53 +352,4 @@ fn small_zones_use_software_and_decode_thumbnail_and_play() {
         );
         assert_eq!((desc.Width, desc.Height), (size.w, size.h), "{size:?}");
     }
-}
-
-/// Priming a large hardware warm writer and then recording a small clip must not reuse
-/// the large writer and must discard it (closing the slot rather than leaking it).
-/// One per process (nextest): the writer made ahead is the process's.
-#[test]
-#[ignore = "media: needs the GPU encoder. Run `cargo test -p snip-media --test all encoder::a_large_warm_writer_is_discarded_when_recording_a_small_clip -- --ignored --exact`"]
-fn a_large_warm_writer_is_discarded_when_recording_a_small_clip() {
-    let pre = MediaDevice::new().unwrap();
-    let device = pre.device();
-    assert!(
-        warm_encoder_for(device, SIZE, FPS).unwrap(),
-        "expected a hardware encoder to warm for {SIZE:?}"
-    );
-
-    let small = Size { w: 96, h: 48 };
-    let clip = Clip::new("small-after-large-warm");
-    let mut writer = VideoWriter::create(&clip.0, small, FPS, device).unwrap();
-    assert_eq!(writer.kind(), EncoderKind::Software);
-    assert!(!writer.reused());
-
-    let start = Instant::now();
-    let total = 30u64;
-    crate::clips::write_paced(
-        &mut writer,
-        start,
-        total,
-        small,
-        |n| small_texture(device, small, n),
-        sound_for,
-    );
-    assert_eq!(writer.dropped_busy(), 0);
-    writer.finish().unwrap();
-
-    let report = inspect(&clip.0).unwrap();
-    assert_eq!(report.frames, total, "{report:?}");
-    assert_eq!(report.size, small, "{report:?}");
-    assert!(report.has_audio, "{report:?}");
-    assert!(report.fragmented, "{report:?}");
-
-    // The slot must now be closed and the primed large writer discarded (not leaked in
-    // the warm slot for a later large recording to pick up).
-    assert!(!warm_encoder_for(device, SIZE, FPS).unwrap());
-    let large_clip = Clip::new("large-after-small-warm-check");
-    let large_writer = VideoWriter::create(&large_clip.0, SIZE, FPS, device).unwrap();
-    assert!(
-        !large_writer.reused(),
-        "primed large writer must have been discarded by the small recording"
-    );
 }

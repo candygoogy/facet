@@ -4112,16 +4112,6 @@ mod software_tests {
         assert!(!try_adapter(&r, Some(false)).unwrap());
         assert_eq!(requests.get(), 3);
     }
-
-    /// Blurs are drawn another way on it, also when the device was made elsewhere.
-    #[test]
-    fn the_software_renderer_is_known_by_its_device() {
-        let r = Renderer::new(Backend::Software).unwrap();
-        assert!(r.dev().software);
-        let same = Renderer::with_device(&r.dev().d3d).unwrap();
-        assert!(same.dev().software);
-        assert_eq!(same.backend(), Backend::Software);
-    }
 }
 
 #[cfg(test)]

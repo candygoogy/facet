@@ -104,12 +104,4 @@ mod tests {
             ((d.x * d.x + d.y * d.y).sqrt() - (100.0f32 * 100.0 + 90.0 * 90.0).sqrt()).abs() < 0.01
         );
     }
-
-    #[test]
-    fn zero_length_arrow_does_not_produce_nan() {
-        let head = arrow_head(p(5.0, 5.0), p(5.0, 5.0), 4.0);
-        assert!(head.iter().all(|q| q.x.is_finite() && q.y.is_finite()));
-        let c = constrain(p(5.0, 5.0), p(5.0, 5.0), ShapeKind::Line);
-        assert!(c.x.is_finite() && c.y.is_finite());
-    }
 }

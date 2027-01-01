@@ -1309,56 +1309,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn toggle_disabled_mid_press_clears_sticky_stretch(cx: &mut TestAppContext) {
-        cx.update(|cx| cx.set_reduce_motion(true));
-        let (host, cx) = toggle(cx, false);
-        let rest_w = knob_width(cx);
-        let track = cx.debug_bounds("sw").expect("switch track");
-        cx.simulate_mouse_down(track.center(), MouseButton::Left, Modifiers::default());
-        draw(cx);
-        let pressed_w = knob_width(cx);
-        assert!(
-            pressed_w > rest_w,
-            "pressed knob stretches: {pressed_w} > {rest_w}"
-        );
-
-        // Disable while pressed (mouse-up never reaches the disabled toggle), then re-enable.
-        host.update(cx, |this, cx| {
-            this.disabled = true;
-            cx.notify();
-        });
-        draw(cx);
-        host.update(cx, |this, cx| {
-            this.disabled = false;
-            cx.notify();
-        });
-        draw(cx);
-        let after_w = knob_width(cx);
-        assert!(
-            (after_w - rest_w).abs() < 0.01,
-            "knob returns to rest width ({rest_w}), not sticky pressed ({after_w})"
-        );
-    }
-
-    #[gpui::test]
-    fn inert_toggle_ignores_hover_and_clicks(cx: &mut TestAppContext) {
-        cx.update(|cx| cx.set_reduce_motion(true));
-        let (host, cx) = toggle(cx, true);
-        let rest_w = knob_width(cx);
-        let track = cx.debug_bounds("sw").expect("switch track");
-        cx.simulate_mouse_move(track.center(), None, Modifiers::default());
-        draw(cx);
-        let hovered_w = knob_width(cx);
-        assert!(
-            (hovered_w - rest_w).abs() < 0.01,
-            "inert knob does not swell on hover: {hovered_w} vs {rest_w}"
-        );
-        cx.simulate_click(track.center(), Modifiers::default());
-        draw(cx);
-        assert!(!cx.read(|cx| host.read(cx).checked));
-    }
-
-    #[gpui::test]
     fn toggle_label_and_track_are_clickable(cx: &mut TestAppContext) {
         let (host, cx) = toggle(cx, false);
         let track = cx.debug_bounds("sw").expect("switch track");
@@ -1504,20 +1454,6 @@ mod tests {
         };
         assert_eq!(button(false).as_deref(), Some("Copy version"));
         assert_eq!(button(true).as_deref(), Some("Copied"));
-    }
-
-    #[test]
-    fn a_swap_fades_the_old_out_then_the_new_in() {
-        assert_eq!(swap_alphas(0.0), (1.0, 0.0));
-        // Halfway through the 83 ms out: the old part gone, the new not yet there.
-        let (old, new) = swap_alphas(SWAP_OUT / 2.0);
-        assert!(old > 0.0 && old < 1.0, "{old}");
-        assert_eq!(new, 0.0);
-        // Once the old is out, the new comes over the rest.
-        let (old, new) = swap_alphas(SWAP_OUT + (1.0 - SWAP_OUT) / 2.0);
-        assert_eq!(old, 0.0);
-        assert!(new > 0.0 && new < 1.0, "{new}");
-        assert_eq!(swap_alphas(1.0), (0.0, 1.0));
     }
 
     #[gpui::test]

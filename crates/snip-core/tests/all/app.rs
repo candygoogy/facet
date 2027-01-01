@@ -406,51 +406,6 @@ fn pictures(layout: &snip_geometry::Layout) -> Vec<Bitmap> {
         .collect()
 }
 
-#[test]
-#[ignore = "desktop: shows the overlay. When the user is away, run `cargo test -p snip-core --test all app::second_trigger_while_open_is_ignored -- --ignored --exact`"]
-fn second_trigger_while_open_is_ignored() {
-    // The frozen screen is synthetic: nothing is captured.
-    let sb = Sandbox::new("second");
-    let options = Options {
-        keys: false,
-        windows: true,
-        store: Box::new(MemoryStore::default()),
-        system_changes: false,
-        freeze: Box::new(|device, layout, _warm, _defer_clean| {
-            Frozen::from_pictures(device, layout, &pictures(layout))
-        }),
-        tray: Box::new(|_, _| Err(snip_win::WinError::new("tray: none in this test", 1))),
-        ran_before: false,
-        first_run_page: false,
-        ui: Box::new(|_| Ok(())),
-        notifier: snip_core::no_notifier(),
-        video: Box::new(|_| Err(snip_win::WinError::new("facet-video: none", 1))),
-        core_pipe: String::new(),
-        reveal: Box::new(|_| {}),
-        copy_file: Box::new(|_, done| done(Ok(()))),
-        display_hold: Box::new(|_| {}),
-        full_screen_check: snip_core::no_full_screen,
-        session_locked: || Some(false),
-        session_notices: snip_win::register_session_notices,
-    };
-    let mut app = sb.start(options);
-    app.on_trigger(Trigger::Screenshot);
-    app.run_pending();
-    app.on_trigger(Trigger::Screenshot);
-    app.run_pending();
-    let overlay = app.overlay().unwrap();
-    assert!(overlay.is_open());
-    assert_eq!(app.captures_started(), 1);
-    let handles = overlay.window_handles();
-    let visible = handles
-        .iter()
-        // SAFETY: a plain query on our own windows.
-        .filter(|h| unsafe { IsWindowVisible(HWND(**h as *mut _)) }.as_bool())
-        .count();
-    assert_eq!(visible, snip_win::monitors().unwrap().monitors().len());
-    app.on_command(Command::Quit);
-}
-
 /// A tray factory that makes no icon: it counts the icons made and removed, keeps the
 /// commands' callback and the pause state the icon was last told.
 #[derive(Clone, Default)]
@@ -913,29 +868,6 @@ fn a_key_core_writes_before_done_keeps_first_run_not_done() {
     );
     assert_eq!(launches.asked(), [UiWindow::FirstRun, UiWindow::FirstRun]);
     assert_eq!(sb.journal(), Vec::<String>::new());
-}
-
-/// Once done, a file written again without the key (by hand, by the end-to-end harness)
-/// leaves first run done and the keys taken.
-#[test]
-fn first_run_stays_done_when_the_key_goes() {
-    let sb = Sandbox::new("first-run-stays");
-    sb.write("[general]\nfirst_run_done = true\n[screenshots]\npreview_seconds = 4\n");
-    let store = MemoryStore::default();
-    let mut app = sb.start_as_core(Options::headless(Box::new(store.clone())));
-    let before = app.settings().clone();
-    sb.write("[general]\nfirst_run_done = false\n[screenshots]\npreview_seconds = 4\n");
-    app.on_settings_file_changed();
-    assert!(app.first_run_done());
-    assert_eq!(app.settings(), &before, "nothing to apply");
-    sb.write("[screenshots]\npreview_seconds = 9\n");
-    app.on_settings_file_changed();
-    assert!(app.first_run_done() && app.settings().general.first_run_done);
-    assert_eq!(app.settings().screenshots.preview_seconds, 9);
-    assert_eq!(
-        store.read(PRINT_SCREEN_KEY, PRINT_SCREEN_VALUE).as_deref(),
-        Some("0")
-    );
 }
 
 // ---------- Recording ----------

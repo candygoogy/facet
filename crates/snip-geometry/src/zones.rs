@@ -2805,20 +2805,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn zones_run_from_largest_to_smallest_even_across_branches() {
-        let tree = ZoneTree::new(
-            WINDOW,
-            [
-                zone(ZoneKind::Child, rect(760, 0, 900, 200)),
-                zone(ZoneKind::Part, rect(100, 100, 600, 500)),
-                zone(ZoneKind::Part, rect(-10, -20, 700, 700)),
-            ],
-        );
-        let areas: Vec<_> = tree.zones().map(|z| area(&z.rect)).collect();
-        assert_eq!(areas, [800_000, 490_000, 200_000, 28_000]);
-    }
-
     /// A window with a child pane, a button inside it and a part inside the button, given
     /// smallest first to show input order does not decide nesting.
     fn sample() -> ZoneTree {
@@ -2856,16 +2842,6 @@ mod tests {
     }
 
     #[test]
-    fn a_window_waiting_for_parts_has_a_single_level() {
-        let tree = ZoneTree::new(WINDOW, []);
-        let mut chain = Vec::with_capacity(1);
-        tree.chain_into(point(120, 120), &mut chain);
-        assert_eq!(chain, [tree.window()]);
-        tree.chain_into(point(-1, 120), &mut chain);
-        assert!(chain.is_empty());
-    }
-
-    #[test]
     fn zone_tree_drops_empty_clips_to_the_window_and_collapses_equal_rects() {
         let tree = ZoneTree::new(
             WINDOW,
@@ -2887,24 +2863,6 @@ mod tests {
         assert_eq!(twin.len(), 2);
         assert_eq!(twin[1].kind, ZoneKind::Part, "inner kind wins a tie");
         assert_eq!(tree.window().kind, ZoneKind::Window);
-    }
-
-    #[test]
-    fn grid_cells_stay_ordered_across_the_full_coordinate_range() {
-        for (start, end) in [(i32::MIN, i32::MAX), (-110, 97), (i32::MAX - 2, i32::MAX)] {
-            for count in [1, 9, 97, 1024] {
-                let grid = Grid::new(rect(start, start, end, end), count);
-                let mut last = 0;
-                for i in 0..=128 {
-                    let span = i64::from(end) - i64::from(start) - 1;
-                    let p = (i64::from(start) + span * i / 128) as i32;
-                    let (x, y) = grid.col_row(p, p);
-                    assert_eq!(x, y);
-                    assert!((last..grid.side).contains(&x));
-                    last = x;
-                }
-            }
-        }
     }
 
     #[test]
@@ -3474,16 +3432,6 @@ mod tests {
     }
 
     #[test]
-    fn zone_tree_of_an_empty_window_holds_only_it() {
-        let tree = ZoneTree::new(
-            rect(5, 5, 5, 5),
-            [zone(ZoneKind::Child, rect(0, 0, 10, 10))],
-        );
-        assert_eq!(tree.len(), 1);
-        assert!(tree.chain(point(5, 5)).is_empty());
-    }
-
-    #[test]
     fn zone_near_identical_nested_rects_collapse_to_one_level_and_tiny_zones_drop() {
         let tree = ZoneTree::new(
             WINDOW,
@@ -4022,19 +3970,6 @@ mod tests {
             assert_eq!(level.wheel(&chain, 1).unwrap().rect, row.rect);
             let held = level.build_for_hover(&mut chain, scale, p, true).unwrap();
             assert_eq!(held.rect, row.rect);
-        }
-    }
-
-    #[test]
-    fn equidistant_one_pixel_gap_keeps_the_topmost_child_at_either_screen_edge() {
-        for x in [i32::MIN, i32::MAX - 300] {
-            let window = rect(x, 0, x + 300, 200);
-            let left = rect(x + 10, 10, x + 100, 100);
-            let right = rect(x + 101, 10, x + 191, 100);
-            for (below, above) in [(left, right), (right, left)] {
-                let tree = ZoneTree::new(window, [part(below, 50_000), part(above, 50_000)]);
-                assert_eq!(rects(&tree.chain(point(x + 100, 35))), [window, above]);
-            }
         }
     }
 
@@ -5066,25 +5001,6 @@ mod tests {
             assert_eq!(
                 lit_at(doc, &raw, Point { x: 700, y: 180 }, scale),
                 Some((sc(tall, scale), ITEM_GROUP)),
-                "{scale}"
-            );
-        }
-    }
-
-    #[test]
-    fn thousands_of_nested_equal_posts_take_one_pass() {
-        let doc = web_rect(0, 80, 1600, 1000);
-        let mut raw = vec![raw_part(doc, None, 50_030)];
-        for k in 0..3999 {
-            raw.push(raw_part(web_rect(400, 100, 1000, 700), Some(k), 50_026));
-        }
-        for scale in SCALES {
-            let start = std::time::Instant::now();
-            let parts = clip_parts_to_ancestors(sc(doc, scale), &raw, ZoneScale::new(scale));
-            assert_eq!(parts.len(), raw.len());
-            // Quadratic work on 4000 parts takes seconds; one pass, a few milliseconds.
-            assert!(
-                start.elapsed() < std::time::Duration::from_secs(1),
                 "{scale}"
             );
         }

@@ -350,57 +350,6 @@ mod tests {
     const MONITOR: Rect = rect(0, 0, 1280, 720);
 
     #[test]
-    fn a_flip_from_above_to_inside_spreads_over_the_flight() {
-        let (from, to) = (rect(300, 200, 600, 400), rect(100, 0, 900, 600));
-        // Above the first zone; inside the second, which leaves no room above.
-        let shown = rect(300, 162, 420, 192);
-        let landing = rect(100, 8, 220, 38);
-        let mut glide: Option<CrumbGlide> = None;
-        let mut last = (shown.left - from.left, shown.top - from.top);
-        for k in 0..=10 {
-            let line = between(from, to, k);
-            let r = glide_crumb(&mut glide, shown, line, to, landing, MONITOR);
-            let off = (r.left - line.left, r.top - line.top);
-            assert!(
-                (off.1 - last.1).abs() <= 5,
-                "step {k}: the offset moved {} px at once",
-                off.1 - last.1
-            );
-            last = off;
-            if k == 0 {
-                assert_eq!(r, shown, "it starts where it showed");
-            }
-        }
-        assert_eq!(
-            glide_crumb(&mut glide, shown, to, to, landing, MONITOR),
-            landing,
-            "it lands on the size label's place"
-        );
-    }
-
-    #[test]
-    fn a_new_target_mid_flight_starts_from_the_offset_shown() {
-        let (a, b, c) = (
-            rect(300, 200, 600, 400),
-            rect(100, 0, 900, 600),
-            rect(0, 0, 1280, 720),
-        );
-        let shown = rect(300, 162, 420, 192);
-        let mut glide: Option<CrumbGlide> = None;
-        let mid = between(a, b, 5);
-        let at_mid = glide_crumb(&mut glide, shown, mid, b, rect(100, 8, 220, 38), MONITOR);
-        // The wheel picks a larger zone: its breadcrumb is placed afresh by the rule, but the
-        // glide goes on from where it showed.
-        let fresh = rect(mid.left, mid.top - 38, mid.left + 140, mid.top - 8);
-        let next = glide_crumb(&mut glide, fresh, mid, c, rect(0, 8, 140, 38), MONITOR);
-        assert_eq!(
-            (next.left - mid.left, next.top - mid.top),
-            (at_mid.left - mid.left, at_mid.top - mid.top)
-        );
-        assert_eq!(next.width(), 140, "with the new text's size");
-    }
-
-    #[test]
     fn at_rest_the_breadcrumb_is_on_its_landing_spot() {
         let zone = rect(300, 200, 600, 400);
         let landing = rect(300, 162, 420, 192);

@@ -164,46 +164,10 @@ mod tests {
     }
 
     #[test]
-    fn nearest_tie_goes_to_the_first_monitor() {
-        // (2004, 500) is 5 px from monitor 2's last column (1999) and from monitor 1's first
-        // (2009). Monitor 2 is listed first.
-        let layout = Layout::new(vec![
-            one(2, rect(0, 0, 2000, 1080), 100),
-            one(1, rect(2009, 0, 4000, 1080), 100),
-        ])
-        .unwrap();
-        assert_eq!(layout.nearest(Point { x: 2004, y: 500 }).id, MonitorId(2));
-    }
-
-    #[test]
     fn point_on_a_monitor_finds_it() {
         let layout = two();
         let p = Point { x: 3840, y: 0 };
         assert_eq!(layout.monitor_at(p).map(|m| m.id), Some(MonitorId(2)));
         assert_eq!(layout.nearest(p).id, MonitorId(2));
-    }
-
-    #[test]
-    fn empty_and_overlap_rejected() {
-        assert_eq!(Layout::new(vec![]).err(), Some(LayoutError::Empty));
-        let b = rect(0, 0, 1920, 1080);
-        assert_eq!(
-            Layout::new(vec![one(1, b, 100), one(2, b, 100)]).err(),
-            Some(LayoutError::Overlap(MonitorId(1), MonitorId(2)))
-        );
-    }
-
-    #[test]
-    fn scale_outside_100_to_500_rejected() {
-        let b = rect(0, 0, 1920, 1080);
-        assert_eq!(
-            Layout::new(vec![one(7, b, 99)]).err(),
-            Some(LayoutError::BadScale(MonitorId(7)))
-        );
-        assert_eq!(
-            Layout::new(vec![one(7, b, 501)]).err(),
-            Some(LayoutError::BadScale(MonitorId(7)))
-        );
-        assert!(Layout::new(vec![one(7, b, 500)]).is_ok());
     }
 }

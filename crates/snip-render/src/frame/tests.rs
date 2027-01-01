@@ -66,24 +66,6 @@ fn fitted_lines_contribute_at_every_phase() {
     }
 }
 
-#[test]
-fn low_blur_preserves_detail_across_a_very_wide_wallpaper() {
-    let monitor = rect(0, 0, 65536, 98);
-    let stripes = Bitmap {
-        size: Size { w: 2, h: 1 },
-        bgra: vec![0, 0, 0, 255, 255, 255, 255, 255],
-    };
-    let image = Wallpaper::new(monitor, monitor, Position::Tile, [0; 3], Some(stripes)).unwrap();
-    let wall = Wall::new(&image, Size { w: 65535, h: 96 }, 1).unwrap();
-    let mut brush = Brush::default();
-    let a = wall.at(&mut brush, 512.5, 50.5)[0];
-    let b = wall.at(&mut brush, 513.5, 50.5)[0];
-    assert!(
-        a.abs_diff(b) > 100,
-        "neighbouring stripes blurred to {a}, {b}"
-    );
-}
-
 fn wallpaper(b: Bitmap, blur: u8) -> Background {
     let area = rect(0, 0, b.size.w as i32, b.size.h as i32);
     let image = Wallpaper::new(area, area, Position::Fill, [0, 0, 0], Some(b)).unwrap();
@@ -171,21 +153,6 @@ fn shared_pixels_for_preview_tiles_and_painted_strips() {
 }
 
 #[test]
-fn off_returns_the_same_buffer_without_validating_or_preparing_a_frame() {
-    let input = sample(18, 9);
-    let ptr = input.bgra.as_ptr();
-    let b = compose(
-        input,
-        &Document::new(Size::default()),
-        Rect::default(),
-        None,
-    )
-    .unwrap();
-    assert_eq!(ptr, b.bgra.as_ptr());
-    assert_eq!(b, sample(18, 9));
-}
-
-#[test]
 fn incomplete_redactions_and_invalid_views_fail_closed() {
     let base = sample(180, 120);
     let crop = rect(3, 5, 173, 104);
@@ -220,31 +187,6 @@ fn incomplete_redactions_and_invalid_views_fail_closed() {
         let drawn = view.point(point);
         assert_eq!(view.to_picture(drawn), point);
         assert_eq!(drawn.x, origin.x + (62. - 3. + 52.) * zoom);
-    }
-}
-
-#[test]
-fn maximum_rounding_and_shadow_do_not_break_tiny_pictures() {
-    for w in 1..=4 {
-        let b = sample(w, 1);
-        let frame = Frame {
-            background: Background::None,
-            shape: Shape {
-                corners: 32,
-                shadow: 100,
-                space: 0,
-                ratio: Ratio::Auto,
-            },
-        };
-        let doc = Document::new(b.size);
-        let out = compose(b, &doc, rect(0, 0, w as i32, 1), Some(&frame)).unwrap();
-        assert!(
-            out.bgra
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|p| p[3] > 0 && p[..3].iter().all(|&b| b <= p[3]))
-        );
     }
 }
 

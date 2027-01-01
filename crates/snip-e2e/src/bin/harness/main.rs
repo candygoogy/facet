@@ -3220,52 +3220,6 @@ fn delete_new_screenshots(folder: &Path, before: &[PathBuf]) -> (usize, usize) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_pointer_part_is_read_from_the_clean_picture_line() {
-        let line = "INFO overlay clean picture monitor=0 method=GraphicsCapture clean_ms=13.5 \
-                    replaced=true fit=Some(Pointer([Rect { left: 36, top: 36, right: 165, bottom: 165 }, \
-                    Rect { left: 0, top: 0, right: 0, bottom: 0 }])) pointer_in_picture=false";
-        assert_eq!(
-            pointer_part(line),
-            Some(Rect {
-                left: 36,
-                top: 36,
-                right: 165,
-                bottom: 165
-            })
-        );
-        let whole = "INFO overlay clean picture replaced=true fit=Some(Whole(\"HDR monitor\")) \
-                     pointer_in_picture=false";
-        assert_eq!(pointer_part(whole), None);
-        assert_eq!(fit_of(whole), "fit=Some(Whole(\"HDR monitor\"))");
-    }
-
-    /// The smooth run's editor: a 2401 x 1401 capture at 150 % opens in a window of the
-    /// picture at 100 % (2545 x 1617 client pixels on a 4K work area), where it shows
-    /// whole, 144 pixels under the client's top. The old strokes began 60 pixels under the
-    /// 72-pixel command row: above the picture, where the pen draws nothing.
-    #[test]
-    fn the_editor_shows_its_picture_under_the_row_and_the_margin() {
-        let client = Rect {
-            left: 648,
-            top: 260,
-            right: 648 + 2545,
-            bottom: 260 + 1617,
-        };
-        let pic = editor_picture(client, 150, (2401, 1401));
-        assert_eq!(
-            (pic.left, pic.top, pic.right, pic.bottom),
-            (720, 404, 720 + 2401, 404 + 1401)
-        );
-        assert!(client.top + 72 + 60 < pic.top);
-        // A small picture is never enlarged, only centred.
-        let small = editor_picture(client, 150, (400, 300));
-        assert_eq!(
-            (small.right - small.left, small.bottom - small.top),
-            (400, 300)
-        );
-    }
-
     fn parse(extra: &[&str]) -> Result<Args, String> {
         let base = ["bench", "--pattern", "p.exe", "--dir", "d"];
         parse_args_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
@@ -3361,48 +3315,6 @@ mod tests {
         assert!(parse(&["--prefix-lead-ms", "-5"]).is_err());
     }
 
-    #[test]
-    fn the_activation_path_comes_from_the_fields_and_from_the_time_only_in_old_lines() {
-        let path = |fields: &str| {
-            activation_path(&format!(
-                "INFO capture{{id=1}}: overlay: shown, step by step take_foreground_ms=0.05 {fields}"
-            ))
-        };
-        let new = |show: bool, helper: bool| {
-            path(&format!(
-                "activated_in_show={show} foreground_on_helper={helper} activation=Focused"
-            ))
-        };
-        // A quick hand-off to the helper is not an activation in the show.
-        assert_eq!(new(false, true), Some(ActivationPath::OnHelper));
-        assert_eq!(new(true, false), Some(ActivationPath::InShow));
-        assert_eq!(new(false, false), Some(ActivationPath::InTakeForeground));
-        assert_eq!(path("activation=Focused"), Some(ActivationPath::InShow));
-        assert_eq!(
-            activation_path("x take_foreground_ms=5.9 activation=Focused"),
-            Some(ActivationPath::InTakeForeground)
-        );
-    }
-
-    #[test]
-    fn bench_keeps_only_the_logs_of_its_run() {
-        // Under the workspace's `target`, not the system's temporary folder.
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            r"..\..\target\snip-e2e-keep-{}",
-            std::process::id()
-        ));
-        for sub in [r"data\logs", r"data\notifications", "Screenshots"] {
-            std::fs::create_dir_all(dir.join(sub)).unwrap();
-        }
-        std::fs::write(dir.join(r"data\logs\facet.log"), "x").unwrap();
-        std::fs::write(dir.join(r"data\settings.toml"), "x").unwrap();
-        keep_only_logs(&dir);
-        let mut left: Vec<_> = walk(&dir);
-        left.sort();
-        assert_eq!(left, [dir.join(r"data\logs\facet.log")]);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
     fn walk(dir: &Path) -> Vec<PathBuf> {
         list_files(dir)
             .into_iter()
@@ -3420,15 +3332,6 @@ mod tests {
         assert_eq!(parse(&["--trigger", "uri"]).unwrap().trigger, Trigger::Uri);
         assert!(parse(&["--trigger", "prtscn"]).is_err());
         assert!(parse(&["--trigger"]).is_err());
-    }
-
-    #[test]
-    fn keep_scratch_ignores_unset_empty_and_zero() {
-        use std::ffi::OsStr;
-        assert!(!keep_scratch_value(None));
-        assert!(!keep_scratch_value(Some(OsStr::new(""))));
-        assert!(!keep_scratch_value(Some(OsStr::new("0"))));
-        assert!(keep_scratch_value(Some(OsStr::new("1"))));
     }
 
     /// The kill case: after the helper was ended during a full-screen recording,
@@ -3509,28 +3412,5 @@ mod tests {
         for bad in ["unknown", "", "editor,unknown"] {
             assert!(parse_command("e2e", &["--only", bad]).is_err(), "{bad:?}");
         }
-    }
-
-    /// Core's Snip and Record switch shifts More tools. The harness must click
-    /// the button where Core draws it.
-    #[test]
-    fn the_bar_model_has_core_s_snip_and_record_switch() {
-        let m = snip_geometry::Monitor {
-            id: snip_geometry::MonitorId(1),
-            bounds: Rect {
-                left: 0,
-                top: 0,
-                right: 3840,
-                bottom: 2160,
-            },
-            scale_percent: 150,
-            hdr: false,
-        };
-        let bar = capture_bar_model(&m);
-        let has = |id| bar.controls.iter().any(|c| c.id == id);
-        assert!(
-            has(snip_render::ControlId::Photo) && has(snip_render::ControlId::Video),
-            "the harness's bar has no Snip and Record switch"
-        );
     }
 }

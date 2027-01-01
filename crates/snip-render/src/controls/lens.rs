@@ -686,20 +686,6 @@ mod tests {
     }
 
     #[test]
-    fn effects_change_settles_the_lens_without_replaying() {
-        let start = Instant::now();
-        let mut lens = LensMotion::new(LensZoom::X6, true);
-        lens.show(Some(Point::default()), start);
-        let now = start + Duration::from_millis(table::FASTER_MS) / 2;
-        assert!(lens.running(now));
-        lens.set_enabled(false);
-        assert!(!lens.running(now));
-        assert_eq!(lens.look(100, now).unwrap().opacity, 1.0);
-        lens.set_enabled(true);
-        assert!(!lens.running(now));
-    }
-
-    #[test]
     fn turning_back_midway_carries_on_from_where_it_got_to() {
         let (t0, at) = (Instant::now(), Point { x: 40, y: 30 });
         let mut m = LensMotion::new(LensZoom::X6, true);

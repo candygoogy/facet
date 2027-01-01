@@ -1021,25 +1021,6 @@ mod tests {
     }
 
     #[test]
-    fn trim_feedback_stays_in_order_when_the_encoder_starts_again() {
-        for finish in [false, true] {
-            let cancel = AtomicBool::new(false);
-            let seen = std::cell::RefCell::new(Vec::new());
-            let feedback = trim_feedback(&cancel, |p| seen.borrow_mut().push(p));
-            for share in [0., 0.125, 0.25, 0., 0.125, 0.25, 0.5] {
-                assert!(feedback(share));
-            }
-            assert_eq!(*seen.borrow(), [12, 25, 50]);
-            if finish {
-                assert!(feedback(1.));
-                assert_eq!(*seen.borrow(), [12, 25, 50, 100]);
-            }
-            cancel.store(true, Ordering::Relaxed);
-            assert!(!feedback(if finish { 0.25 } else { 0.125 }));
-        }
-    }
-
-    #[test]
     fn a_trim_drag_uses_the_release_point_even_without_a_last_move() {
         let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
         let window =

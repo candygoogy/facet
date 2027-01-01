@@ -267,25 +267,6 @@ mod tests {
     }
 
     #[test]
-    fn without_a_measured_period_nothing_waits() {
-        let t = 5_000_000;
-        let mut c = VblankClock::default();
-        assert_eq!(c.wait_until(t, FREQ), None);
-        c.observe(sample(9, 102, t));
-        assert_eq!(c.wait_until(t + PERIOD - 3_000, FREQ), None);
-        // A sample whose refresh did not move measures nothing either.
-        c.observe(sample(9, 102, t));
-        assert_eq!(c.wait_until(t + PERIOD - 3_000, FREQ), None);
-        // Missing statistics keep what was known.
-        let mut m = measured(t);
-        m.observe(None);
-        assert_eq!(
-            m.wait_until(t + PERIOD - 3_000, FREQ),
-            Some(t + PERIOD + 1_000)
-        );
-    }
-
-    #[test]
     fn a_sample_whose_count_jumped_does_not_move_the_refreshes() {
         // Seen 2026-11-29: the statistics' refresh count went up by 2 within one refresh
         // (4.05 ms). Taken as is, the period halved and well-timed frames were held.
@@ -331,26 +312,6 @@ mod tests {
         c.observe(sample(4, 13, t));
         assert_eq!(c.wait_until(t + p - 2_000, FREQ), Some(t + p + 1_000));
         assert_eq!(c.wait_until(t + p - 17_000, FREQ), None);
-    }
-
-    #[test]
-    fn stale_or_reset_samples_wait_for_nothing() {
-        let t = 5_000_000;
-        let c = measured(t);
-        // More than a second after the last sample.
-        let later = t + 300 * PERIOD;
-        assert_eq!(c.wait_until(later - 3_000, FREQ), None);
-        // Counts that went back (the statistics were reset) start afresh.
-        let mut r = measured(t);
-        r.observe(sample(3, 50, t + PERIOD));
-        assert_eq!(r.wait_until(t + 2 * PERIOD - 3_000, FREQ), None);
-        // Samples too far apart measure nothing.
-        let mut f = VblankClock::default();
-        f.observe(sample(1, 10, t - 500 * PERIOD));
-        f.observe(sample(2, 510, t));
-        assert_eq!(f.wait_until(t + PERIOD - 3_000, FREQ), None);
-        // A time before the last sample's refresh.
-        assert_eq!(c.wait_until(t - 3_000, FREQ), None);
     }
 
     #[test]

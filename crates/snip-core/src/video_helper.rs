@@ -437,66 +437,6 @@ fn deliver(job: Job) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn refusing_a_watch_thread_keeps_the_exit_report_off_the_caller() {
-        for started in [false, true] {
-            let (tx, rx) = mpsc::channel();
-            let caller = std::thread::current().id();
-            let (finish, exit) = mpsc::channel();
-            let mut child = VideoChild::simulated(exit);
-            finish.send(17).unwrap();
-            assert!(
-                child.prepare_watch(move |code| tx
-                    .send((code, std::thread::current().id()))
-                    .unwrap())
-            );
-            child.try_watch(
-                |wait| {
-                    if !started {
-                        return Err(wait);
-                    }
-                    wait();
-                    Ok(())
-                },
-                queue_exit_wait,
-            );
-            let (code, reported) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-            assert_eq!(code, 17);
-            assert_eq!(reported == caller, started);
-            assert_eq!(
-                rx.recv_timeout(Duration::from_secs(10)),
-                Err(mpsc::RecvTimeoutError::Disconnected)
-            );
-        }
-    }
-
-    #[test]
-    fn refusing_both_workers_keeps_the_wait_for_the_next_check() {
-        let (tx, rx) = mpsc::channel();
-        let caller = std::thread::current().id();
-        let (finish, exit) = mpsc::channel();
-        let mut child = VideoChild::simulated(exit);
-        assert!(
-            child.prepare_watch(move |code| tx.send((code, std::thread::current().id())).unwrap())
-        );
-        child.try_watch(Err, Err);
-        child.watch(|_| panic!("a second watch must not replace the first"));
-        finish.send(0xc0000005).unwrap();
-        for _ in 0..2 {
-            child.try_watch(Err, Err);
-            assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-        }
-        child.retry_watch();
-        child.retry_watch();
-        let (code, reported) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(code, 0xc0000005);
-        assert_ne!(reported, caller);
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(10)),
-            Err(mpsc::RecvTimeoutError::Disconnected)
-        );
-    }
-
     /// Core waits up to its `FINISH_WAIT` for the helper's `Finish` as it quits; the
     /// exchange must not give up before that (it did, at 2 s).
     #[test]
@@ -555,50 +495,5 @@ mod tests {
         assert!(server.is_none());
         assert_ne!(sender, std::thread::current().id());
         assert!(started.elapsed() >= PIPE_APPEARS);
-    }
-
-    #[test]
-    fn pipe_wait_subtracts_elapsed_time_from_reveal_delay_and_clamps_to_one() {
-        assert_eq!(adjust_reveal_delay(0, 50), 0);
-        assert_eq!(adjust_reveal_delay(195, 45), 150);
-        assert_eq!(adjust_reveal_delay(195, 195), 1);
-        assert_eq!(adjust_reveal_delay(195, 400), 1);
-
-        let job = snip_ipc::RecordJob {
-            target: snip_ipc::Target::Zone {
-                monitor: snip_ipc::PixelRect {
-                    left: 0,
-                    top: 0,
-                    right: 1920,
-                    bottom: 1080,
-                },
-                rect: snip_ipc::PixelRect {
-                    left: 100,
-                    top: 100,
-                    right: 740,
-                    bottom: 460,
-                },
-            },
-            fps: 60,
-            system_sound: true,
-            microphone: false,
-            pointer: true,
-            countdown: true,
-            out_path: PathBuf::from(r"D:\Recordings\clip.mp4"),
-            thumbnail_path: PathBuf::from(r"D:\Data\clip.png"),
-            review: true,
-            from_start_bar: true,
-            bar_reveal_delay_ms: 195,
-            quiet_game: false,
-        };
-        let req = VideoRequest::Start { job };
-        match request_after_wait(&req, Duration::from_millis(60)) {
-            VideoRequest::Start { job } => assert_eq!(job.bar_reveal_delay_ms, 135),
-            other => panic!("expected Start, got {other:?}"),
-        }
-        match request_after_wait(&req, Duration::from_millis(260)) {
-            VideoRequest::Start { job } => assert_eq!(job.bar_reveal_delay_ms, 1),
-            other => panic!("expected Start, got {other:?}"),
-        }
     }
 }

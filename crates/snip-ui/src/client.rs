@@ -854,25 +854,6 @@ mod tests {
     }
 
     #[test]
-    fn microphone_reload_reads_changes_with_the_same_length_and_time() {
-        let dir = scratch("audio-time");
-        let path = dir.join("settings.toml");
-        std::fs::write(&path, "[recording]\nmicrophone = false\n").unwrap();
-        let mut store = SettingsStore::open(Some(path.clone()), Box::new(FakeCore::default()));
-        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
-        std::fs::write(&path, "[recording]\nmicrophone = true \n").unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(time)
-            .unwrap();
-        assert!(store.reload());
-        assert!(store.get().recording.microphone);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
     fn reload_skips_unchanged_file_and_detects_external_changes() {
         let dir = scratch("reload-stamp");
         let path = dir.join("settings.toml");

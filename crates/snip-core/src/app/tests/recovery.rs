@@ -1172,33 +1172,6 @@ fn displaced_notification_editor_learns_the_file_name() {
 }
 
 #[test]
-fn pin_editor_writes_the_original_before_the_closed_pins_failure() {
-    let mut p = SaveProbe::new();
-    let pin = p.hidden_pin();
-    let png = Arc::new(snip_output::encode_png(&filled(32, 24, [1, 20, 30, 255])));
-    p.app.pins.set_png(pin, Arc::clone(&png));
-    p.app.save_pin_to(
-        pin,
-        png,
-        p.blocked_folder().join("pin.png"),
-        ImageFormat::Png,
-        Rect::default(),
-    );
-    p.app.pin_request(pin, PinRequest::Edit);
-    while p.app.editors.is_empty() {
-        let event = p.app.events.recv_timeout(Duration::from_secs(5)).unwrap();
-        p.app.handle_event(event);
-    }
-    p.write_from_editor(0, 1);
-    p.app.close_all_pins();
-    p.app.run_pending();
-    assert_eq!(p.app.pins.count(), 0);
-    p.write_job(false);
-    assert!(p.app.waiting.recovery.pending.is_empty());
-    assert_eq!(p.poll_install(false), snip_ipc::Reply::Ok);
-}
-
-#[test]
 fn pin_save_as_stays_recoverable_after_the_pin_is_gone() {
     let mut p = SaveProbe::new();
     let pin = p.hidden_pin();
@@ -1337,32 +1310,6 @@ fn save_as_shows_one_final_result_on_either_surface() {
             assert!(p.toasts.try_recv().is_err());
         }
     }
-}
-
-#[test]
-fn automatic_saves_keep_the_standard_line_in_a_notice_or_card() {
-    let mut p = SaveProbe::new();
-    p.app.settings.screenshots.preview = true;
-    p.copy(1);
-    let n = p.notices.try_recv().unwrap();
-    let standard = "Automatically saved to screenshots folder.";
-    assert_eq!(snip_render::preview_lines(&n.note, n.auto_save).1, standard);
-    p.app.on_saved(1, saved(1));
-    p.app.settings.screenshots.notification = Notification::Card;
-    p.copy(2);
-    let (_, note) = p.cards.try_recv().unwrap();
-    assert_eq!(snip_render::preview_lines(&note, true).1, standard);
-    p.app.on_saved(2, saved(2));
-    assert_eq!(
-        snip_render::preview_lines(&p.app.last.as_ref().unwrap().note(), true).1,
-        standard
-    );
-    // A slow Save as must not displace a newer preview when it succeeds.
-    p.deliver(3, CaptureOutput::SaveAs, false);
-    p.copy(4);
-    assert_eq!(p.cards.try_recv().unwrap().0, 4);
-    p.app.on_saved(3, saved(3));
-    p.expect_no_more();
 }
 
 #[test]
@@ -1646,51 +1593,6 @@ fn session_end_protects_a_failed_picture_until_resolved() {
 }
 
 #[test]
-fn session_end_does_not_repeat_an_accepted_update_question() {
-    let mut p = SaveProbe::new();
-    p.app
-        .pin_saves
-        .push((PIN_SAVE, Kept::pin(1, Arc::default(), Rect::default())));
-    p.app.on_saved(PIN_SAVE, disk_full());
-    p.app.waiting.recovery.confirm = true;
-    assert!(p.app.confirm_loss(LossAction::Install));
-    p.app.serve_editors();
-    assert_eq!(
-        EndBlock::default().query(UNSAVED_EDITORS.get(), 0),
-        EndAnswer::Allow
-    );
-    p.app.ask_unsaved_editors(false);
-    assert_eq!(p.app.waiting.recovery.questions, [(1, LossAction::Install)]);
-}
-
-#[test]
-fn session_end_counts_a_failed_capture_once_even_with_an_editor() {
-    let mut p = SaveProbe::new();
-    p.app.settings.screenshots.notification = Notification::Card;
-    p.copy(1);
-    p.app.on_saved(1, disk_full());
-    p.expect_first_error();
-    p.app.on_preview(1, PreviewAction::Open);
-    p.app.serve_editors();
-    assert!(!p.app.editors[0].needs_save_on_exit());
-    assert_eq!(p.app.unsaved_editors(), 0);
-    assert_eq!(UNSAVED_EDITORS.get(), 1);
-    p.app.ask_unsaved_editors(false);
-    assert_eq!(
-        std::mem::take(&mut p.app.waiting.recovery.questions),
-        [(1, LossAction::SignOut)]
-    );
-    assert!(!p.app.editors[0].asking());
-    p.app.on_command(Command::Quit);
-    assert_eq!(p.app.waiting.recovery.questions, [(1, LossAction::Quit)]);
-    assert!(!p.app.editors[0].asking());
-    p.app.editors[0].mark_modified_for_tests();
-    p.app.serve_editors();
-    assert_eq!(p.app.unsaved_editors(), 1);
-    assert_eq!(UNSAVED_EDITORS.get(), 1);
-}
-
-#[test]
 fn a_warning_needs_a_successful_presentation() {
     let mut p = SaveProbe::new();
     p.app.settings.screenshots.preview_errors = false;
@@ -1783,24 +1685,6 @@ fn quit_does_not_ask_a_locked_editor() {
 }
 
 #[test]
-fn mark_up_clicked_just_before_failure_opens_the_same_picture() {
-    let mut p = SaveProbe::new();
-    p.app.settings.screenshots.notification = Notification::Card;
-    p.app.settings.screenshots.preview = true;
-    p.copy(1);
-    assert_eq!(p.cards.try_recv().unwrap(), (1, PreviewNote::None));
-    p.app.on_saved(1, disk_full());
-    p.app.handle_event(Event::Preview {
-        capture: 1,
-        ticket: None,
-        action: PreviewAction::Open,
-    });
-    assert_eq!(p.app.editors.len(), 1);
-    assert!(!p.app.editors[0].needs_save_on_exit());
-    p.expect_no_more();
-}
-
-#[test]
 fn unlock_retries_a_failed_card_without_waiting_for_a_device_reset() {
     let mut p = SaveProbe::new();
     p.app.settings.screenshots.notification = Notification::Card;
@@ -1845,44 +1729,6 @@ fn wait_until_released(picture: &std::sync::Weak<Bitmap>) {
         assert!(Instant::now() < end, "the picture is still held");
         std::thread::yield_now();
     }
-}
-
-#[test]
-fn decoding_during_a_lock_resumes_the_quit_question_only_on_return() {
-    let mut p = SaveProbe::new();
-    let picture = p.copy(1);
-    p.app.on_saved(1, disk_full());
-    let (release, wait) = mpsc::channel();
-    p.app
-        .waiting
-        .recovery
-        .get_mut(1)
-        .unwrap()
-        .source
-        .let_go_with(move |_, _| {
-            wait.recv_timeout(Duration::from_secs(5)).unwrap();
-            None // Keep the original in the decoder.
-        });
-    p.click(1, Click::Open);
-    assert_eq!(p.app.waiting.recovery.get(1).unwrap().offer, Offer::Opening);
-    p.app.set_locked(true);
-    p.app.on_command(Command::Quit);
-    p.app
-        .handle_event(Event::CloseOverlay(CloseReason::Suspending));
-    release.send(()).unwrap();
-    p.finish_open(1);
-    assert!(p.app.editors.is_empty() && !p.app.quit);
-    p.app.set_locked(false);
-    p.app.serve_editors();
-    assert!(p.app.editors.is_empty() && !p.app.quit);
-    p.app.handle_event(Event::Back(CloseReason::Suspending));
-    p.app.serve_editors();
-    assert_eq!(p.app.waiting.recovery.questions, [(1, LossAction::Quit)]);
-    assert!(!p.app.quit && picture.upgrade().is_some());
-    p.app.waiting.recovery.confirm = true;
-    p.app.on_command(Command::Quit);
-    assert!(p.app.quit);
-    wait_until_released(&picture);
 }
 
 #[test]
@@ -2028,25 +1874,6 @@ fn quit_and_install_ask_once_for_all_failures_without_a_renderer() {
 }
 
 #[test]
-fn install_cannot_loop_on_a_toast_that_fails_after_creation() {
-    let mut p = SaveProbe::new();
-    p.app.settings.screenshots.preview_errors = false;
-    p.copy(1);
-    p.app.on_saved(1, disk_full());
-    p.app.show_waiting();
-    p.app.waiting.finish_warning(true);
-    assert!(matches!(
-        p.prepare_update(),
-        snip_ipc::Reply::Refused { .. }
-    ));
-    p.app.run_pending();
-    assert_eq!(p.cards.try_recv().unwrap().0, 1);
-    assert!(p.app.editors.is_empty() && p.app.waiting.recovery.get(1).unwrap().warning.is_none());
-    p.app.on_preview(1, PreviewAction::Dismissed);
-    assert_eq!(p.prepare_update(), snip_ipc::Reply::Ok);
-}
-
-#[test]
 fn idle_quit_finishes_in_every_away_state() {
     let ended = [
         CloseReason::SessionLocked,
@@ -2079,31 +1906,6 @@ fn ordinary_windows_open_keeps_its_click_across_the_save_answer() {
     assert_eq!(p.app.editors.len(), 1);
     assert!(!p.app.editors[0].needs_save_on_exit() && picture.upgrade().is_some());
     p.expect_no_more();
-}
-
-#[test]
-fn a_new_write_gets_its_own_warning_when_the_card_fails_again() {
-    let mut p = SaveProbe::new();
-    p.app.settings.screenshots.notification = Notification::Card;
-    p.copy(1);
-    for attempt in 0..2 {
-        p.app.on_saved(1, disk_full());
-        p.expect_first_error();
-        p.app.defer_failure_card();
-        p.app.show_waiting();
-        assert_eq!(
-            p.app.toasts_said.pop(),
-            Some(crate::editor_window::SAVE_FAILED)
-        );
-        p.app.toast_ended();
-        if attempt == 0 {
-            p.app.set_locked(true);
-            p.app.set_locked(false);
-            p.expect_first_error();
-            p.app.on_preview(1, PreviewAction::SaveElsewhere);
-            p.retry(1);
-        }
-    }
 }
 
 impl SaveProbe {

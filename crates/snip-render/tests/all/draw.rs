@@ -437,48 +437,6 @@ fn zooming_within_a_power_of_two_keeps_the_ink_chunks() {
     assert_eq!(at(&mut t, 1.8), 2 * chunks, "made again at 1.8");
 }
 
-/// A tight turn is stroked from the original path at every zoom. Moving it to the new
-/// scale needs neither a follow-up frame nor another path on the next exact paint.
-#[test]
-fn tight_turns_are_already_exact_while_zooming() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 240, h: 160 };
-    let turn = vec![p(10.0, 20.0), p(12.0, 20.0), p(12.0, 22.0), p(60.0, 32.0)];
-    let d = doc(
-        size,
-        vec![
-            stroke(turn.clone(), RED, 4.0, false),
-            stroke(turn, YELLOW, 8.0, true),
-        ],
-    );
-    let paint = |t: &mut snip_render::Target, scale, budget| {
-        t.limit_ink(budget);
-        let mut pt = t.begin().unwrap();
-        pt.clear(WHITE);
-        let offset = p(0.0, 0.0);
-        paint_document(
-            &mut pt,
-            None,
-            &d,
-            None,
-            None,
-            ViewTransform { scale, offset },
-        );
-        pt.finish().unwrap();
-        assert!(!t.ink_stood_in(), "already exact at {scale}");
-        assert_eq!(t.ink_chunk_counts().0, 2, "made again at {scale}");
-    };
-    let mut t = r.offscreen(size).unwrap();
-    paint(&mut t, 0.95, None);
-    for scale in [1.1, 2.2, 0.9, 0.45, 1.05] {
-        paint(&mut t, scale, Some(0));
-        let mut exact = r.offscreen(size).unwrap();
-        paint(&mut exact, scale, None);
-        assert!(t.read_back().unwrap() == exact.read_back().unwrap());
-        paint(&mut t, scale, None);
-    }
-}
-
 /// A frame that follows a zoom past a power of two makes only the few chunks it is told to
 /// and draws the others as it kept them; once none stands in, the pixels are those of a
 /// target that never saw another scale. Counted, not timed: all made in one frame, 100

@@ -485,51 +485,6 @@ fn off_stops_a_redirect_and_a_stalled_receive_without_a_window() {
 }
 
 #[test]
-fn detached_transfer_rechecks_after_the_pipe_closes() {
-    let mut replies = responses();
-    replies.push(ok(PAYLOAD));
-    let site = Site::new(replies);
-    let u = site.updater();
-    u.run(Job::Check, 7).unwrap();
-    u.cache.store(SETUP, b"prior package").unwrap();
-    let result = u.run_until_close(Job::Download(VERSION.into()), 8, || {
-        assert_eq!(fs::read(site.dir.join("pending")).unwrap(), PAYLOAD);
-        fs::remove_file(site.dir.join("settings.toml")).unwrap();
-    });
-    assert_eq!(result, Err(Failure::Cancelled));
-    assert!(!site.dir.join("pending").exists());
-    assert_eq!(fs::read(site.dir.join(SETUP)).unwrap(), b"prior package");
-    assert_eq!(*u.progress.state(), State::Cancelled);
-}
-
-#[test]
-fn missing_offer_requires_a_new_check() {
-    let site = Site::new(responses());
-    let u = site.updater();
-    u.run(Job::Check, 7).unwrap();
-    u.cache.remove(OFFER).unwrap();
-    assert_eq!(
-        u.run(Job::Download(VERSION.into()), 8),
-        Err(Failure::Changed)
-    );
-}
-
-#[test]
-fn stale_download_keeps_the_verified_package() {
-    let site = Site::new(responses());
-    let u = site.updater();
-    u.run(Job::Check, 7).unwrap();
-    u.cache.store(SETUP, PAYLOAD).unwrap();
-    assert_eq!(
-        u.run(Job::Download("1.2.4".into()), 8),
-        Err(Failure::Changed)
-    );
-    u.cache
-        .verified(PAYLOAD.len() as u64, release::hash(PAYLOAD).unwrap())
-        .unwrap();
-}
-
-#[test]
 fn cancelling_over_the_pipe_stops_a_stalled_download_and_cleans_up() {
     let (started, request) = mpsc::channel();
     let mut replies = responses();

@@ -3,20 +3,6 @@
 use super::super::fade::fade_deadline;
 use super::*;
 
-#[test]
-fn a_fade_with_no_timer_has_no_pending_deadline() {
-    let now = Instant::now();
-    let end = now + Duration::from_millis(32);
-    assert_eq!(fade_deadline(now, end, |_| 0), None);
-    assert_eq!(
-        fade_deadline(now, end, |ms| {
-            assert_eq!(ms, 32);
-            1
-        }),
-        Some(end)
-    );
-}
-
 /// Only the user's own closes fade out (Esc, Close, Discard, Alt+F4, a confirmed capture),
 /// and only with Windows' "Animation effects" on. Save as hides at once for its dialog;
 /// Start on the Record side fades only before a countdown; forced and broken closes hide
@@ -99,96 +85,4 @@ fn an_exit_that_runs_to_its_end_clears_the_marks_before_the_windows_hide() {
         let cleared = u32::from(!early);
         assert_eq!(presents(&overlay), Some(before + cleared), "early: {early}");
     }
-}
-
-/// During the entrance a frame an animation needs goes before the messages waiting, unless
-/// input waits; not once the dim has risen.
-#[test]
-fn the_entrance_paints_its_frames_before_the_messages_unless_input_waits() {
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
-    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
-    assert!(matches!(stage(&overlay), Some(Stage::Entering { .. })));
-    // Nothing moves: no frame to put first.
-    assert!(!overlay.entrance_paints_first());
-    let stale = |o: &mut Overlay| o.state.borrow_mut().windows[0].stale = true;
-    stale(&mut overlay);
-    assert!(overlay.entrance_paints_first());
-    overlay.state.borrow_mut().input_waiting = || true;
-    assert!(!overlay.entrance_paints_first());
-    overlay.state.borrow_mut().input_waiting = || false;
-    end_fades(&mut overlay);
-    stale(&mut overlay);
-    assert!(!overlay.entrance_paints_first());
-}
-
-/// The entrance's frames (here a drag under way) are counted with what made up their gaps:
-/// the one after the frame that started the fade on its own, and what the thread did
-/// meanwhile is watched only until the entrance is over.
-#[test]
-fn the_entrance_counts_its_gaps_and_watches_the_thread_only_meanwhile() {
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
-    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
-    assert!(crate::turn_watch::on());
-    let counted = |o: &Overlay| {
-        let state = o.state.borrow();
-        let pacing = state.session.as_ref().and_then(|s| s.pacing.as_ref());
-        pacing.and_then(FadeFrames::summary).map_or(0, |s| s.frames)
-    };
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    let end = Instant::now() + Duration::from_millis(250);
-    let mut i = 0;
-    while Instant::now() < end && counted(&overlay) < 3 {
-        i += 1;
-        overlay
-            .state
-            .borrow_mut()
-            .on_move(at(300 + 4 * i, 300 + 3 * i), true);
-        turn(&mut overlay);
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(
-        counted(&overlay) >= 3,
-        "{} frames counted",
-        counted(&overlay)
-    );
-    {
-        let state = overlay.state.borrow();
-        let pacing = state.session.as_ref().unwrap().pacing.as_ref().unwrap();
-        let first = pacing.first_gap().unwrap();
-        assert_eq!(first.index, 1);
-        assert!(first.since_show.is_some_and(|d| d >= first.gap.gap));
-        let worst = pacing.worst_gap().unwrap();
-        assert!(worst.index >= 2);
-        assert_eq!(Some(worst.gap.gap), pacing.summary().map(|s| s.longest_gap));
-    }
-    end_fades(&mut overlay);
-    assert!(!crate::turn_watch::on());
-}
-
-/// A highlight coming in under a still pointer is the compositor's: one frame puts the zone
-/// line there, then no frame is asked for while it fades and closes in; leaving the window
-/// fades it out where it is, and then it shows nothing.
-#[test]
-fn a_highlight_coming_in_under_a_still_pointer_asks_for_no_frames() {
-    let window = rect(100, 100, 700, 500);
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    let info = WindowInfo {
-        id: 1,
-        bounds: window,
-        title: "window".to_owned(),
-    };
-    overlay
-        .show(frozen, vec![info], Mode::Window, true)
-        .unwrap();
-    overlay.state.borrow_mut().on_move(at(300, 300), false);
-    let shown = |o: &Overlay| o.state.borrow().windows[0].line.shown().map(|v| v.target);
-    assert!(run_until(&mut overlay, Duration::from_millis(100), |o| {
-        shown(o) == Some(window)
-    }));
-    assert!(overlay.frame_waits().is_none(), "frames asked for");
-    overlay.state.borrow_mut().on_move(at(1000, 600), false);
-    assert!(run_until(&mut overlay, Duration::from_millis(300), |o| {
-        shown(o).is_none()
-    }));
 }

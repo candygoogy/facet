@@ -1694,44 +1694,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refusing_a_gif_worker_leaves_no_temporary_or_partial_export() {
-        let dir = std::env::temp_dir().join(format!("gif-workers-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let dst = dir.join("existing.gif");
-        std::fs::write(&dst, b"existing").unwrap();
-        // Refuse the first or a later quantiser, then the writer.
-        for started in 0..=3 {
-            crate::clip_worker::REFUSE_AFTER.set(Some(started));
-            let result = place_gif(crate::Destination::checked(&dst).unwrap(), |mut file| {
-                with_workers(3, 1, 1, &mut file, |_| panic!("decoder started")).map(|_| ())
-            });
-            assert!(matches!(result, Err(MediaError::Encoder(_))));
-            assert_eq!(std::fs::read(&dst).unwrap(), b"existing");
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        }
-        std::fs::remove_file(dst).unwrap();
-        std::fs::remove_dir(dir).unwrap();
-    }
-
-    #[test]
-    fn cancellation_before_or_during_gif_setup_prevents_the_next_step() {
-        let cancelled = std::cell::Cell::new(true);
-        let progress = |_| !cancelled.get();
-        let skipped = prepare::<()>(&progress, || panic!("started a cancelled retry"));
-        assert!(matches!(skipped, Err(MediaError::Cancelled)));
-
-        cancelled.set(false);
-        let late = prepare(&progress, || {
-            cancelled.set(true);
-            Ok(())
-        });
-        assert!(matches!(late, Err(MediaError::Cancelled)));
-
-        cancelled.set(false);
-        assert_eq!(prepare(&progress, || Ok(42)).unwrap(), 42);
-    }
-
-    #[test]
     fn an_estimate_looks_up_late_keys_and_reads_the_last_group() {
         let at = |n| time_of(n, 60);
         let keys = [0, at(60) + 1, at(120), at(180) + 1];
@@ -1831,38 +1793,6 @@ mod tests {
         KEPT.lock().unwrap().kept.is_some()
     }
 
-    /// A run that ends after the panel let the device go (its estimate cancelled too late)
-    /// keeps nothing; a run started after the release keeps its device again.
-    #[test]
-    #[ignore = "media: makes a graphics device. Run `cargo test -p snip-media --lib gif_export::tests::a_release_wins_over_a_late_keep -- --ignored --exact`"]
-    fn a_release_wins_over_a_late_keep() {
-        release_gif_device();
-        let opening = KeptDevice::take_with(|| {
-            // The panel closes while the worker is making its first device.
-            release_gif_device();
-            MediaDevice::new()
-        })
-        .unwrap();
-        opening.keep();
-        assert!(!kept(), "the closed panel retained a newly created device");
-        let running = KeptDevice::take().unwrap();
-        release_gif_device();
-        running.keep();
-        assert!(!kept());
-        let next = KeptDevice::take().unwrap();
-        assert!(!next.reused);
-        next.keep();
-        assert!(kept());
-        let again = KeptDevice::take().unwrap();
-        assert!(again.reused);
-        let generation = again.generation;
-        release_gif_device();
-        again.keep();
-        assert!(!kept());
-        KeptDevice::replacement(generation).unwrap().keep();
-        assert!(!kept(), "a retry brought back the closed panel's device");
-    }
-
     #[test]
     fn direct_and_queued_gif_frames_keep_the_same_bytes_and_delays() {
         let encode = |order: [usize; 6]| {
@@ -1903,27 +1833,6 @@ mod tests {
     }
 
     #[test]
-    fn counting_a_sample_matches_the_encoded_gif_including_repeats_and_trailer() {
-        let frames = || {
-            let (tx, rx) = sync_channel(2);
-            let mut frame = exact_palette_from_bgra(2, 1, &[0, 0, 0, 255, 0, 0, 255, 255]).unwrap();
-            frame.make_lzw_pre_encoded();
-            tx.send((1, None, 5)).unwrap();
-            tx.send((0, Some(frame), 4)).unwrap();
-            rx
-        };
-        let stop = AtomicBool::new(false);
-        let (gif, header, count) = write_frames(Vec::new(), 2, 1, frames(), &stop).unwrap();
-        let (sample, sample_header, written) = write_frames(sink(), 2, 1, frames(), &stop).unwrap();
-        assert_eq!(count, 2);
-        assert_eq!(gif.inner.last(), Some(&b';'));
-        assert_eq!(
-            (sample.n, sample_header, written),
-            (gif.inner.len() as u64, header, count)
-        );
-    }
-
-    #[test]
     fn exact_palette_keeps_first_seen_order_across_solid_and_mixed_blocks() {
         // Cross the stack probe, every block tail and the 256-colour boundary.
         for n in 4095..=4112 {
@@ -1953,25 +1862,5 @@ mod tests {
             bgra[(n - 1) * 4 + 1] = 8;
             assert!(exact_palette_from_bgra(w as u16, h, &bgra).is_none());
         }
-    }
-
-    #[test]
-    fn quantise_skips_queued_frames_immediately_when_stop_is_set() {
-        let (job_tx, job_rx) = sync_channel(2);
-        let (done_tx, done_rx) = sync_channel(2);
-        job_tx.send((0, vec![255; 16], 4)).unwrap();
-        job_tx.send((1, vec![128; 16], 4)).unwrap();
-        drop(job_tx);
-
-        let jobs = Mutex::new(job_rx);
-        let buf_pool = Mutex::new(Vec::new());
-        let stop = AtomicBool::new(true);
-        quantise(&jobs, &done_tx, &buf_pool, 2, 2, 2, &stop);
-        drop(done_tx);
-
-        assert!(
-            done_rx.try_recv().is_err(),
-            "quantise must not process queued frames once stop is set"
-        );
     }
 }

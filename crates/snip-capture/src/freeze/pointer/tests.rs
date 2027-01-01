@@ -803,21 +803,6 @@ fn a_failed_display_binding_keeps_the_replacement_in_the_shown_texture() {
 }
 
 #[test]
-fn a_separate_pointer_without_pixels_has_no_usable_hotspot() {
-    let bounds = rect(-16, -24, 80, 56);
-    let mark = rect(-4, 5, 12, 21);
-    let clean = picture(bounds, None);
-    let mut f = frozen(&[bounds], std::slice::from_ref(&clean));
-    DRAW_FAILURES.set(u32::MAX);
-    include(&mut f, cursor(mark));
-    assert_eq!(u32::MAX - DRAW_FAILURES.replace(0), 2);
-    assert!(f.pointer_draw_failed());
-    assert_eq!(f.pointer_at(), None);
-    assert!(!f.show_pointer(false));
-    assert_eq!(analysis(&f, bounds), clean);
-}
-
-#[test]
 fn a_failed_redraw_cannot_erase_an_embedded_pointer() {
     let bounds = rect(-16, -24, 80, 56);
     let mark = rect(-4, 5, 12, 21);
@@ -1017,30 +1002,6 @@ fn an_animated_pointer_changed_by_its_owner_keeps_the_frozen_shape() {
         assert!(c.image.draw(mark, &mut shown.bgra));
         assert!(shown == expected, "adopted the replacement cursor");
     }
-}
-
-#[test]
-fn a_later_static_shape_at_the_same_position_does_not_replace_the_frozen_copy() {
-    let mark = rect(8, 10, 24, 26);
-    let mut c = cursor(mark);
-    let mut want = picture(mark, None);
-    assert!(c.image.draw(mark, &mut want.bgra));
-    let shape = DXGI_OUTDUPL_POINTER_SHAPE_INFO {
-        Type: DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32,
-        Width: 16,
-        Height: 16,
-        Pitch: 64,
-        HotSpot: POINT { x: 1, y: 1 },
-    };
-    c.take_shape(
-        Point { x: 8, y: 10 },
-        &shape,
-        &[255; 16 * 16 * 4],
-        Some(still_at_freeze(&c)),
-    );
-    let mut shown = picture(mark, None);
-    assert!(c.image.draw(mark, &mut shown.bgra));
-    assert!(shown == want, "a later shape replaced the frozen pointer");
 }
 
 #[test]

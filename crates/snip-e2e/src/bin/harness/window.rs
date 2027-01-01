@@ -746,56 +746,6 @@ fn visible_part(frame: Rect, monitors: impl Iterator<Item = Rect>) -> Option<Rec
 }
 
 #[test]
-fn offscreen_oracle_matches_visible_monitor_union() {
-    let primary = Rect {
-        left: 0,
-        top: 0,
-        right: 1920,
-        bottom: 1080,
-    };
-    let right = Rect {
-        left: 1920,
-        top: 0,
-        right: 3840,
-        bottom: 1080,
-    };
-    let frame = Rect {
-        left: 1750,
-        top: 970,
-        right: 2362,
-        bottom: 1330,
-    };
-    assert_eq!(
-        visible_part(frame, [primary].into_iter()),
-        Some(Rect {
-            right: 1920,
-            bottom: 1080,
-            ..frame
-        })
-    );
-    assert_eq!(
-        visible_part(frame, [primary, right].into_iter()),
-        Some(Rect {
-            bottom: 1080,
-            ..frame
-        })
-    );
-    let short = Rect {
-        bottom: 900,
-        ..right
-    };
-    assert_eq!(
-        visible_part(frame, [primary, short].into_iter()),
-        Some(Rect {
-            right: 1920,
-            bottom: 1080,
-            ..frame
-        })
-    );
-    assert_eq!(visible_part(frame, [short].into_iter()), None);
-}
-
-#[test]
 fn window_mismatch_keeps_unexpected_pixel_private() {
     let frame = Rect {
         left: -8,

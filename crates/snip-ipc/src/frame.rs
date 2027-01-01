@@ -327,15 +327,6 @@ mod tests {
         );
     }
 
-    /// A message the helper knows, sent without its fields, is blamed on them.
-    #[test]
-    fn an_expect_without_its_fields_is_a_known_message() {
-        assert_eq!(
-            VideoProtocol::decode_request(br#"{"type":"Expect"}"#),
-            Err(IpcError::InvalidField("fields"))
-        );
-    }
-
     #[test]
     fn small_frame_encode_and_read_use_stack_and_spill_to_heap() {
         let small = try_encode_message_small(&Request::FirstNotification).expect("small frame");

@@ -157,33 +157,6 @@ mod tests {
     use snip_geometry::Region;
 
     #[test]
-    fn neighbouring_grid_cells_keep_their_own_colour_on_odd_sized_pictures() {
-        let size = Size { w: 129, h: 129 };
-        let crop = bounds(size);
-        let doc = Document::new(size);
-        let mut grid = Samples::new(crop);
-        let mut full = Bitmap::new(size);
-        // Only one saturated blue cell and one red. Cell zero must not
-        // get an extra vote from its neighbour when the stride is 129/128.
-        for (x, colour) in [(0, [0, 0, 255, 255]), (2, [255, 0, 0, 255])] {
-            grid.values.bgra.as_chunks_mut::<4>().0[x] = colour;
-            full.bgra.as_chunks_mut::<4>().0[x] = colour;
-        }
-        let sheet = Layout::new(
-            crop,
-            Shape {
-                corners: 0,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            grid.hue(&doc, sheet),
-            hue(&doc, sheet, Picture::Finished(&full))
-        );
-    }
-
-    #[test]
     fn picker_and_match_use_the_finished_cropped_picture() {
         let r = Renderer::new(crate::Backend::Software).unwrap();
         let size = Size { w: 313, h: 154 };

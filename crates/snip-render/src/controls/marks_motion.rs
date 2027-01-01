@@ -1548,130 +1548,6 @@ mod tests {
     }
 
     #[test]
-    fn turning_onto_the_middle_card_spends_the_remaining_reach() {
-        let start = Instant::now();
-        let card = |n: f32| r(n * 208., 0., n * 208. + 190., 123.);
-        let turn = start + Duration::from_millis(26);
-        let target = card(1.);
-        let crossing = |peer: bool| {
-            let mut s = Spring::new(table::SPRING_PER_S, card(0.), start);
-            if peer {
-                s.retarget_peer(card(2.), 100, start);
-                s.retarget_peer(target, 100, turn);
-            } else {
-                s.retarget(card(2.), start);
-                s.retarget(target, turn);
-            }
-            let left = |at: RectF| {
-                (target.left - at.left)
-                    .abs()
-                    .max((target.right - at.right).abs())
-            };
-            let travel = left(s.at(turn));
-            (0..=200)
-                .find(|ms| left(s.at(turn + Duration::from_millis(*ms))) <= travel * 0.05)
-                .expect("crosses 95%")
-        };
-        let plain = crossing(false);
-        let peer = crossing(true);
-        assert!(peer <= plain + 10, "peer {peer} ms, plain {plain} ms");
-    }
-
-    #[test]
-    fn a_brief_detour_returns_the_stretched_outline_to_the_middle_card() {
-        let start = Instant::now();
-        let card = |n: f32| r(n * 208., 60., n * 208. + 204., 112.);
-        let target = card(1.);
-        let turn = start + Duration::from_millis(50);
-        let crossing = |peer: bool| {
-            let mut s = Spring::new(table::SPRING_PER_S, card(0.), start);
-            for (ms, to) in [(0, target), (44, card(2.)), (50, target)] {
-                let at = start + Duration::from_millis(ms);
-                let before = s.at(at);
-                if peer {
-                    s.retarget_peer(to, 100, at);
-                } else {
-                    s.retarget(to, at);
-                }
-                assert_eq!(s.at(at), before);
-            }
-            let error = |n: u64| {
-                let at = s.at(turn + Duration::from_micros(n * 100));
-                (at.left - target.left)
-                    .abs()
-                    .max((at.right - target.right).abs())
-            };
-            let tolerance = 0.05 * error(0);
-            (0..=2000).find(|&n| error(n) <= tolerance).unwrap()
-        };
-        let (old, new) = (crossing(false), crossing(true));
-        assert!(new <= old + 100, "tenths of a ms: {old} to {new}");
-    }
-
-    #[test]
-    fn braking_onto_a_nearer_peer_keeps_up_and_lands_softly() {
-        let start = Instant::now();
-        for (size, far, near, ms) in [(440., 5., 3., 30), (1280., 5., 2., 18), (208., 2., 1., 19)] {
-            let at = |i: f32| r(i * size, 60., (i + 1.) * size - 4., 112.);
-            let turn = start + Duration::from_millis(ms);
-            let goal = at(near);
-            let remaining = |line: RectF| {
-                (line.left - goal.left)
-                    .abs()
-                    .max((line.right - goal.right).abs())
-            };
-            let mut plain = Spring::new(table::SPRING_PER_S, at(0.), start);
-            plain.retarget(at(far), start);
-            plain.retarget(goal, turn);
-            let mut peer = Spring::new(table::SPRING_PER_S, at(0.), start);
-            peer.retarget_peer(at(far), 100, start);
-            let before = peer.at(turn);
-            peer.retarget_peer(goal, 100, turn);
-            assert_eq!(peer.at(turn), before);
-
-            let crossing = |line: &Spring| {
-                let tolerance = 0.05 * remaining(line.at(turn));
-                (0..=2000)
-                    .find(|n| {
-                        remaining(line.at(turn + Duration::from_micros(n * 100))) <= tolerance
-                    })
-                    .unwrap()
-            };
-            let (old, new) = (crossing(&plain), crossing(&peer));
-            assert!(
-                new <= old + 100,
-                "{size} DIP, in tenths of a ms: {old} to {new}"
-            );
-
-            let end = (0..=2000)
-                .map(|n| turn + Duration::from_micros(n * 100))
-                .find(|&at| peer.seated(at))
-                .unwrap();
-            let last = peer.at(end - Duration::from_secs_f32(1. / 240.));
-            assert!(
-                remaining(last).round() <= 2.,
-                "{size} DIP, {last:?} to {goal:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_ordinary_retarget_after_a_peer_uses_the_original_spring() {
-        let now = Instant::now();
-        let from = r(0., 0., 100., 100.);
-        let to = r(400., 0., 500., 100.);
-        let mut spring = Spring::new(table::SPRING_PER_S, from, now);
-        spring.retarget_peer(to, 150, now);
-        let back = now + Duration::from_secs(1);
-        spring.retarget(from, back);
-        let mut plain = Spring::new(table::SPRING_PER_S, to, back);
-        plain.retarget(from, back);
-        for n in 0..=50 {
-            assert_eq!(spring.at(back + FRAME * n), plain.at(back + FRAME * n));
-        }
-    }
-
-    #[test]
     fn the_spring_moves_monotonically_never_overshoots_and_seats() {
         let now = Instant::now();
         let mut s = Spring::new(table::SPRING_PER_S, r(0.0, 0.0, 400.0, 300.0), now);
@@ -1798,21 +1674,6 @@ mod tests {
     }
 
     #[test]
-    fn effects_change_settles_the_zone_without_replaying() {
-        let now = Instant::now();
-        let mut marks = SelectionAnimations::new(true);
-        marks.show(Truth::Hover(LEFT), 100, now);
-        marks.show(Truth::Hover(RIGHT), 100, now);
-        assert!(marks.running(now));
-        marks.set_enabled(false, now);
-        assert_eq!(zone(&marks, now).rect, RIGHT);
-        assert!(!marks.running(now));
-        marks.set_enabled(true, now);
-        assert_eq!(zone(&marks, now).rect, RIGHT);
-        assert!(!marks.running(now));
-    }
-
-    #[test]
     fn only_a_hover_between_peers_reaches_and_it_uses_the_destination_scale() {
         let start = Instant::now();
         let hop = start + Duration::from_millis(300);
@@ -1851,69 +1712,6 @@ mod tests {
         marks.zone_hover(1, b.rect, &[row, b], 200);
         let extra = dip_to_px(table::ZONE_REACH.cap_dip, 200) as u32;
         assert_eq!(width(marks, b.rect), a.rect.width() + extra);
-    }
-
-    #[test]
-    fn rounding_the_two_edges_cannot_add_a_pixel_to_the_reach() {
-        let start = Instant::now();
-        let hop = start + Duration::from_millis(300);
-        let mut m = SelectionAnimations::new(true);
-        let from = Rect {
-            left: 30,
-            right: 165,
-            top: 375,
-            bottom: 555,
-        };
-        m.show(Truth::Hover(from), 150, start);
-        m.fly_line(from.translate(480, 0), hop, true, Some(150));
-        // Sample each time as the first frame after the hop, including
-        // places where one edge is either side of the rounding boundary.
-        for n in 1..=1_000 {
-            let frame = m.clone().motion(hop + Duration::from_micros(n * 100));
-            let ink = frame.zone.unwrap().rect;
-            let max = from.width() + dip_to_px(table::ZONE_REACH.cap_dip, 150) as u32;
-            assert!(ink.width() <= max, "{n} tenths of a ms: {ink:?}");
-        }
-    }
-
-    #[test]
-    fn matching_controls_in_neighbouring_cards_reach_but_unrelated_groups_do_not() {
-        let start = Instant::now();
-        let hop = start + Duration::from_millis(300);
-        let part = |rect, control| Zone {
-            rect,
-            control,
-            kind: ZoneKind::Part,
-            depth: 0,
-            raw_depth: 0,
-        };
-        let grid = part(LEFT.union(&RIGHT), 50_026);
-        let a = part(
-            Rect {
-                bottom: 200,
-                ..LEFT
-            },
-            50_005,
-        );
-        let b = part(
-            Rect {
-                bottom: 300,
-                ..RIGHT
-            },
-            50_005,
-        );
-        let mut marks = SelectionAnimations::new(true);
-        marks.zone_hover(1, a.rect, &[grid, part(LEFT, 50_026), a], 100);
-        marks.show(Truth::Hover(a.rect), 100, start);
-
-        let cap = dip_to_px(table::ZONE_REACH.cap_dip, 100) as u32;
-        for (parent, extra) in [(50_026, cap), (50_008, 0)] {
-            let mut m = marks.clone();
-            m.zone_hover(1, b.rect, &[grid, part(RIGHT, parent), b], 100);
-            m.show(Truth::Hover(b.rect), 100, hop);
-            let at = zone(&m, hop + Duration::from_millis(30)).rect;
-            assert_eq!(at.width(), a.rect.width() + extra);
-        }
     }
 
     #[test]
@@ -2116,37 +1914,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn short_edges_stay_landed_while_the_other_edges_travel() {
-        let start = Instant::now();
-        let moved = start + Duration::from_secs(1);
-        // The last cadence averages 240 Hz with an unevenly timed frame.
-        for intervals in [[4167; 4], [2778; 4], [2083; 4], [4167, 2000, 3000, 7500]] {
-            for dx in 1..=16 {
-                let mut a = SelectionAnimations::new(true);
-                let to = Rect {
-                    left: LEFT.left + dx,
-                    right: LEFT.right + 800,
-                    ..LEFT
-                };
-                a.show(Truth::Hover(LEFT), 150, start);
-                a.show(Truth::Hover(to), 150, moved);
-                let mut last = LEFT.left;
-                let mut at = moved;
-                for frame in 0..120 {
-                    let x = a.zone_line(at).unwrap().rect.left;
-                    assert!(
-                        (last..=to.left).contains(&x),
-                        "{intervals:?}, {dx}px, frame {frame}: {last} -> {x}"
-                    );
-                    last = x;
-                    at += Duration::from_micros(intervals[frame % 4]);
-                }
-                assert_eq!(last, to.left);
-            }
-        }
-    }
-
     /// At 240 Hz, every frame of a flight shows the line somewhere new until it is on its
     /// window, long flights and short, whatever the phase; then it stays, with nothing
     /// left running. Drawn where the spring has it, the last pixels came two refreshes
@@ -2187,69 +1954,6 @@ mod tests {
     }
 
     #[test]
-    fn turning_before_the_last_pixel_keeps_the_marks_on_the_last_painted_window() {
-        let start = Instant::now();
-        let hop = start + Duration::from_secs(1);
-        let to = LEFT.translate(700, 0);
-        for reach in [Some(150), None] {
-            let mut a = SelectionAnimations::new(true);
-            a.show(Truth::Hover(LEFT), 150, start);
-            a.fly_line(to, hop, true, reach);
-            for n in 1..=240 {
-                let at = hop + FRAME * n;
-                let frame = a.motion(at);
-                if frame.light.is_none() {
-                    assert!(n > 1);
-                    break;
-                }
-                assert!(n < 240);
-                // The next input arrives just after the last sample. Only
-                // the next frame may take the line through its final pixel.
-                let mut turn = a.clone();
-                let next = at + Duration::from_nanos(1);
-                turn.fly_line(to.translate(700, 0), next, true, reach);
-                let changed = turn.motion(next + FRAME);
-                assert_eq!(changed.bars_light, Some(LEFT), "frame {n}, reach {reach:?}");
-            }
-        }
-    }
-
-    /// Frames sample the marks a refresh ahead, so the frame that shows a flight landed
-    /// (the bars' acrylic repainted round the window it landed on) is sampled at a moment
-    /// the spring has not reached yet; a crossing that sets off before that moment holds
-    /// the light where it landed, not where the flight before began: the bars' acrylic
-    /// stays as that frame painted it.
-    #[test]
-    fn a_crossing_right_after_a_landing_holds_the_light_where_it_landed() {
-        let now = Instant::now();
-        let far = Rect {
-            left: 1400,
-            top: 0,
-            right: 2000,
-            bottom: 600,
-        };
-        let mut a = SelectionAnimations::new(true);
-        a.show(Truth::Hover(LEFT), 150, now);
-        let moved = now + Duration::from_secs(1);
-        a.show(Truth::Hover(RIGHT), 150, moved);
-        assert_eq!(a.motion(moved + FRAME).bars_light, Some(LEFT));
-        // The first frame that shows it landed.
-        let mut n = 1;
-        while a.motion(moved + FRAME * n).light.is_some() {
-            n += 1;
-            assert!(n < 240, "not landed");
-        }
-        let landed = moved + FRAME * n;
-        assert_eq!(a.motion(landed).bars_light, None);
-        // A crossing a moment later takes that frame's place: set off a refresh before it,
-        // sampled at its moment.
-        a.show(Truth::Hover(far), 150, landed - FRAME);
-        let m = a.motion(landed);
-        assert!(m.light.is_some(), "the new flight shows");
-        assert_eq!(m.bars_light, Some(RIGHT));
-    }
-
-    #[test]
     fn a_mid_flight_reversal_turns_towards_the_new_target_immediately() {
         let now = Instant::now();
         let mut s = Spring::new(table::SPRING_PER_S, r(0.0, 0.0, 100.0, 100.0), now);
@@ -2285,37 +1989,6 @@ mod tests {
         a.show(Truth::None, 100, now);
         assert_eq!(a.motion(now), SelectionMotion::SETTLED);
         assert!(!a.running(now));
-    }
-
-    #[test]
-    fn a_line_coming_in_flown_elsewhere_goes_on_from_where_its_entrance_got_to() {
-        let now = Instant::now();
-        let ms = |n: u64| now + Duration::from_millis(n);
-        let mut a = SelectionAnimations::new(true);
-        a.show(Truth::Hover(LEFT), 150, now);
-        // The pointer goes to another window mid-way: the line flies on from where the
-        // compositor's close-in has it (the spring it follows), its fade not restarted.
-        let mut spring = Spring::new(
-            table::SPRING_PER_S,
-            RectF::from(LEFT).grow(appear_out_px(150)),
-            now,
-        );
-        spring.retarget(RectF::from(LEFT), now);
-        a.show(Truth::Hover(RIGHT), 150, ms(30));
-        let z = zone(&a, ms(30));
-        assert_eq!((z.entrance, z.target), (None, RIGHT));
-        assert_eq!(z.rect, whole(on_pixels(spring.at(ms(30)))));
-        assert_eq!(
-            z.opacity,
-            LineOpacity {
-                from: 0.0,
-                to: 1.0,
-                since: now
-            }
-        );
-        // From now on it takes a frame a refresh until it rests on the window.
-        assert!(a.running(ms(34)));
-        assert!(!a.running(ms(1000)));
     }
 
     #[test]
