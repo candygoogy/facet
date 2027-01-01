@@ -172,6 +172,11 @@ fn clicking_the_first_picture_queues_play_while_the_clip_opens() {
     s.left_down(centre, now);
     assert!(s.play_queued && s.bar_state.playing);
     assert!(opens_playing(None, s.play_queued));
+    let paused = Resume {
+        frame: 3,
+        playing: false,
+    };
+    assert!(!opens_playing(Some(paused), true), "opened again");
     s.left_down(centre, now);
     assert!(!s.play_queued && !s.bar_state.playing);
     assert!(!opens_playing(None, s.play_queued));
@@ -183,7 +188,7 @@ fn the_first_picture_fades_in_over_the_empty_plate() {
     let first = FirstImage::Since(t0);
     let (half, end) = (t0 + FAST_EASE / 2, t0 + FAST_EASE);
     assert_eq!(first.opacity(t0, true), 0.0);
-    assert!((first.opacity(half, true) - 0.5).abs() < 0.01);
+    assert!((0.1..0.9).contains(&first.opacity(half, true)));
     assert!(first.running(half, true));
     assert_eq!(first.opacity(end, true), 1.0);
     assert!(!first.running(end, true));

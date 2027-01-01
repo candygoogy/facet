@@ -599,6 +599,7 @@ fn apply_reloaded_settings_rejects_stale_write_generation() {
     stale.screenshots.copied_toast = true;
     let look = newest_look(&app, 0, stale.clone());
     assert!(!app.apply_current_settings(look), "the pipe reads it again");
+    assert!(!app.settings_reload_pending, "and nobody else");
     app.apply_reloaded_settings(newest_look(&app, 0, stale));
     assert!(
         !app.settings.screenshots.copied_toast,

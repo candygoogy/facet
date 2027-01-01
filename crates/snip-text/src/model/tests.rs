@@ -56,10 +56,12 @@ fn a_word_partly_covered_is_hidden() {
         height: None,
         rect: rect(0.0, 0.0, 600.0, 20.0),
     };
-    assert!(
-        is_redacted(&link, &[rect(597.0, 0.0, 700.0, 20.0)]),
-        "half of a long link's last letter"
-    );
+    for (left, right) in [(-8.0, 3.0), (597.0, 700.0)] {
+        assert!(
+            is_redacted(&link, &[rect(left, 0.0, right, 20.0)]),
+            "half a letter at one end of a long link"
+        );
+    }
     assert!(!is_redacted(w, &[rect(l - 5.0, t, l, b)]), "touching");
     assert!(!is_redacted(w, &[rect(r, t, r + 10.0, b)]), "touching");
     assert!(!is_redacted(w, &[]));
