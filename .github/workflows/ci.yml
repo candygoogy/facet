@@ -126,7 +126,7 @@ jobs:
       - name: cargo xtask boundaries
         run: cargo xtask boundaries
 
-      # Files, functions and copied blocks don't grow back (xtask/src/sizes.rs).
+      # Check code growth and public names used only inside their library (xtask/src/sizes.rs).
       - name: cargo xtask sizes
         run: cargo xtask sizes
 

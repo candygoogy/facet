@@ -389,3 +389,45 @@ fn a_line_the_list_cannot_have_is_reported() {
         assert!(Sizes::parse(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn public_items_need_a_use_outside_the_library() {
+    let check = |outside: &str| {
+        let files = [
+            ("crates/a/src/lib.rs", r#"
+                pub use inner::{old as renamed, unused as also_unused};
+                pub trait Interface {}
+                pub struct Example;
+                impl Example {
+                    pub const fn computed() {}
+                    pub const LIMIT: usize = 0;
+                    pub async fn fetch() {}
+                }
+                pub unsafe extern "C" fn callback() {}
+                pub static mut SLOT: usize = 0;
+                pub(crate) fn internal() {}
+                #[macro_export]
+                macro_rules! read { () => { $crate::inner::MARKER } }
+            "#.to_owned()),
+            ("crates/a/src/inner.rs", "pub fn old() {} pub fn unused() {} pub const MARKER: u8 = 0; fn local() { fetch(); }".into()),
+            ("crates/a/src/main.rs", "mod app;".into()),
+            ("crates/a/src/app/mod.rs", "pub fn program_only() { computed(); }".into()),
+            ("crates/a/src/bin/tool.rs", "pub fn another_program() { callback(); }".into()),
+            ("crates/a/build.rs", r#"println!("{LIMIT}");"#.into()),
+            ("crates/a/tests/all.rs", r#"use a::renamed; let s = "SLOT";"#.into()),
+            ("crates/b/src/lib.rs", format!("/* fetch */ // also_unused\nfn fetch_more() {{ {outside} }}")),
+        ];
+        Sizes::default().problems(&measure(&files))
+    };
+    let bad = check("");
+    assert_eq!(bad.len(), 2, "{bad:?}");
+    assert!(
+        bad.iter()
+            .any(|s| s.contains("lib.rs:8") && s.contains("fetch"))
+    );
+    assert!(
+        bad.iter()
+            .any(|s| s.contains("inner.rs:1") && s.contains("unused"))
+    );
+    assert!(check("fetch(); also_unused();").is_empty());
+}

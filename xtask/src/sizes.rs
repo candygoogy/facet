@@ -1,4 +1,5 @@
-//! Keeps the code from growing back into huge files, huge functions and copied blocks.
+//! Keeps files, functions and copied blocks from growing. Library functions and constants
+//! need a use outside their library to be public. That check has no allowance.
 //!
 //! A Rust file may have [`FILE_LINES`] lines, a function [`FN_LINES`], and no block of
 //! [`REPEAT_LINES`] lines of code may exist twice. What was already over a limit is listed
@@ -10,6 +11,8 @@
 //! after a move or a split the update gives the room that came free to its new place. It
 //! never raises the total of a kind, or lists a file or function longer than the longest one
 //! that shrank or went, so once the big pieces are gone there is no room for new ones.
+
+mod public;
 
 use std::collections::btree_map::Entry;
 use std::collections::hash_map::DefaultHasher;
@@ -76,7 +79,10 @@ type Name = (Kind, String);
 
 /// Everything over the limits.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Sizes(BTreeMap<Name, Item>);
+pub struct Sizes {
+    items: BTreeMap<Name, Item>,
+    violations: Vec<String>,
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Item {
@@ -89,13 +95,13 @@ impl Sizes {
     /// Adds to what has the same name: copied blocks of a file, or functions that exist once
     /// for each platform.
     fn add(&mut self, kind: Kind, name: String, lines: usize, place: String) {
-        let item = self.0.entry((kind, name)).or_default();
+        let item = self.items.entry((kind, name)).or_default();
         item.lines += lines;
         item.places.push(place);
     }
 
     fn lines(&self, name: &Name) -> Option<usize> {
-        self.0.get(name).map(|item| item.lines)
+        self.items.get(name).map(|item| item.lines)
     }
 
     /// Reads the list.
@@ -111,7 +117,7 @@ impl Sizes {
             match (kind, lines.and_then(|n| n.parse().ok()), name) {
                 (Some(kind), Some(lines), Some(name)) => {
                     let places = Vec::new();
-                    match sizes.0.entry((kind, name.trim_end().to_owned())) {
+                    match sizes.items.entry((kind, name.trim_end().to_owned())) {
                         Entry::Vacant(entry) => entry.insert(Item { lines, places }),
                         Entry::Occupied(_) => {
                             return Err(format!("line {}: `{name}` is there twice", index + 1));
@@ -129,7 +135,10 @@ impl Sizes {
         // Git may check a file out with either line ending, and a string can span lines.
         let texts: Vec<_> = files.iter().map(|f| f.1.replace("\r\n", "\n")).collect();
         let tokens: Vec<_> = texts.iter().map(|text| tokens(text)).collect();
-        let mut sizes = Self::default();
+        let mut sizes = Self {
+            violations: public::problems(files, &tokens),
+            ..Self::default()
+        };
         for (((path, _), text), tokens) in files.iter().zip(&texts).zip(&tokens) {
             let lines = text.lines().count();
             if lines > FILE_LINES {
@@ -158,8 +167,8 @@ impl Sizes {
 
     /// What `now` has that this list doesn't allow. Empty when the check passes.
     pub fn problems(&self, now: &Self) -> Vec<String> {
-        let mut problems = Vec::new();
-        for (name, Item { lines, places }) in &now.0 {
+        let mut problems = now.violations.clone();
+        for (name, Item { lines, places }) in &now.items {
             let (kind, listed) = (name.0, self.lines(name));
             if listed.is_some_and(|listed| *lines <= listed + kind.slack()) {
                 continue;
@@ -184,14 +193,17 @@ impl Sizes {
 
     /// The listed items that have shrunk or gone, so their numbers are out of date.
     pub fn outdated(&self, now: &Self) -> Vec<String> {
-        let changed = self.0.iter().filter_map(|(name, Item { lines: was, .. })| {
-            let lines = now.lines(name).unwrap_or_default();
-            let (kind, word, name) = (name.0, name.0.word(), &name.1);
-            (lines + kind.slack() < *was || lines == 0).then(|| match lines {
-                0 => format!("{word} {name} is gone or within the limit"),
-                _ => format!("{word} {name} went from {was} to {lines} lines"),
-            })
-        });
+        let changed = self
+            .items
+            .iter()
+            .filter_map(|(name, Item { lines: was, .. })| {
+                let lines = now.lines(name).unwrap_or_default();
+                let (kind, word, name) = (name.0, name.0.word(), &name.1);
+                (lines + kind.slack() < *was || lines == 0).then(|| match lines {
+                    0 => format!("{word} {name} is gone or within the limit"),
+                    _ => format!("{word} {name} went from {was} to {lines} lines"),
+                })
+            });
         changed.collect()
     }
 
@@ -200,7 +212,7 @@ impl Sizes {
     pub fn updated(&self, now: &Self) -> Result<Self, Vec<String>> {
         // By kind, the lines that came free, and how long a new place may be.
         let mut free: BTreeMap<Kind, (usize, usize)> = BTreeMap::new();
-        for (name, Item { lines: was, .. }) in &self.0 {
+        for (name, Item { lines: was, .. }) in &self.items {
             let left = now.lines(name).unwrap_or_default();
             if left < *was {
                 let (all, longest) = free.entry(name.0).or_default();
@@ -213,8 +225,8 @@ impl Sizes {
             }
         }
         let mut list = Self::default();
-        let (mut new, mut refused) = (Vec::new(), Vec::new());
-        for (name, item) in &now.0 {
+        let (mut new, mut refused) = (Vec::new(), now.violations.clone());
+        for (name, item) in &now.items {
             let (kind, lines, listed) = (name.0, item.lines, self.lines(name));
             let was = listed.unwrap_or_default();
             let (all, longest) = free.entry(kind).or_default();
@@ -223,7 +235,7 @@ impl Sizes {
             if listed.is_some() && need == 0 {
                 let places = item.places.clone();
                 let lines = was.min(lines);
-                list.0.insert(name.clone(), Item { lines, places });
+                list.items.insert(name.clone(), Item { lines, places });
             } else if listed.is_some() && kind != Kind::Repeat {
                 refused.push(format!("{} grew from {was} to {lines} lines", name.1));
             } else if need > *all || was + need > *longest {
@@ -244,7 +256,7 @@ impl Sizes {
             let more = (item.lines.min(*longest) - given).min(*all);
             *all -= more;
             let (lines, places) = (given + more, item.places.clone());
-            list.0.insert(name.clone(), Item { lines, places });
+            list.items.insert(name.clone(), Item { lines, places });
         }
         if refused.is_empty() {
             Ok(list)
@@ -257,7 +269,7 @@ impl Sizes {
 impl fmt::Display for Sizes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(HEADER)?;
-        for ((kind, name), item) in &self.0 {
+        for ((kind, name), item) in &self.items {
             writeln!(f, "{} {} {name}", kind.word(), item.lines)?;
         }
         Ok(())

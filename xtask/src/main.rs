@@ -15,7 +15,7 @@
 //! `cargo xtask boundaries` checks crate dependency boundaries (`boundaries.rs`),
 //! `cargo xtask paths` scans tracked files for local workspace paths (`paths.rs`),
 //! `cargo xtask sizes [--update]` keeps files, functions and copied blocks from growing
-//! (`sizes.rs`),
+//! and checks that public library items have outside callers (`sizes.rs`),
 //! `cargo xtask shipped` runs the shipped-programs check alone (`shipped.rs`), and
 //! `cargo xtask bench-diff <base> <new> [--fail-pct <N>]` compares two benchmark reports
 //! (`bench_diff.rs`).
@@ -525,7 +525,7 @@ fn check_sizes(root: &Path) -> Result<(), String> {
     }
     if !problems.is_empty() {
         return Err(format!(
-            "{} place(s) over the size limits. If you moved or split listed code, \
+            "{} growth check failure(s). If you moved or split listed code, \
              run `cargo xtask sizes --update`",
             problems.len()
         ));
