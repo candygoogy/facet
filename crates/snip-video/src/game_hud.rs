@@ -71,10 +71,13 @@ impl GameHud {
         self.clock.finish(outcome, now);
     }
 
-    /// Marks the HUD for repaint on the next frame (e.g. after a Windows theme change).
-    pub fn repaint(&mut self) {
-        self.painted = None;
-        self.stale = true;
+    /// Windows can change animation effects independently of the theme colours.
+    pub(crate) fn theme_changed(&mut self, animate: bool, colors_changed: bool, now: Instant) {
+        self.clock.set_animate(animate, now);
+        if colors_changed {
+            self.painted = None;
+            self.stale = true;
+        }
     }
 
     /// Whether the HUD needs a frame at `now`: actively animating, showing a different
@@ -234,6 +237,31 @@ mod tests {
         assert!(!hud.layer.shown());
         assert!(!hud.needs_frame(t_gone));
         assert!(hud.is_gone(t_gone));
+    }
+
+    #[test]
+    fn effects_off_settles_the_game_hud_without_replaying_motion() {
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let mut hud =
+            GameHud::new(&renderer, test_monitor(), 100, test_caps(), true, true).unwrap();
+        let start = Instant::now();
+        hud.start(start);
+        let now = start + Duration::from_millis(1850);
+        assert_eq!(hud.clock.phase(now), GameHudPhase::Collapse);
+        hud.theme_changed(false, false, now);
+        assert_eq!(hud.clock.phase(now), GameHudPhase::Live);
+        hud.set_paused(true, now);
+        assert!(!hud.clock.needs_frame(now));
+        hud.theme_changed(true, false, now);
+        assert_eq!(hud.clock.phase(now), GameHudPhase::Live);
+
+        hud.finish(GameHudOutcome::Saved, now);
+        assert_eq!(hud.clock.phase(now), GameHudPhase::FinishMorph);
+        hud.theme_changed(false, false, now);
+        assert_eq!(hud.clock.phase(now), GameHudPhase::FinishHold);
+        let end = hud.next_due(now).unwrap();
+        hud.theme_changed(true, false, now);
+        assert_eq!(hud.next_due(now), Some(end));
     }
 
     #[test]

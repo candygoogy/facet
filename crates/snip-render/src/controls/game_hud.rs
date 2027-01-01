@@ -529,6 +529,46 @@ impl GameHudClock {
         self.animate
     }
 
+    /// End motion immediately when effects turn off, without replaying it on re-enable.
+    pub fn set_animate(&mut self, on: bool, now: Instant) {
+        if self.animate == on {
+            return;
+        }
+        self.animate = on;
+        self.pause_changed = None;
+        let (since, enter, hold, exit) = match &mut self.state {
+            ClockState::Idle | ClockState::Gone => return,
+            ClockState::Discarding { .. } => {
+                self.state = ClockState::Gone;
+                return;
+            }
+            ClockState::Started { since } => {
+                let exit = if self.keep_dot {
+                    COLLAPSE_DURATION
+                } else {
+                    LEAVE_DURATION
+                };
+                (since, ENTER_DURATION, START_HOLD, exit)
+            }
+            ClockState::FinishEnter { since, outcome } => {
+                (since, ENTER_DURATION, outcome.hold(), LEAVE_DURATION)
+            }
+            ClockState::FinishMorph { since, outcome, .. } => {
+                (since, MORPH_DURATION, outcome.hold(), LEAVE_DURATION)
+            }
+        };
+        // Only the animated timeline includes the entrance and exit. Keep the time
+        // already spent holding, and skip an exit that has already happened.
+        if on {
+            if now >= *since + hold {
+                *since = now - hold - exit;
+            }
+            *since -= enter;
+        } else {
+            *since = (*since + enter).min(now);
+        }
+    }
+
     /// Starts the recording lifecycle at `now`: enters the Start pill, holds `1500 ms`, then
     /// either collapses to the corner badge (`keep_dot = true`) or fades out (`keep_dot = false`).
     pub fn start(&mut self, now: Instant) {
@@ -728,33 +768,16 @@ impl GameHudClock {
         if self.needs_frame(now) {
             return None;
         }
-        match self.state {
-            ClockState::Started { since } => {
-                let hold_end = if self.animate {
-                    since + ENTER_DURATION + START_HOLD
-                } else {
-                    since + START_HOLD
-                };
-                (now < hold_end).then_some(hold_end)
-            }
-            ClockState::FinishEnter { since, outcome } => {
-                let hold_end = if self.animate {
-                    since + ENTER_DURATION + outcome.hold()
-                } else {
-                    since + outcome.hold()
-                };
-                (now < hold_end).then_some(hold_end)
-            }
+        let (since, enter, hold) = match self.state {
+            ClockState::Started { since } => (since, ENTER_DURATION, START_HOLD),
+            ClockState::FinishEnter { since, outcome } => (since, ENTER_DURATION, outcome.hold()),
             ClockState::FinishMorph { since, outcome, .. } => {
-                let hold_end = if self.animate {
-                    since + MORPH_DURATION + outcome.hold()
-                } else {
-                    since + outcome.hold()
-                };
-                (now < hold_end).then_some(hold_end)
+                (since, MORPH_DURATION, outcome.hold())
             }
-            ClockState::Idle | ClockState::Discarding { .. } | ClockState::Gone => None,
-        }
+            ClockState::Idle | ClockState::Discarding { .. } | ClockState::Gone => return None,
+        };
+        let hold_end = since + hold + if self.animate { enter } else { Duration::ZERO };
+        (now < hold_end).then_some(hold_end)
     }
 
     /// Computes the frame to paint at `now`, or `None` when hidden (`Idle`, `HiddenLive`,

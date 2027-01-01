@@ -1210,9 +1210,8 @@ impl App {
     }
 
     /// Windows' theme or accent changed (heard by the bar's or a layer's window): the
-    /// countdown, the border and the record bar take it on their next frame. Clip windows
-    /// follow it themselves.
-    fn theme_changed(&mut self) {
+    /// recording windows take it on their next frame. Clip windows follow it themselves.
+    fn theme_changed(&mut self, now: Instant) {
         let animate = snip_win::animations_enabled();
         if animate != self.look.animate {
             info!(animate, "animation effects changed");
@@ -1229,7 +1228,11 @@ impl App {
         }
         let dark = snip_win::is_dark_mode();
         let accent = snip_render::contrast::accent_for_theme(dark);
-        if dark == self.look.dark && accent == self.look.accent {
+        let colors_changed = dark != self.look.dark || accent != self.look.accent;
+        if let Some(h) = &mut self.game_hud {
+            h.theme_changed(animate, colors_changed, now);
+        }
+        if !colors_changed {
             return;
         }
         info!(dark, "theme changed");
@@ -1243,9 +1246,6 @@ impl App {
         }
         if let Some(b) = &mut self.bar {
             b.set_theme(dark, accent);
-        }
-        if let Some(h) = &mut self.game_hud {
-            h.repaint();
         }
     }
 
@@ -2294,7 +2294,7 @@ impl App {
             self.follow_target();
         }
         if crate::layer::take_theme_change() {
-            self.theme_changed();
+            self.theme_changed(now);
         }
         for c in self.clip_windows() {
             c.turn(now);
