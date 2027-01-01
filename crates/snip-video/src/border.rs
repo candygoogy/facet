@@ -178,7 +178,7 @@ impl Border {
     pub fn needs_frame(&self, now: Instant) -> bool {
         let (shown, whole) = (self.layer.shown(), self.layer.whole());
         self.stale
-            || self.moved
+            || (self.moved && self.fade.shown() && self.here.shown())
             || fade_due(shown, whole, &[&self.fade, &self.here], now)
             || self.played != Some(self.paused)
     }
@@ -447,6 +447,30 @@ mod tests {
         assert_eq!(
             border.layer.rect(),
             border_place(last_zone, MONITOR, 100).window
+        );
+    }
+
+    #[test]
+    fn a_move_before_minimising_waits_for_restore_without_requesting_frames() {
+        let mut border = hidden_border(&software(), ZONE, false);
+        border.layer.present_immediate = true;
+        let now = Instant::now();
+        let accent = [215, 120, 0, 255];
+        border.show(now);
+        border.frame(now, accent).unwrap();
+        let moved = ZONE.translate(80, 40);
+        border.follow(moved, MONITOR, 100);
+        border.set_away(true, now);
+        border.frame(now, accent).unwrap();
+        assert!(!border.layer.shown());
+        assert!(!border.needs_frame(now));
+
+        border.set_away(false, now);
+        assert!(border.needs_frame(now));
+        border.frame(now, accent).unwrap();
+        assert_eq!(
+            border.layer.rect(),
+            border_place(moved, MONITOR, 100).window
         );
     }
 
