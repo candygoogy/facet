@@ -1982,14 +1982,18 @@ impl Editor {
     }
 
     /// The active tool.
-    pub fn tool(&self) -> Tool {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used only by this crate's tests")
+    )]
+    pub(crate) fn tool(&self) -> Tool {
         self.state
             .try_borrow()
             .map_or(Tool::Select, |s| s.markup.tools.tool())
     }
 
     /// Whether a press on the canvas or a control is under way.
-    pub fn pressed(&self) -> bool {
+    pub(crate) fn pressed(&self) -> bool {
         self.state.try_borrow().is_ok_and(|s| s.markup.pressed())
     }
 

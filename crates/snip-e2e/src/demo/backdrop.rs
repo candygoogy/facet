@@ -34,7 +34,7 @@ pub(crate) const PARAGRAPH: [&str; 3] = [
 ];
 
 /// The headline of the notes window.
-pub const HEADLINE: &str = "Spring launch plan";
+pub(crate) const HEADLINE: &str = "Spring launch plan";
 
 /// Where the backdrop's parts are on the screen, physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

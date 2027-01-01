@@ -76,21 +76,20 @@ mod temp_work;
 mod trimming;
 
 pub use gif::{Clipboard, GifSeams, SaveDialog};
-pub use temp_work::sweep_leftovers;
 use temp_work::{SaveGuard, TempWorker, copy_through_temp, say_not_saved};
 pub(crate) use temp_work::{
-    cut_temp_work, notices_open, saves_holding, temp_work_cut, temp_work_running,
+    cut_temp_work, notices_open, saves_holding, sweep_leftovers, temp_work_cut, temp_work_running,
 };
 #[cfg(test)]
 use trimming::{
-    PendingTrim, drag_trim, kept_of, min_kept_frames, place_trimmed, report_trim, strip_frames,
-    trimmed_path_with, trimming_text,
+    PendingTrim, apply_now, drag_trim, kept_of, min_kept_frames, place_trimmed, report_trim,
+    strip_frames, trimmed_path_with, trimming_text,
 };
 use trimming::{
     TrimEdit, TrimEnd, TrimJob, exact_ms, focus_lead_for, is_handle, seek_frame_at,
     too_short_to_trim, trim_key, trim_progress, trim_readouts,
 };
-pub use trimming::{apply_now, run_trim, trimmed_path};
+pub use trimming::{run_trim, trimmed_path};
 
 /// The clip opens paused on its first frame, at full volume.
 pub(crate) const START_VOLUME: f32 = 1.0;
@@ -102,17 +101,17 @@ pub const COPIED: &str = "Copied to clipboard";
 /// See [`COPIED`].
 pub const SAVED: &str = "File saved";
 /// See [`COPIED`].
-pub const FOLDER_FAILED: &str = "Couldn\u{2019}t open screen recordings folder";
+pub(crate) const FOLDER_FAILED: &str = "Couldn\u{2019}t open screen recordings folder";
 /// See [`COPIED`].
 pub(crate) const OPEN_FAILED: &str = "Couldn\u{2019}t open this file";
 /// See [`COPIED`].
-pub const SAVE_FAILED: &str = "Couldn\u{2019}t save that video";
+pub(crate) const SAVE_FAILED: &str = "Couldn\u{2019}t save that video";
 /// See [`COPIED`].
-pub const COPY_FAILED: &str = "Couldn\u{2019}t copy to clipboard";
+pub(crate) const COPY_FAILED: &str = "Couldn\u{2019}t copy to clipboard";
 /// See [`COPIED`].
 pub(crate) const DELETE_FAILED: &str = "Couldn\u{2019}t delete that video";
 /// The clip bar's busy text while a fragmented clip is remuxed before it plays (Facet's).
-pub const PREPARING: &str = "Preparing…";
+pub(crate) const PREPARING: &str = "Preparing…";
 /// The trim handles' names (their tooltips).
 pub(crate) const START_HANDLE: &str = "Start trim handle";
 /// See [`START_HANDLE`].
@@ -608,7 +607,7 @@ impl Drop for Closing {
 /// Whether the window does `a` for its clip: a temporary clip (auto-save off) was never
 /// saved, so it has no folder to open and nothing to delete (its copy goes by itself after
 /// a day), and the Delete key does nothing for it either.
-pub fn offered(a: ClipAction, temporary: bool) -> bool {
+pub(crate) fn offered(a: ClipAction, temporary: bool) -> bool {
     !(temporary && matches!(a, ClipAction::OpenFolder | ClipAction::Delete))
 }
 
@@ -1272,7 +1271,7 @@ impl ClipWindow {
     }
 
     /// Keep a normal recording window distinct from an Explorer view.
-    pub fn external(&self) -> bool {
+    pub(crate) fn external(&self) -> bool {
         self.state.borrow().external.is_some()
     }
 
@@ -1417,7 +1416,7 @@ impl ClipWindow {
     }
 
     /// Shows it in front (another `OpenClip` for the same file).
-    pub fn bring_to_front(&self) {
+    pub(crate) fn bring_to_front(&self) {
         if let Ok(mut state) = self.state.try_borrow_mut()
             && state.external.is_some()
             && !state.loading
@@ -1440,7 +1439,7 @@ impl ClipWindow {
 
     /// When it next needs to be looked at while still (a toast's leave, a tooltip, its
     /// showing).
-    pub fn next_due(&self, now: Instant) -> Option<Instant> {
+    pub(crate) fn next_due(&self, now: Instant) -> Option<Instant> {
         self.state.try_borrow().ok().and_then(|s| s.next_due(now))
     }
 

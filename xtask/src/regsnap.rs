@@ -19,7 +19,7 @@ const ABSENT: &str = "<absent>";
 /// The lines that differ between two snapshots, sorted by entry: `- entry = data` for the
 /// before text, `+ entry = data` for the after text. An entry only in one file counts as
 /// `<absent>` in the other. Empty when the snapshots are the same.
-pub fn diff(before: &str, after: &str) -> Vec<String> {
+pub(crate) fn diff(before: &str, after: &str) -> Vec<String> {
     let (b, a) = (parse(before), parse(after));
     let mut entries: Vec<&str> = b.keys().chain(a.keys()).copied().collect();
     entries.sort_unstable();

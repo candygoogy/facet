@@ -57,7 +57,7 @@ impl DelayDial {
     }
 
     /// Overrides the neutral ring/hand ink (defaults to the theme's text colour).
-    pub fn ink(mut self, ink: Hsla) -> DelayDial {
+    pub(crate) fn ink(mut self, ink: Hsla) -> DelayDial {
         self.ink = Some(ink);
         self
     }

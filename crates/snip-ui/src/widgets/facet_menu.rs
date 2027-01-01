@@ -117,7 +117,7 @@ impl MenuItem {
     }
 
     /// Leading Segoe Fluent Icons glyph.
-    pub fn glyph(mut self, code: &'static str) -> MenuItem {
+    pub(crate) fn glyph(mut self, code: &'static str) -> MenuItem {
         self.leading = MenuLeading::Glyph(code);
         self
     }
@@ -135,13 +135,14 @@ impl MenuItem {
     }
 
     /// Marks the item as chosen (the accent bar).
-    pub fn selected(mut self, selected: bool) -> MenuItem {
+    #[expect(dead_code, reason = "unused, pending separate removal")]
+    pub(crate) fn selected(mut self, selected: bool) -> MenuItem {
         self.selected = selected;
         self
     }
 
     /// Disables the item.
-    pub fn disabled(mut self, disabled: bool) -> MenuItem {
+    pub(crate) fn disabled(mut self, disabled: bool) -> MenuItem {
         self.disabled = disabled;
         self
     }
@@ -154,7 +155,7 @@ impl MenuItem {
     }
 
     /// A switch at the right, `on` or off; the menu stays open when the row is picked.
-    pub fn switch(mut self, on: bool) -> MenuItem {
+    pub(crate) fn switch(mut self, on: bool) -> MenuItem {
         self.switch = Some(on);
         self
     }
@@ -1213,7 +1214,7 @@ impl FacetSelect {
     }
 
     /// Sets the chosen option index.
-    pub fn selected(mut self, selected: Option<usize>) -> FacetSelect {
+    pub(crate) fn selected(mut self, selected: Option<usize>) -> FacetSelect {
         self.selected = selected;
         self
     }
@@ -1232,26 +1233,26 @@ impl FacetSelect {
 
     /// A bar's quiet control (no edge, a faint fill) as wide as its label, never cut; it
     /// grows or shrinks to a new label over 250 ms.
-    pub fn quiet(mut self) -> FacetSelect {
+    pub(crate) fn quiet(mut self) -> FacetSelect {
         self.quiet = true;
         self
     }
 
     /// Horizontal edge the open list aligns to (`Anchor::TopLeft` by default; `Anchor::TopRight`
     /// keeps right-aligned toolbar dropdowns flush with their trigger's right edge).
-    pub fn anchor(mut self, anchor: Anchor) -> FacetSelect {
+    pub(crate) fn anchor(mut self, anchor: Anchor) -> FacetSelect {
         self.anchor = anchor;
         self
     }
 
     /// Greyed and non-interactive.
-    pub fn disabled(mut self, disabled: bool) -> FacetSelect {
+    pub(crate) fn disabled(mut self, disabled: bool) -> FacetSelect {
         self.disabled = disabled;
         self
     }
 
     /// The accent's wash, edge and text on the field (a capture delay is armed).
-    pub fn armed(mut self, armed: bool) -> FacetSelect {
+    pub(crate) fn armed(mut self, armed: bool) -> FacetSelect {
         self.armed = armed;
         self
     }

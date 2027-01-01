@@ -3705,7 +3705,7 @@ pub struct ReadBack {
 /// From this many bytes on (about 512 x 512 pixels) a read-back is copied out on the copy
 /// thread; a smaller one at once, where handing it over would cost a later turn for a copy
 /// of a fraction of a millisecond.
-pub const OFF_THREAD_MIN: usize = 1 << 20;
+pub(crate) const OFF_THREAD_MIN: usize = 1 << 20;
 
 /// Rows copied between two looks at whether the copy is still wanted.
 const BAND: usize = 64;

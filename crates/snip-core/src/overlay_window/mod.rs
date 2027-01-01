@@ -247,7 +247,7 @@ impl CloseReason {
     }
 
     /// For the log.
-    pub fn describe(self) -> &'static str {
+    pub(crate) fn describe(self) -> &'static str {
         match self {
             CloseReason::SessionLocked => "the session locked",
             CloseReason::SessionDisconnected => "the session was disconnected",
@@ -3899,7 +3899,7 @@ impl Overlay {
     }
 
     /// How the open overlay was shown; `None` when it is closed.
-    pub fn activation(&self) -> Option<Activation> {
+    pub(crate) fn activation(&self) -> Option<Activation> {
         self.state.borrow().session.as_ref().map(|s| s.activation)
     }
 
@@ -3980,7 +3980,7 @@ impl Overlay {
     /// Closes the overlay as cancelled, as Esc does, when it is open: the session locked,
     /// the PC sleeps, the display changed... (see [`CloseReason`]). Logs `reason` once.
     /// Afterwards [`Overlay::take_result`] gives [`OverlayResult::Cancelled`].
-    pub fn cancel(&mut self, reason: CloseReason) {
+    pub(crate) fn cancel(&mut self, reason: CloseReason) {
         if let Ok(mut state) = self.state.try_borrow_mut() {
             state.cancel(reason);
         }
@@ -4239,7 +4239,7 @@ impl Overlay {
     /// Showing and hiding even an inactive window blocked pop-ups until Facet exited,
     /// including Windows Terminal's new-tab menu and right-click paste and File Explorer's
     /// address bar. Running the queries alone warms the first capture just as well.
-    pub fn warm_up(&mut self) -> f64 {
+    pub(crate) fn warm_up(&mut self) -> f64 {
         self.state.borrow_mut().warm_up()
     }
 
@@ -4248,7 +4248,7 @@ impl Overlay {
     /// (after that, other programs' pop-ups stopped opening): Core makes them
     /// again with [`Overlay::rebuild`] when idle. Until then a capture still opens on them,
     /// out of other programs' screen recordings.
-    pub fn retired(&self) -> bool {
+    pub(crate) fn retired(&self) -> bool {
         self.state
             .try_borrow()
             .is_ok_and(|s| s.capture_excluded && s.session.is_none() && s.exit.is_none())
@@ -4337,7 +4337,7 @@ impl Overlay {
 
     /// Releases pooled backdrop surfaces kept across warm captures, and the last session's
     /// zones, once the renderer goes idle.
-    pub fn trim_idle(&self) {
+    pub(crate) fn trim_idle(&self) {
         let mut state = self.state.borrow_mut();
         state.prepared_bar = None;
         for w in &mut state.windows {

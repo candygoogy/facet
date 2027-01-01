@@ -192,7 +192,7 @@ pub(crate) fn stripe_on(n: u64, fps: u32, stripe_frames: u32) -> bool {
 }
 
 /// Whether frame `n` is the first of its second (where the tone plays).
-pub fn stripe_starts(n: u64, fps: u32) -> bool {
+pub(crate) fn stripe_starts(n: u64, fps: u32) -> bool {
     n.is_multiple_of(u64::from(fps))
 }
 
@@ -305,7 +305,7 @@ pub(crate) const RATE_STRETCH: u32 = 240;
 /// How far a stretch's refresh may last from the one measured before it. Runs
 /// in release with variable refresh measured 1108 to 1140 ms per 240 refreshes, within 2 %; the
 /// debug run's 1188, with a stripe 100 ms late, is past 3 %.
-pub const RATE_TOLERANCE: f64 = 0.03;
+pub(crate) const RATE_TOLERANCE: f64 = 0.03;
 /// The earliest the pacing is judged, from the first statistics (100 ns): the display's
 /// start-up is over by then. In a run (debug and release, full screen at 240 Hz
 /// nominal) presents of 2 to 5 refreshes came up to about 2 s in, where the variable-refresh
@@ -386,7 +386,7 @@ impl Pacing {
 
     /// Present `id` changed the content: it must come `per_frame` presents after the last
     /// one that did. Returns what was wrong otherwise (counted as a slip).
-    pub fn content(&mut self, id: u32, per_frame: u32) -> Option<String> {
+    pub(crate) fn content(&mut self, id: u32, per_frame: u32) -> Option<String> {
         let last = self.last_content.replace(id)?;
         let apart = id.wrapping_sub(last);
         if apart == per_frame {
@@ -407,7 +407,7 @@ impl Pacing {
     }
 
     /// How long after the first statistics the pacing settled (100 ns), `None` before.
-    pub fn settled_at(&self) -> Option<i64> {
+    pub(crate) fn settled_at(&self) -> Option<i64> {
         Some(self.settled? - self.first_sync.unwrap_or(0))
     }
 
@@ -530,7 +530,7 @@ pub(crate) fn speaker_frame(written: u64, padding: u32) -> f64 {
 
 /// The audio frame that plays at `target` (100 ns), given the frame at the speaker
 /// (`speaker_frames`, see [`speaker_frame`]) at `pos_qpc`.
-pub fn frame_at(pos_frames: f64, pos_qpc: i64, target: i64, rate: u32) -> f64 {
+pub(crate) fn frame_at(pos_frames: f64, pos_qpc: i64, target: i64, rate: u32) -> f64 {
     pos_frames + (target - pos_qpc) as f64 * f64::from(rate) / UNITS_PER_SEC as f64
 }
 

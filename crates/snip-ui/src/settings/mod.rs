@@ -64,7 +64,7 @@ use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
 
 pub(crate) use general::{START_AT_SIGN_IN, START_AT_SIGN_IN_DESCRIPTION};
-pub use shortcuts::{KeySource, Listening, always_selector, failed_line, failed_selector};
+pub use shortcuts::{KeySource, Listening, always_selector, failed_selector};
 pub(crate) use shortcuts::{PRINT_SCREEN_DESCRIPTION, PRINT_SCREEN_TITLE, Which, spaced};
 
 /// Fixed navigation pane width, in DIPs.

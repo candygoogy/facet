@@ -159,7 +159,9 @@ fn is_warm_in(window: &Window, cx: &App) -> bool {
 }
 
 /// What builds the tooltip saying `text`, for an element's `tooltip`.
-pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+pub(crate) fn tip(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text = text.into();
     move |window, cx| {
         let instant = is_warm_in(window, cx);

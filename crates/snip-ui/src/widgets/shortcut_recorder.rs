@@ -108,7 +108,7 @@ impl Recorder {
     /// Takes `e` and returns the new state. Once a shortcut is [`RecorderState::Done`],
     /// or the recording was cancelled or cleared ([`RecorderState::Idle`] after a key),
     /// nothing changes it any more.
-    pub fn on_event(&mut self, e: RecorderEvent) -> &RecorderState {
+    pub(crate) fn on_event(&mut self, e: RecorderEvent) -> &RecorderState {
         if self.finished() {
             return &self.state;
         }

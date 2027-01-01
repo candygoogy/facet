@@ -194,7 +194,7 @@ impl TextActions {
 
     /// Turns scans on or off, from the settings as they are at a capture. Turning them
     /// off cancels a scan under way.
-    pub fn set_enabled(&mut self, enabled: bool) {
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
             self.cancel();
@@ -379,7 +379,7 @@ impl TextActions {
 
     /// Drops the scan under way, if any, and its result when it comes; back to
     /// [`TextState::Off`].
-    pub fn cancel(&mut self) {
+    pub(crate) fn cancel(&mut self) {
         self.end_attempt("cancelled");
         self.state = TextState::Off;
     }
@@ -406,7 +406,7 @@ impl TextActions {
 
     /// The QR codes the finished scan found, whether its words were read or not; none
     /// while no scan has finished.
-    pub fn qr(&self) -> &[QrHit] {
+    pub(crate) fn qr(&self) -> &[QrHit] {
         match &self.state {
             TextState::Ready { qr, .. } | TextState::Failed { qr, .. } => qr,
             TextState::Off | TextState::Running { .. } => &[],
@@ -500,7 +500,12 @@ impl TextActions {
     /// lies in `doc`), each its own undo step. A match a redaction already covers is
     /// skipped. What to tell the user: how many were covered, or [`NOTHING_TO_REDACT`]
     /// (also when no scan has found words).
-    pub fn quick_redact(&self, doc: &mut Document, origin: PointF, opts: RedactOptions) -> String {
+    pub(crate) fn quick_redact(
+        &self,
+        doc: &mut Document,
+        origin: PointF,
+        opts: RedactOptions,
+    ) -> String {
         let TextState::Ready { text, .. } = &self.state else {
             return NOTHING_TO_REDACT.to_string();
         };
@@ -548,7 +553,7 @@ impl TextActions {
 
     /// "Copy all text": every word, those under a `redacted` rectangle (picture pixels)
     /// as `[REDACTED]`. `None` when no scan has found words.
-    pub fn copy_all(&self, redacted: &[RectF]) -> Option<String> {
+    pub(crate) fn copy_all(&self, redacted: &[RectF]) -> Option<String> {
         match &self.state {
             TextState::Ready { text, .. } if !text.is_empty() => {
                 Some(snip_text::all_text(text, redacted))

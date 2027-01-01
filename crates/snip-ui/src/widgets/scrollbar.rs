@@ -49,7 +49,7 @@ pub(crate) const ARROW_GLYPH_SIZE: f32 = 8.0;
 /// Scale applied to an arrow glyph while pressed (`ScrollBarButtonArrowScalePressed`).
 pub(crate) const ARROW_PRESSED_SCALE: f32 = 0.875;
 /// Scroll step per arrow button click, in logical pixels.
-pub const ARROW_STEP: f32 = 48.0;
+pub(crate) const ARROW_STEP: f32 = 48.0;
 
 /// Hover delay before expanding (`ScrollBarExpandBeginTime`).
 pub(crate) const EXPAND_DELAY: Duration = Duration::from_millis(400);
@@ -220,7 +220,7 @@ impl ScrollBarState {
     }
 
     /// Whether the pointer is currently hovering the scrollbar hit zone.
-    pub fn is_hovered(&self) -> bool {
+    pub(crate) fn is_hovered(&self) -> bool {
         self.hovered
     }
 
@@ -468,7 +468,7 @@ pub struct ScrollBar {
 
 impl ScrollBar {
     /// Creates a vertical overlay scrollbar tracking `handle`.
-    pub fn vertical(id: impl Into<ElementId>, handle: &ScrollHandle) -> Self {
+    pub(crate) fn vertical(id: impl Into<ElementId>, handle: &ScrollHandle) -> Self {
         Self {
             id: id.into(),
             handle: handle.clone(),

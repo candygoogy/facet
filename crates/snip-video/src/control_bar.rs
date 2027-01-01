@@ -77,7 +77,7 @@ enum MorphReveal {
     Fading { since: Instant },
 }
 /// The greyed microphone's reasons (`RecMic::Unavailable`).
-pub const MIC_BLOCKED: &str = "We don\u{2019}t have access to your microphone.";
+pub(crate) const MIC_BLOCKED: &str = "We don\u{2019}t have access to your microphone.";
 /// The reason when there is no microphone.
 pub(crate) const MIC_MISSING: &str = "No microphone found";
 
@@ -109,7 +109,7 @@ pub(crate) fn action_of(id: ControlId) -> Option<BarAction> {
 }
 
 /// The microphone as Core hears of it, from the recorder's state.
-pub fn mic_state(s: AudioSourceState) -> MicState {
+pub(crate) fn mic_state(s: AudioSourceState) -> MicState {
     match s {
         AudioSourceState::Active | AudioSourceState::Silent(Silent::DeviceChanged) => MicState::On,
         AudioSourceState::Silent(Silent::Off) => MicState::Off,
@@ -172,7 +172,7 @@ impl MicSwitch {
     }
 
     /// The recorder reports `reported`; what to show now.
-    pub fn heard(&mut self, reported: MicState) -> MicState {
+    pub(crate) fn heard(&mut self, reported: MicState) -> MicState {
         let acted = if self.wanted {
             reported != MicState::Off
         } else {
@@ -188,7 +188,7 @@ impl MicSwitch {
 }
 
 /// The control under `p` for its tooltip, greyed ones included, the time slot excluded.
-pub fn tip_target(bar: &Bar, p: Point) -> Option<ControlId> {
+pub(crate) fn tip_target(bar: &Bar, p: Point) -> Option<ControlId> {
     bar.controls
         .iter()
         .find(|c| c.id != ControlId::RecTime && c.rect.contains(p))
@@ -221,7 +221,7 @@ pub enum KeyOutcome {
 
 /// The bar's key for a `WM_KEYDOWN` of `vk` with Shift or Ctrl held; `repeat` is Windows'
 /// auto-repeat, which never presses a button again. Ctrl with any key is not the bar's.
-pub fn key_of(vk: u16, shift: bool, ctrl: bool, repeat: bool) -> Option<BarKey> {
+pub(crate) fn key_of(vk: u16, shift: bool, ctrl: bool, repeat: bool) -> Option<BarKey> {
     if ctrl {
         return None;
     }
@@ -238,7 +238,7 @@ pub fn key_of(vk: u16, shift: bool, ctrl: bool, repeat: bool) -> Option<BarKey> 
 /// What `key` does on `bar` with `focus` on one of its buttons: the focus wraps round the
 /// enabled buttons ([`Bar::next_focus`]: the time and a greyed switch are skipped); a press
 /// acts only on an enabled button.
-pub fn on_key(bar: &Bar, focus: Option<ControlId>, key: BarKey) -> Option<KeyOutcome> {
+pub(crate) fn on_key(bar: &Bar, focus: Option<ControlId>, key: BarKey) -> Option<KeyOutcome> {
     match key {
         BarKey::Next | BarKey::Previous => Some(KeyOutcome::Focus(
             bar.next_focus(focus, key == BarKey::Previous),
@@ -272,7 +272,7 @@ const MIC_OFF: &str = "Microphone muted. Select to unmute microphone.";
 /// What Narrator is told with the keyboard `focus` on one of the bar's buttons, in `state`:
 /// Snipping Tool's names, which follow the state (Pause or Resume, muted or
 /// not; a greyed microphone's reason). With no focus, the toolbar itself.
-pub fn described(
+pub(crate) fn described(
     state: &RecordBarState,
     focus: Option<ControlId>,
 ) -> announce::Description<'static> {
@@ -716,7 +716,7 @@ impl ControlBar {
     /// Windows' "Animation effects" turned `on` or off during the recording: turned off,
     /// the bar, its buttons and its tooltip are where they go at once and nothing asks for
     /// frames; turned on, nothing replays.
-    pub fn set_animate(&mut self, on: bool) {
+    pub(crate) fn set_animate(&mut self, on: bool) {
         if on == self.animate {
             return;
         }
@@ -779,7 +779,7 @@ impl ControlBar {
     }
 
     /// It leaves from `now`, returning keyboard focus to the window that had it before.
-    pub fn leave(&mut self, now: Instant) {
+    pub(crate) fn leave(&mut self, now: Instant) {
         self.leave_with_focus(now, true);
     }
 
@@ -803,12 +803,12 @@ impl ControlBar {
     }
 
     /// Whether its window shows (its first visible frame is on screen).
-    pub fn on_screen(&self) -> bool {
+    pub(crate) fn on_screen(&self) -> bool {
         self.shown && !matches!(self.morph_reveal, Some(MorphReveal::Waiting { .. }))
     }
 
     /// Whether it has entered (or is on its way in) since it was made.
-    pub fn entered(&self) -> bool {
+    pub(crate) fn entered(&self) -> bool {
         self.presence.shown() || self.morph_reveal.is_some()
     }
 
@@ -895,7 +895,7 @@ impl ControlBar {
     }
 
     /// The zone moved (the recorded window did) at `now`, or the screen under it changed.
-    pub fn follow(&mut self, zone: Rect, area: Rect, scale_percent: u32, now: Instant) {
+    pub(crate) fn follow(&mut self, zone: Rect, area: Rect, scale_percent: u32, now: Instant) {
         if (zone, area, scale_percent) != (self.zone, self.area, self.scale_percent) {
             let rescaled = scale_percent != self.scale_percent;
             self.zone = zone;
@@ -1385,7 +1385,7 @@ impl ControlBar {
 
     /// When it next needs a frame while still: the pending morph reveal, the clock's next
     /// change, the microphone's level line, or the tooltip.
-    pub fn next_due(&self) -> Option<Instant> {
+    pub(crate) fn next_due(&self) -> Option<Instant> {
         if let Some(MorphReveal::Waiting { at, .. }) = self.morph_reveal {
             return Some(at);
         }

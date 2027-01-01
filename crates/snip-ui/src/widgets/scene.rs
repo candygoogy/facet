@@ -56,7 +56,7 @@ const PERIOD: u8 = 8;
 const STEP: Duration = Duration::from_millis(64);
 /// How long the dashes march without the pointer moving over the window before they come to
 /// rest, so an OLED screen is not left showing a pattern that never stops.
-pub const IDLE: Duration = Duration::from_secs(4);
+pub(crate) const IDLE: Duration = Duration::from_secs(4);
 /// The waits before the last steps once the pointer is idle, each longer: the march eases
 /// out over about half a second on whole steps instead of stopping dead.
 const SETTLE: [Duration; 3] = [
@@ -118,7 +118,7 @@ impl SelectionScene {
     }
 
     /// Updates the previewed capture mode.
-    pub fn set_mode(&mut self, mode: ModeName, cx: &mut Context<Self>) {
+    pub(crate) fn set_mode(&mut self, mode: ModeName, cx: &mut Context<Self>) {
         if self.mode != mode {
             self.mode = mode;
             cx.notify();

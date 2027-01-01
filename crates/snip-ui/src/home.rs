@@ -102,9 +102,9 @@ impl Hide for Dwm {
 }
 
 /// The primary button: a new screenshot (`NewCaptureButtonTextBlock`).
-pub const NEW: &str = "New";
+pub(crate) const NEW: &str = "New";
 /// The Settings card that pauses snip's shortcuts (snip's own; Snipping Tool has none).
-pub const PAUSE: &str = "Pause shortcuts";
+pub(crate) const PAUSE: &str = "Pause shortcuts";
 /// New's options: a new screenshot, as New.
 pub(crate) const NEW_SCREENSHOT: &str = "New screenshot";
 /// New's options: a new recording; offered while `recording.enabled` is on.
@@ -117,7 +117,7 @@ pub(crate) const PIN_CLIPBOARD: &str = "Pin from clipboard";
 /// "…": the switch that pauses snip's shortcuts or resumes them, as the tray's.
 pub(crate) const SHORTCUTS: &str = "Shortcuts";
 /// The gear that opens the settings window (`SettingsButton`): its tooltip and name.
-pub const SETTINGS: &str = "Settings";
+pub(crate) const SETTINGS: &str = "Settings";
 /// Shown when Core neither answers nor can be started: the InfoBar's title (Home) and the
 /// summary card's (Settings > General).
 pub(crate) const NOT_RUNNING_TITLE: &str = "Facet isn\u{2019}t running";
@@ -152,7 +152,7 @@ pub(crate) const ALLOW: &str = "Allow";
 /// See [`ONLINE_TITLE`]: leaves it off, for good.
 pub(crate) const NO_THANKS: &str = "No thanks";
 /// A new version's bar: puts this version away; Settings still offers it.
-pub const NOT_NOW: &str = "Not now";
+pub(crate) const NOT_NOW: &str = "Not now";
 /// How long the "no picture on the clipboard" InfoBar stays before leaving by itself.
 pub(crate) const CLIPBOARD_BAR_HOLD: Duration = Duration::from_secs(5);
 /// Timeout (ms) for opening and decoding a large picture file in Core.
@@ -160,7 +160,7 @@ const OPEN_TIMEOUT_MS: u32 = 30_000;
 /// Step interval for the drop frame's marching accent dashes (10-px period = 640 ms).
 const DROP_MARCH_STEP: Duration = Duration::from_millis(64);
 /// The stage's headline.
-pub const HEADLINE: &str = "Capture anything on your screen";
+pub(crate) const HEADLINE: &str = "Capture anything on your screen";
 
 /// The selection modes, in Snipping Tool's order, with their labels
 /// (`snippingMode*DropDownOption`).

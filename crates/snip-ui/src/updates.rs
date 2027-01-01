@@ -31,9 +31,9 @@ pub const WEBSITE: &str = "https://github.com/candygoogy/facet/releases/latest";
 /// The words on the buttons of a new version, in Home and in Settings.
 pub(crate) const DOWNLOAD: &str = "Download";
 /// See [`DOWNLOAD`]: the running download, or an installation that waits.
-pub const CANCEL: &str = "Cancel";
+pub(crate) const CANCEL: &str = "Cancel";
 /// See [`DOWNLOAD`].
-pub const INSTALL: &str = "Install";
+pub(crate) const INSTALL: &str = "Install";
 /// See [`DOWNLOAD`]: the link to the release page.
 pub(crate) const NEWS: &str = "See what\u{2019}s new";
 /// How long a window has been in front before the once-a-day look starts.
@@ -291,7 +291,7 @@ impl Now {
     }
 
     /// How far a download is, 0 to 1.
-    pub fn progress(&self) -> Option<f32> {
+    pub(crate) fn progress(&self) -> Option<f32> {
         match self {
             Now::Downloading { received, size, .. } => {
                 Some((*received as f64 / (*size).max(1) as f64).clamp(0.0, 1.0) as f32)
@@ -675,7 +675,7 @@ impl Updates {
     }
 
     /// "Check for updates": asks GitHub, or opens the website while the switch is off.
-    pub fn check(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn check(&mut self, cx: &mut Context<Self>) {
         if !self.allowed {
             self.open(WEBSITE.to_owned(), cx);
         } else if self.start(Work::Check, cx) {
@@ -706,7 +706,7 @@ impl Updates {
     }
 
     /// "Try again", after a failure.
-    pub fn try_again(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn try_again(&mut self, cx: &mut Context<Self>) {
         match self.again.clone() {
             Some(Work::Install(version)) => self.install_version(version, cx),
             Some(task @ Work::Download(_)) => self.begin(task, cx),

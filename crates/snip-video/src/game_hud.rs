@@ -62,7 +62,7 @@ impl GameHud {
     }
 
     /// Updates the paused indicator state at `now`.
-    pub fn set_paused(&mut self, paused: bool, now: Instant) {
+    pub(crate) fn set_paused(&mut self, paused: bool, now: Instant) {
         self.clock.set_paused(paused, now);
     }
 
@@ -93,12 +93,12 @@ impl GameHud {
     }
 
     /// Next scheduled wake-up instant while the HUD is resting at 0 Hz (during a hold).
-    pub fn next_due(&self, now: Instant) -> Option<Instant> {
+    pub(crate) fn next_due(&self, now: Instant) -> Option<Instant> {
         self.clock.next_due(now)
     }
 
     /// Whether the HUD lifecycle is finished and its window is hidden at `now`.
-    pub fn is_gone(&self, now: Instant) -> bool {
+    pub(crate) fn is_gone(&self, now: Instant) -> bool {
         self.clock.is_gone(now) && !self.layer.shown()
     }
 

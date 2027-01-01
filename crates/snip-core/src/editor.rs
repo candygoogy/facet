@@ -74,7 +74,7 @@ pub struct Zoom {
 impl Zoom {
     /// The zoom that shows all of `picture` inside `viewport`, never above 1.0 (a small
     /// picture is not enlarged) nor below [`MIN_ZOOM`].
-    pub fn fit(picture: Size, viewport: Size) -> Zoom {
+    pub(crate) fn fit(picture: Size, viewport: Size) -> Zoom {
         if picture.w == 0 || picture.h == 0 || viewport.w == 0 || viewport.h == 0 {
             return Zoom { factor: 1.0 };
         }
@@ -157,7 +157,7 @@ pub fn window_size(picture: Size, work: Rect, scale: u32) -> Size {
 }
 
 /// The window's rectangle of `size` centred in `work`.
-pub fn centred(size: Size, work: Rect) -> Rect {
+pub(crate) fn centred(size: Size, work: Rect) -> Rect {
     let (w, h) = (size.w as i32, size.h as i32);
     let left = work.left + (work.right - work.left - w) / 2;
     let top = work.top + (work.bottom - work.top - h) / 2;
@@ -390,7 +390,7 @@ pub(crate) fn crop_key(vk: u16, mods: ArrowMods) -> Option<(Handle, i32, i32)> {
 }
 
 /// The window's title: "<file name> - Facet", or "Untitled - Facet" with no file.
-pub fn window_title(file: Option<&Path>) -> String {
+pub(crate) fn window_title(file: Option<&Path>) -> String {
     let name = file
         .and_then(Path::file_name)
         .map(|n| n.to_string_lossy().into_owned());

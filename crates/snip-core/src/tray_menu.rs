@@ -563,7 +563,7 @@ impl TrayMenuWindow {
 
     /// Starts the menu's leave, unless it has started (as a picked row does): it fades out
     /// over [`CLOSE`] and ends by itself in [`TrayMenuWindow::on_frame`].
-    pub fn leave(&self) {
+    pub(crate) fn leave(&self) {
         if let Ok(mut inner) = self.shared.inner.try_borrow_mut() {
             inner.leave();
         }

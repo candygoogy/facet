@@ -732,7 +732,7 @@ impl Gate {
 
     /// The session locked or unlocked: Windows' message as it arrives, ahead of Core's own
     /// handling, or its answer to Core.
-    pub fn heard(&self, locked: bool) {
+    pub(crate) fn heard(&self, locked: bool) {
         let mut s = self.state();
         s.locks += u64::from(locked && !s.locked);
         s.locked = locked;

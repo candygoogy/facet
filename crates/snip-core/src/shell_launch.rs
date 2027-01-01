@@ -36,7 +36,7 @@ impl Action {
     }
 
     /// The two verb arguments for the authenticated pipe.
-    pub fn arguments(&self) -> [String; 2] {
+    pub(crate) fn arguments(&self) -> [String; 2] {
         match self {
             Self::OpenWith(file) => ["--open-with".into(), file.clone()],
             Self::Task(task) => ["--task".into(), task.word().into()],

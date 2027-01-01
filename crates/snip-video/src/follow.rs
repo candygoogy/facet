@@ -144,7 +144,7 @@ pub(crate) fn take_changed() -> bool {
 }
 
 /// Where the window `hwnd` is now.
-pub fn spot(hwnd: u64) -> Spot {
+pub(crate) fn spot(hwnd: u64) -> Spot {
     let h = HWND(hwnd as isize as *mut _);
     // SAFETY: plain queries; an invalid handle answers false.
     if !unsafe { IsWindow(Some(h)) }.as_bool() {
@@ -160,7 +160,7 @@ pub fn spot(hwnd: u64) -> Spot {
 }
 
 /// The monitor that holds most of `area` (or the nearest one).
-pub fn screen_of(area: Rect) -> Result<Screen, WinError> {
+pub(crate) fn screen_of(area: Rect) -> Result<Screen, WinError> {
     let r = RECT {
         left: area.left,
         top: area.top,

@@ -101,7 +101,7 @@ pub struct Dropped {
 
 impl Dropped {
     /// `dropped` as a percentage of `expected`.
-    pub fn percent(&self) -> f64 {
+    pub(crate) fn percent(&self) -> f64 {
         if self.expected == 0 {
             return 100.0;
         }

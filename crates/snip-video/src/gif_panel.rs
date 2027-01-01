@@ -50,7 +50,7 @@ static QUALITY_FPS: AtomicU32 = AtomicU32::new(0);
 static WIDTH: AtomicU32 = AtomicU32::new(0);
 
 /// The choice made last while the helper runs, or the defaults.
-pub fn remembered() -> GifChoice {
+pub(crate) fn remembered() -> GifChoice {
     let d = GifChoice::default();
     let quality = match QUALITY_FPS.load(Ordering::Relaxed) {
         0 => d.quality,
@@ -65,7 +65,7 @@ pub fn remembered() -> GifChoice {
 }
 
 /// Keeps `c` for the next panel while the helper runs.
-pub fn remember(c: GifChoice) {
+pub(crate) fn remember(c: GifChoice) {
     QUALITY_FPS.store(u32::from(c.quality.fps()), Ordering::Relaxed);
     WIDTH.store(c.width, Ordering::Relaxed);
 }
@@ -190,7 +190,7 @@ impl GifPanel {
     }
 
     /// Whether Export or Copy runs (or Export's dialog is open).
-    pub fn working(&self) -> bool {
+    pub(crate) fn working(&self) -> bool {
         self.work.is_some()
     }
 
@@ -257,7 +257,7 @@ impl GifPanel {
     }
 
     /// The estimate `sizes` for width `width`, made before (for this clip and range).
-    pub fn seed(&mut self, width: u32, sizes: GifSizes) {
+    pub(crate) fn seed(&mut self, width: u32, sizes: GifSizes) {
         self.sizes.retain(|(w, _)| *w != width);
         self.sizes.push((width, sizes));
     }
@@ -284,7 +284,7 @@ impl GifPanel {
     }
 
     /// Whether the chosen width's size could not be estimated ("Size unknown").
-    pub fn size_unknown(&self) -> bool {
+    pub(crate) fn size_unknown(&self) -> bool {
         self.bytes().is_none() && self.failed.contains(&self.choice.width)
     }
 

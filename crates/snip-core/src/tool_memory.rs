@@ -48,7 +48,7 @@ impl ToolMemory {
 
     /// The user chose tool `t`: remembered, the eraser as Select (a fresh capture has
     /// nothing to erase); text entry, crop and the colour picker are temporary modes.
-    pub fn chose(&self, t: Tool) {
+    pub(crate) fn chose(&self, t: Tool) {
         let kept = match t {
             Tool::Eraser => Tool::Select,
             Tool::Text | Tool::Crop | Tool::ColorPicker => return,
@@ -66,7 +66,7 @@ impl ToolMemory {
     }
 
     /// What Quick redact covers, as last set in this session.
-    pub fn redact(&self) -> RedactOptions {
+    pub(crate) fn redact(&self) -> RedactOptions {
         self.0.redact.get()
     }
 

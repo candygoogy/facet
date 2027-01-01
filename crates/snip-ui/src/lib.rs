@@ -151,7 +151,7 @@ pub fn parse_ask(args: &[String]) -> Result<Ask, String> {
 }
 
 /// Reads the arguments after the program name that ask for a window.
-pub fn parse_args(args: &[String]) -> Result<Open, String> {
+pub(crate) fn parse_args(args: &[String]) -> Result<Open, String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         [] | ["home"] => Ok(Open::Home),

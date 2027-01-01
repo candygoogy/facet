@@ -51,7 +51,7 @@ impl Slider {
     }
 
     /// The slider at `value` (clamped to the range), its thumb moved there.
-    pub fn set_value(&mut self, value: f32) {
+    pub(crate) fn set_value(&mut self, value: f32) {
         self.value = value.clamp(self.min, self.max);
         let w = self.thumb.right - self.thumb.left;
         let left = self.x_of(self.value) - w / 2;

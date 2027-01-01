@@ -76,7 +76,7 @@ impl MenuButton {
 
     /// Compact `32×28` title-bar button size (`14 px` glyph) centred cleanly inside a `32`-DIP
     /// WinUI 3 title bar alongside `40×28` Back and `46×32` caption buttons.
-    pub fn compact(mut self) -> MenuButton {
+    pub(crate) fn compact(mut self) -> MenuButton {
         self.compact = true;
         if self.kind != MenuButtonKind::SplitAccent {
             self.glyph_size = 14.0;

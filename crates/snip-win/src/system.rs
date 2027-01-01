@@ -1628,7 +1628,7 @@ impl ObservedHwnds {
     }
 
     /// Builds an [`ObservedHwnds`] from a slice (keeping up to [`Self::CAP`] entries).
-    pub fn from_slice(slice: &[isize]) -> Self {
+    pub(crate) fn from_slice(slice: &[isize]) -> Self {
         let mut out = Self::new();
         for &h in slice.iter().take(Self::CAP) {
             out.entries[out.len as usize] = h;

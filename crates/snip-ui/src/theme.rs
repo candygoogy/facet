@@ -58,9 +58,9 @@ pub const FONT_TEXT: &str = "Segoe UI Variable Text";
 /// The family of captions and tooltips (Segoe UI Variable at its Small optical size).
 pub(crate) const FONT_SMALL: &str = "Segoe UI Variable Small";
 /// The family of display titles (Segoe UI Variable at its Display optical size).
-pub const FONT_DISPLAY: &str = "Segoe UI Variable Display";
+pub(crate) const FONT_DISPLAY: &str = "Segoe UI Variable Display";
 /// Windows 11's icon font; [`crate::widgets::icon`] names its glyphs.
-pub const FONT_ICONS: &str = "Segoe Fluent Icons";
+pub(crate) const FONT_ICONS: &str = "Segoe Fluent Icons";
 
 /// Corners, in three steps: inside a control (a thumb,
 /// a menu row, a small keycap).
@@ -83,7 +83,7 @@ pub(crate) fn tabular_numerals() -> FontFeatures {
 
 /// The width of one line of `text` in Segoe UI Variable Text at `size`, in `weight`, as the
 /// window lays it out, rounded up (a field that hugs its label, a segment's name).
-pub fn text_width(text: &str, size: f32, weight: FontWeight, window: &gpui::Window) -> f32 {
+pub(crate) fn text_width(text: &str, size: f32, weight: FontWeight, window: &gpui::Window) -> f32 {
     let mut font = gpui::font(FONT_TEXT);
     font.weight = weight;
     let run = gpui::TextRun {
@@ -591,7 +591,7 @@ impl Palette {
 }
 
 /// The design tokens of the current theme (the light ones before [`apply`] has run).
-pub fn palette(cx: &App) -> Palette {
+pub(crate) fn palette(cx: &App) -> Palette {
     cx.try_global::<Palette>()
         .copied()
         .unwrap_or_else(|| Palette::new(Theme::standard(false, [0x00, 0x5f, 0xb8])))

@@ -1186,7 +1186,7 @@ pub fn sample_process(pid: u32, minute: u32) -> Option<Sample> {
 }
 
 /// A running Core holds the hotkeys and single instance, so the harness must stop.
-pub const CORE_IMAGES: [&str; 1] = ["facet.exe"];
+pub(crate) const CORE_IMAGES: [&str; 1] = ["facet.exe"];
 
 /// A running copy of the app ([`CORE_IMAGES`]): its program file name and process id.
 pub fn find_core() -> Option<(&'static str, u32)> {

@@ -30,7 +30,7 @@ pub const RISE: f32 = table::PAGE_RISE_DIP;
 /// How long its rise takes, on [`open_at`].
 pub const RISE_SPAN: Duration = Duration::from_millis(table::PAGE_RISE_MS);
 /// How long the title bar takes to morph between Home's and Settings' (`250 ms`).
-pub const ENTER: Duration = NORMAL;
+pub(crate) const ENTER: Duration = NORMAL;
 
 /// Delay between consecutive staggered items (`14 ms`).
 pub(crate) const STAGGER_STEP: Duration = Duration::from_millis(14);

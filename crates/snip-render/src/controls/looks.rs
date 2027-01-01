@@ -30,7 +30,7 @@ pub(crate) const KNOB_SLIDE: Duration = Duration::from_millis(table::FAST_MS);
 /// How long a switch's knob takes to swell under the pointer, stretch while pressed, and
 /// its off and on looks to cross-fade (linear): the windows' ToggleSwitch, WinUI's
 /// `ControlFasterAnimationDuration`.
-pub const KNOB_MORPH: Duration = Duration::from_millis(table::FASTER_MS);
+pub(crate) const KNOB_MORPH: Duration = Duration::from_millis(table::FASTER_MS);
 
 /// One switch's motion, the same in every surface as the windows' ToggleSwitch: its knob
 /// travels over [`KNOB_SLIDE`] on [`decelerate`], its off and on looks cross-fade over

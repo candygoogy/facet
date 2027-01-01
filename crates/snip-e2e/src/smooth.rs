@@ -60,7 +60,7 @@ const DEFAULT_DIM_RATIO: f32 = 0.4;
 /// The tone of `actual` against the pattern's `expected` pixel, judged on `channel` (BGRA
 /// index) where the pattern is bright: 1 (green, which follows y) along a row, 0 (blue,
 /// which follows x) along a column. `dim_ratio` is what the dim leaves of the pattern.
-pub fn tone(actual: [u8; 4], expected: [u8; 4], channel: usize, dim_ratio: f32) -> Tone {
+pub(crate) fn tone(actual: [u8; 4], expected: [u8; 4], channel: usize, dim_ratio: f32) -> Tone {
     if actual[..3].iter().all(|&c| c >= WHITE) {
         return Tone::Bright;
     }

@@ -21,7 +21,7 @@ use crate::{CaptureError, Frozen};
 /// From this many bytes on (a picture of about 512 x 512 pixels) a read back is copied on the
 /// copy thread; a smaller one is copied at once, where handing it over would cost a turn of
 /// the loop for a copy of a fraction of a millisecond.
-pub const OFF_THREAD_MIN: usize = 1 << 20;
+pub(crate) const OFF_THREAD_MIN: usize = 1 << 20;
 
 /// Rows copied between two looks at whether the copy is still wanted.
 const BAND: usize = 64;

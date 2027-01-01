@@ -166,7 +166,11 @@ pub(crate) fn too_short_to_trim(frames: u64, fps: u8) -> bool {
 /// Whether an Apply asked for at `ticket` starts a trim now, given the trim job there is
 /// (`Some(cancelled)`) or none. It waits in `queued`, with its ticket, while a cancelled trim
 /// winds down; while one runs it does nothing.
-pub fn apply_now(job: Option<bool>, ticket: ClipTicket, queued: &mut Option<ClipTicket>) -> bool {
+pub(crate) fn apply_now(
+    job: Option<bool>,
+    ticket: ClipTicket,
+    queued: &mut Option<ClipTicket>,
+) -> bool {
     if job == Some(true) {
         *queued = Some(ticket);
     }

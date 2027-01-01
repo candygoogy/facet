@@ -39,7 +39,7 @@ pub(crate) const ONLINE: &str = "Allow Facet to go online";
 pub(crate) const ONLINE_LINE: &str = "Checks GitHub once a day and downloads updates only when you \
     choose to. Update checks never send your captures";
 /// The updates row's button while there is nothing new.
-pub const CHECK: &str = "Check for updates";
+pub(crate) const CHECK: &str = "Check for updates";
 /// See [`CHECK`]: what it says meanwhile.
 pub(crate) const CHECKING: &str = "Checking\u{2026}";
 

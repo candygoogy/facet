@@ -63,7 +63,7 @@ impl super::Session {
 }
 
 impl ZoneLog {
-    pub fn offset(&self, t: Option<Instant>) -> Option<u64> {
+    pub(crate) fn offset(&self, t: Option<Instant>) -> Option<u64> {
         Some(t?.saturating_duration_since(self.trigger?).as_millis() as u64)
     }
 
@@ -85,7 +85,7 @@ impl ZoneLog {
         }
     }
 
-    pub fn observe(&mut self, now: Instant, eligible: bool, lit: bool) {
+    pub(crate) fn observe(&mut self, now: Instant, eligible: bool, lit: bool) {
         if lit {
             self.lit.get_or_insert(now);
         }

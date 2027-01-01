@@ -628,7 +628,7 @@ impl PinManager {
     /// Lays the pin's chrome out again for the pin's size and scale now (making it if the
     /// window could not make it ahead), and shows it as the pin's state asks: its ring
     /// brightens and its close button fades in while it is hovered.
-    pub fn show_chrome(&self, renderer: &Rc<Renderer>, id: PinId) {
+    pub(crate) fn show_chrome(&self, renderer: &Rc<Renderer>, id: PinId) {
         self.keep_painter(renderer);
         let Some(p) = self.find(id) else { return };
         if self.lay_out_chrome(renderer, p) {

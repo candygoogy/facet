@@ -491,7 +491,7 @@ impl Model {
 }
 
 /// The line for a shortcut Core could not register.
-pub fn failed_line(shortcut: &str) -> String {
+pub(crate) fn failed_line(shortcut: &str) -> String {
     format!(
         "{} couldn\u{2019}t be set up: another program may be using it",
         spaced(shortcut)

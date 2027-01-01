@@ -27,7 +27,7 @@ pub use snip_ipc::ALREADY_RUNNING;
 pub(crate) const NOT_RECORDING: &str = "No recording is running";
 /// A command that does not apply in the current state (a pause while counting down, a
 /// late countdown second).
-pub const NOT_NOW: &str = "Not possible now";
+pub(crate) const NOT_NOW: &str = "Not possible now";
 
 /// What happens to a session.
 #[derive(Debug, Clone, PartialEq)]

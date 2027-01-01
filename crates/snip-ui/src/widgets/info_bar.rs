@@ -66,7 +66,7 @@ impl Cause {
 /// The message for a cause nobody can act on.
 pub(crate) const SEE_THE_LOG: &str = "Something went wrong. The details are in Facet\u{2019}s log.";
 /// See [`Cause::DiskFull`].
-pub const DISK_FULL: &str = "The disk is full.";
+pub(crate) const DISK_FULL: &str = "The disk is full.";
 
 /// What a settings write that failed says (Settings, Welcome): one sentence per cause.
 pub(crate) fn settings_not_written(title: &'static str, e: &snip_settings::WriteError) -> Problem {
@@ -194,7 +194,7 @@ impl InfoBar {
     }
 
     /// How far it is, under the text and as wide ([`crate::widgets::progress::ProgressLine`]).
-    pub fn progress(mut self, line: impl IntoElement) -> InfoBar {
+    pub(crate) fn progress(mut self, line: impl IntoElement) -> InfoBar {
         self.progress = Some(line.into_any_element());
         self
     }

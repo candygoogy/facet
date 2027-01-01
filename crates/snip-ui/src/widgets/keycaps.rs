@@ -37,7 +37,7 @@ pub enum CapSize {
 
 impl CapSize {
     /// Its numbers.
-    pub fn metrics(self) -> Cap {
+    pub(crate) fn metrics(self) -> Cap {
         match self {
             CapSize::Small => keycap::SMALL,
             CapSize::Medium => keycap::MEDIUM,
@@ -190,7 +190,7 @@ impl Keycaps {
     }
 
     /// The large caps of a summary card.
-    pub fn big(self) -> Keycaps {
+    pub(crate) fn big(self) -> Keycaps {
         self.size(CapSize::Large)
     }
 
@@ -201,7 +201,7 @@ impl Keycaps {
     }
 
     /// Faded: the keys are not snip's now (their switch is off, or snip is paused).
-    pub fn dim(mut self, dim: bool) -> Keycaps {
+    pub(crate) fn dim(mut self, dim: bool) -> Keycaps {
         self.dim = dim;
         self
     }

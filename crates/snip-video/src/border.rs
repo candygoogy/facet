@@ -105,7 +105,7 @@ impl Border {
     }
 
     /// It fades out from `now`.
-    pub fn leave(&mut self, now: Instant) {
+    pub(crate) fn leave(&mut self, now: Instant) {
         self.fade.set(false, now);
     }
 
@@ -117,7 +117,7 @@ impl Border {
     }
 
     /// Paused or recording: half or full opacity, blended from the next frame.
-    pub fn set_paused(&mut self, paused: bool) {
+    pub(crate) fn set_paused(&mut self, paused: bool) {
         if paused != self.paused {
             self.paused = paused;
             self.blend = true;
@@ -135,7 +135,7 @@ impl Border {
     /// The zone moved or changed size (the recorded window did). Geometry is recorded here
     /// and applied once on the next vblank [`Border::frame`], coalescing high-rate
     /// `EVENT_OBJECT_LOCATIONCHANGE` bursts into a single move/resize + paint.
-    pub fn follow(&mut self, zone: Rect, monitor: Rect, scale_percent: u32) {
+    pub(crate) fn follow(&mut self, zone: Rect, monitor: Rect, scale_percent: u32) {
         let place = border_place(zone, monitor, scale_percent);
         if place != self.place || scale_percent != self.scale_percent {
             let resized = place.window.size() != self.place.window.size()
@@ -151,7 +151,7 @@ impl Border {
 
     /// Windows' "Animation effects" turned `on` or off: turned off, its fades and its blend
     /// to half or full are at their end from the next frame; turned on, nothing replays.
-    pub fn set_animate(&mut self, on: bool) {
+    pub(crate) fn set_animate(&mut self, on: bool) {
         if on == self.animate {
             return;
         }
@@ -165,7 +165,7 @@ impl Border {
 
     /// Windows' accent changed: the next frame paints the border again, in the accent its
     /// owner passes.
-    pub fn repaint(&mut self) {
+    pub(crate) fn repaint(&mut self) {
         self.stale = true;
     }
 

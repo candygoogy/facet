@@ -340,7 +340,7 @@ pub(crate) fn temp_owner(file_name: &str) -> Option<u32> {
 /// Removes from `folder` the temporaries left by a process of Facet's known to have ended
 /// (`ended` tells; killed or crashed during a remux, a trim or an export) and last written
 /// more than [`snip_output::LEFTOVER_AGE`] ago. Returns how many went.
-pub fn sweep_leftovers(folder: &Path, ended: &dyn Fn(u32) -> bool) -> usize {
+pub(crate) fn sweep_leftovers(folder: &Path, ended: &dyn Fn(u32) -> bool) -> usize {
     snip_output::sweep_leftovers_by(folder, ended, |name| temp_owner(&name.to_string_lossy()))
 }
 

@@ -76,13 +76,13 @@ impl Segmented {
     }
 
     /// Adds a choice.
-    pub fn segment(mut self, segment: Segment) -> Segmented {
+    pub(crate) fn segment(mut self, segment: Segment) -> Segmented {
         self.segments.push(segment);
         self
     }
 
     /// The chosen one.
-    pub fn selected(mut self, ix: usize) -> Segmented {
+    pub(crate) fn selected(mut self, ix: usize) -> Segmented {
         self.selected = ix;
         self
     }

@@ -15,7 +15,11 @@ use tracing::{info, warn};
 /// (`snip_core::DATA_DIR_VAR`), read the same way, so a test copy of snip-ui talks to the
 /// test copy of Core and writes the test's settings file only. Read only with the
 /// `test-hooks` feature.
-pub const DATA_DIR_VAR: &str = "SNIP_DATA_DIR";
+#[cfg_attr(
+    not(feature = "test-hooks"),
+    expect(dead_code, reason = "read only with test hooks")
+)]
+pub(crate) const DATA_DIR_VAR: &str = "SNIP_DATA_DIR";
 
 /// How long one request to Core may take, the wait for a free pipe instance included.
 const REQUEST_TIMEOUT_MS: u32 = 2000;
@@ -35,7 +39,7 @@ fn core_start_poll(elapsed: Duration) -> Duration {
 const CORE_EXE: &str = "facet.exe";
 
 /// The folder `SNIP_DATA_DIR` names, if it is set and not empty.
-pub fn data_dir_override() -> Option<PathBuf> {
+pub(crate) fn data_dir_override() -> Option<PathBuf> {
     snip_win::test_var_os!(DATA_DIR_VAR)
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
@@ -44,7 +48,7 @@ pub fn data_dir_override() -> Option<PathBuf> {
 /// The settings file, as Core finds it: `<SNIP_DATA_DIR>\settings.toml`, else
 /// `%APPDATA%\Facet\settings.toml` (after moving the copy named snip's folder there, see
 /// [`settled`]). `None` when neither variable is set.
-pub fn settings_path() -> Option<PathBuf> {
+pub(crate) fn settings_path() -> Option<PathBuf> {
     if let Some(dir) = data_dir_override() {
         return Some(dir.join("settings.toml"));
     }
@@ -471,7 +475,7 @@ impl SettingsStore {
     /// last tool and the Text extractor's switches). True when the settings changed; a file
     /// that cannot be read or parsed keeps the last good settings. Only an exact
     /// match skips parsing, just as in Core's file watcher.
-    pub fn reload(&mut self) -> bool {
+    pub(crate) fn reload(&mut self) -> bool {
         let Some(text) = self.path.as_deref().and_then(file_text) else {
             return false;
         };

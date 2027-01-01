@@ -315,7 +315,7 @@ impl Countdown {
     }
 
     /// The zone moved (the recorded window did), onto a monitor whose work area is `area`.
-    pub fn follow(&mut self, zone: Rect, area: Rect, scale_percent: u32) {
+    pub(crate) fn follow(&mut self, zone: Rect, area: Rect, scale_percent: u32) {
         let (window, centre) = countdown_place(zone, area, scale_percent);
         if (centre, scale_percent) != (self.centre, self.scale_percent) {
             self.painted = None;
@@ -327,7 +327,7 @@ impl Countdown {
 
     /// Windows' "Animation effects" turned `on` or off, for what is still to come and what
     /// moves now ([`Clock::at`]).
-    pub fn set_animate(&mut self, on: bool) {
+    pub(crate) fn set_animate(&mut self, on: bool) {
         self.animate = on;
         if let Some(c) = &mut self.clock {
             c.animate = on;
@@ -335,7 +335,7 @@ impl Countdown {
     }
 
     /// Windows' theme or accent changed: the next frame paints it again.
-    pub fn repaint(&mut self) {
+    pub(crate) fn repaint(&mut self) {
         self.painted = None;
     }
 
@@ -359,7 +359,11 @@ impl Countdown {
     }
 
     /// Whether the disc is gone.
-    pub fn over(&self) -> bool {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used only by this crate's tests")
+    )]
+    pub(crate) fn over(&self) -> bool {
         self.over
     }
 

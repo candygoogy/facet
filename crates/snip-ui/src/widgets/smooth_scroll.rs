@@ -80,12 +80,12 @@ impl ScrollAnimator {
     }
 
     /// Current clamped target offset in logical pixels.
-    pub fn target(&self) -> f32 {
+    pub(crate) fn target(&self) -> f32 {
         self.target
     }
 
     /// Whether an animation is still in flight and needs further frames.
-    pub fn is_active(&self) -> bool {
+    pub(crate) fn is_active(&self) -> bool {
         self.active
     }
 

@@ -97,7 +97,7 @@ impl Transition {
     }
 
     /// Sets the easing curve.
-    pub const fn easing(mut self, easing: Easing) -> Self {
+    pub(crate) const fn easing(mut self, easing: Easing) -> Self {
         self.easing = easing;
         self
     }
@@ -156,7 +156,7 @@ pub(crate) fn fade_in_on_change(
 /// smoothly continue from the live sampled value, shortening mid-flight reversals proportionally
 /// as CSS transitions do. Under `cx.reduce_motion()` or zero duration, snaps immediately.
 /// Settled transitions perform zero entity updates and request zero frames.
-pub fn transition<T>(
+pub(crate) fn transition<T>(
     id: impl Into<ElementId>,
     target: T,
     policy: Transition,
@@ -329,15 +329,15 @@ impl Channel {
 }
 
 /// How long a hover takes to come and go: Fluent's "faster" duration (the renderer's 83 ms).
-pub const HOVER_FADE: Duration = Duration::from_millis(table::FASTER_MS);
+pub(crate) const HOVER_FADE: Duration = Duration::from_millis(table::FASTER_MS);
 /// Fluent's "fast" (167 ms): a command menu opening, any menu closing, a switch's knob,
 /// keycaps dimming, a block folding in or out, a line of text fading in.
-pub const FAST: Duration = Duration::from_millis(table::FAST_MS);
+pub(crate) const FAST: Duration = Duration::from_millis(table::FAST_MS);
 /// How long the opacity of something that also moves takes, evenly, either way: a command
 /// menu, the InfoBar, new keys dropping in.
-pub const MOVING_FADE: Duration = Duration::from_millis(table::MOVING_FADE_MS);
+pub(crate) const MOVING_FADE: Duration = Duration::from_millis(table::MOVING_FADE_MS);
 /// A list revealed from its chosen row (204 ms), as the overlay's mode menu.
-pub const LIST: Duration = Duration::from_millis(table::LIST_MS);
+pub(crate) const LIST: Duration = Duration::from_millis(table::LIST_MS);
 /// Fluent's "normal" (250 ms): something that moves or changes size.
 pub(crate) const NORMAL: Duration = Duration::from_millis(table::NORMAL_MS);
 
@@ -392,7 +392,7 @@ pub(crate) fn move_curve() -> Easing {
 /// How a value moves to a new target over `span`, as the renderer glides things: on
 /// [`point`], so it is under way in the first frames and lands exactly at the end.
 /// A new target while it moves continues from where the value got to.
-pub fn glide(span: Duration) -> Transition {
+pub(crate) fn glide(span: Duration) -> Transition {
     Transition::new(span).easing(point())
 }
 
@@ -404,13 +404,13 @@ pub fn point() -> Easing {
 }
 
 /// Fluent's decelerate curve, for what enters or opens.
-pub fn decelerate() -> Easing {
+pub(crate) fn decelerate() -> Easing {
     let [x1, y1, x2, y2] = table::DECELERATE;
     Easing::CubicBezier { x1, y1, x2, y2 }
 }
 
 /// Fluent's accelerate curve, for what leaves or closes.
-pub fn accelerate() -> Easing {
+pub(crate) fn accelerate() -> Easing {
     let [x1, y1, x2, y2] = table::ACCELERATE;
     Easing::CubicBezier { x1, y1, x2, y2 }
 }
@@ -433,7 +433,11 @@ pub fn open_at(t: f32) -> f32 {
 }
 
 /// [`move_curve`] as a plain function, for GPUI's own `Animation`.
-pub fn move_at(t: f32) -> f32 {
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used only by this crate's tests")
+)]
+pub(crate) fn move_at(t: f32) -> f32 {
     move_curve().sample(t)
 }
 
@@ -446,7 +450,7 @@ pub(crate) fn drop_in(t: f32, span: Duration) -> (f32, f32) {
 
 /// `from` moved `t` of the way to `to`, channel by channel in RGB (alpha too), so a colour
 /// that changes hue passes through no third one.
-pub fn mix(from: Hsla, to: Hsla, t: f32) -> Hsla {
+pub(crate) fn mix(from: Hsla, to: Hsla, t: f32) -> Hsla {
     let (a, b) = (from.to_rgb(), to.to_rgb());
     let t = t.clamp(0.0, 1.0);
     Rgba {
@@ -613,7 +617,7 @@ impl InlineReveal {
     }
 
     /// While `snap`, a change lands at once instead of unfolding.
-    pub fn snap(mut self, snap: bool) -> InlineReveal {
+    pub(crate) fn snap(mut self, snap: bool) -> InlineReveal {
         self.snap = snap;
         self
     }
@@ -679,7 +683,7 @@ impl RenderOnce for InlineReveal {
 
 /// `now` while there is one, else the value last given under `id`: what a block that goes
 /// keeps showing while it folds or fades away.
-pub fn kept<T: Clone + PartialEq + 'static>(
+pub(crate) fn kept<T: Clone + PartialEq + 'static>(
     id: &ElementId,
     now: Option<T>,
     window: &mut Window,
@@ -752,7 +756,7 @@ impl Fold {
 
     /// The height it is taken to have on the first frame it ever unfolds, before it has been
     /// measured; from then on it moves over its own height.
-    pub fn max_height(mut self, height: f32) -> Fold {
+    pub(crate) fn max_height(mut self, height: f32) -> Fold {
         self.max_height = height;
         self
     }

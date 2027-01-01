@@ -562,7 +562,7 @@ pub(crate) const MAX_DECODED_BYTES: u64 = 1 << 30;
 
 /// Whether a picture of `w` by `h` pixels may be decoded: it has pixels and takes at most
 /// [`MAX_DECODED_BYTES`].
-pub fn decodable(w: u32, h: u32) -> bool {
+pub(crate) fn decodable(w: u32, h: u32) -> bool {
     let bytes = (u64::from(w) * u64::from(h)).checked_mul(4);
     w > 0 && h > 0 && bytes.is_some_and(|n| n <= MAX_DECODED_BYTES)
 }

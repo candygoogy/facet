@@ -147,7 +147,7 @@ impl GraphicsDevice {
     }
 
     /// The Media Foundation device manager for the same device.
-    pub fn manager(&self) -> &IMFDXGIDeviceManager {
+    pub(crate) fn manager(&self) -> &IMFDXGIDeviceManager {
         &self.manager
     }
 }
@@ -186,7 +186,7 @@ impl MediaDevice {
     }
 
     /// Whether the device still works (not removed by a driver reset or a lost adapter).
-    pub fn is_alive(&self) -> bool {
+    pub(crate) fn is_alive(&self) -> bool {
         // SAFETY: plain getter on a live device.
         unsafe { self.device.device().GetDeviceRemovedReason() }.is_ok()
     }

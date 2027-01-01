@@ -57,11 +57,11 @@ pub const TITLE: &str = "Welcome to Facet";
 /// The line under it.
 pub(crate) const INTRO: &str = "Choose which keys Facet takes over. To change them later, open Facet from Start and select Settings, the gear at the top right.";
 /// The first group's header.
-pub const KEYS: &str = "Keys";
+pub(crate) const KEYS: &str = "Keys";
 /// The second group's header.
 pub(crate) const EVERYWHERE: &str = "Everywhere";
 /// The one-time offer (`[shortcuts] always_win_shift_s`), a switch.
-pub const OFFER: &str = "Always use this tool for Win + Shift + S";
+pub(crate) const OFFER: &str = "Always use this tool for Win + Shift + S";
 /// The line under it.
 pub(crate) const OFFER_DESCRIPTION: &str =
     "Also over administrator windows. Windows asks you to confirm Facet once, in Default apps";

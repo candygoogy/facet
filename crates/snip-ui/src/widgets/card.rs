@@ -168,13 +168,13 @@ impl SettingsCard {
     }
 
     /// Its glyph, at the left ([`crate::widgets::icon::glyph`]'s code points).
-    pub fn icon(mut self, code: &'static str) -> SettingsCard {
+    pub(crate) fn icon(mut self, code: &'static str) -> SettingsCard {
         self.icon = Some(code);
         self
     }
 
     /// The line under the title. Fixed rows use an ellipsis if space runs out.
-    pub fn description(mut self, text: impl Into<SharedString>) -> SettingsCard {
+    pub(crate) fn description(mut self, text: impl Into<SharedString>) -> SettingsCard {
         self.description = Some(text.into());
         self
     }
@@ -188,7 +188,7 @@ impl SettingsCard {
 
     /// Fades its words and controls in whenever `content`, which names what they say,
     /// changes: for a row that tells a state.
-    pub fn fresh(mut self, content: impl Into<SharedString>) -> SettingsCard {
+    pub(crate) fn fresh(mut self, content: impl Into<SharedString>) -> SettingsCard {
         self.fresh = Some(content.into());
         self
     }
@@ -214,7 +214,7 @@ impl SettingsCard {
     }
 
     /// A short dependent row of one line (40 high, 10 above and below): a hint.
-    pub fn compact(mut self) -> SettingsCard {
+    pub(crate) fn compact(mut self) -> SettingsCard {
         self.compact = true;
         self
     }
@@ -233,13 +233,13 @@ impl SettingsCard {
 
     /// A setting of its own under the card it goes with, with its own glyph: a dependent
     /// row's fill, a card's size.
-    pub fn lower(mut self) -> SettingsCard {
+    pub(crate) fn lower(mut self) -> SettingsCard {
         self.lower = true;
         self
     }
 
     /// Greyed: its text dims and it takes no hover.
-    pub fn disabled(mut self, disabled: bool) -> SettingsCard {
+    pub(crate) fn disabled(mut self, disabled: bool) -> SettingsCard {
         self.disabled = Some(disabled);
         self
     }
@@ -253,7 +253,11 @@ impl SettingsCard {
     /// The whole card is a link: a click anywhere does `f`, and a chevron or the control
     /// given says where it leads. It takes the keyboard focus as a button does: Tab reaches
     /// it, Enter or Space does `f`, and Windows' focus ring shows around it.
-    pub fn on_click(
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used only by this crate's tests")
+    )]
+    pub(crate) fn on_click(
         mut self,
         f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> SettingsCard {
@@ -822,13 +826,13 @@ impl SummaryCard {
     }
 
     /// A picture of its own at the left instead of a tile (About's app icon).
-    pub fn lead(mut self, lead: impl IntoElement) -> SummaryCard {
+    pub(crate) fn lead(mut self, lead: impl IntoElement) -> SummaryCard {
         self.lead = Some(lead.into_any_element());
         self
     }
 
     /// The tile at the left, with the glyph `code`, tinted by [`SummaryCard::state`].
-    pub fn tile(mut self, code: &'static str) -> SummaryCard {
+    pub(crate) fn tile(mut self, code: &'static str) -> SummaryCard {
         self.tile = Some(code);
         self
     }
@@ -848,14 +852,14 @@ impl SummaryCard {
     }
 
     /// The line under the title.
-    pub fn description(mut self, d: impl IntoElement) -> SummaryCard {
+    pub(crate) fn description(mut self, d: impl IntoElement) -> SummaryCard {
         self.description = Some(d.into_any_element());
         self
     }
 
     /// The words the description shows: when they change, the old ones fade out over the
     /// new ones as they fade in (83 ms, decelerate), as the title does.
-    pub fn line_text(mut self, text: impl Into<SharedString>) -> SummaryCard {
+    pub(crate) fn line_text(mut self, text: impl Into<SharedString>) -> SummaryCard {
         self.line = Some(text.into());
         self
     }

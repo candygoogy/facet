@@ -12,7 +12,7 @@ pub const GIF_CAP_BYTES: u64 = 6 * 1024 * 1024;
 
 /// The tries, in order: 800, 640, then 480 pixels wide at 24 frames a second, then 480 at
 /// 12. The first under the cap is kept.
-pub fn tries() -> [GifOptions; 4] {
+pub(crate) fn tries() -> [GifOptions; 4] {
     let at = |width, quality| GifOptions { quality, width };
     [
         at(800, GifQuality::High),

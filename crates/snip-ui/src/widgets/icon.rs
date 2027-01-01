@@ -12,29 +12,29 @@ use crate::theme::FONT_ICONS;
 /// Segoe Fluent Icons' code points used by snip's windows.
 pub mod glyph {
     /// Settings (a gear).
-    pub const SETTINGS: &str = "\u{E713}";
+    pub(crate) const SETTINGS: &str = "\u{E713}";
     /// A keyboard.
-    pub const KEYBOARD: &str = "\u{E765}";
+    pub(crate) const KEYBOARD: &str = "\u{E765}";
     /// A camera: the screenshot shortcut.
     pub(crate) const CAMERA: &str = "\u{E722}";
     /// "Aa": text and the Text extractor.
-    pub const FONT: &str = "\u{E8D2}";
+    pub(crate) const FONT: &str = "\u{E8D2}";
     /// A plus.
     pub(crate) const ADD: &str = "\u{E710}";
     /// A monitor: the Print screen key.
-    pub const MONITOR: &str = "\u{E7F4}";
+    pub(crate) const MONITOR: &str = "\u{E7F4}";
     /// A picture in a speech bubble: the preview after a capture.
     pub(crate) const PREVIEW: &str = "\u{E91C}";
     /// A speaker.
-    pub const VOLUME: &str = "\u{E767}";
+    pub(crate) const VOLUME: &str = "\u{E767}";
     /// The power button: start at sign-in.
     pub(crate) const POWER: &str = "\u{E7E8}";
     /// A document.
-    pub const DOCUMENT: &str = "\u{E8A5}";
+    pub(crate) const DOCUMENT: &str = "\u{E8A5}";
     /// A document with bars: the logs.
     pub(crate) const REPORT: &str = "\u{E9F9}";
     /// Two sheets: copy.
-    pub const COPY: &str = "\u{E8C8}";
+    pub(crate) const COPY: &str = "\u{E8C8}";
     /// A box with an arrow out: opens elsewhere.
     pub(crate) const OPEN_OUT: &str = "\u{E8A7}";
     /// A globe: going online.
@@ -48,25 +48,25 @@ pub mod glyph {
     /// An arrow turning back: reset.
     pub(crate) const UNDO: &str = "\u{E7A7}";
     /// A cross.
-    pub const CANCEL: &str = "\u{E711}";
+    pub(crate) const CANCEL: &str = "\u{E711}";
     /// A chevron down.
     pub(crate) const CHEVRON_DOWN: &str = "\u{E70D}";
     /// Pause.
-    pub const PAUSE: &str = "\u{E769}";
+    pub(crate) const PAUSE: &str = "\u{E769}";
     /// Play / resume.
-    pub const PLAY: &str = "\u{E768}";
+    pub(crate) const PLAY: &str = "\u{E768}";
     /// Info circle.
-    pub const INFO: &str = "\u{E946}";
+    pub(crate) const INFO: &str = "\u{E946}";
     /// A check mark.
-    pub const CHECK: &str = "\u{E73E}";
+    pub(crate) const CHECK: &str = "\u{E73E}";
     /// A taskbar: the tray icon.
     pub(crate) const TASKBAR: &str = "\u{E75B}";
     /// A folder.
-    pub const FOLDER: &str = "\u{E8B7}";
+    pub(crate) const FOLDER: &str = "\u{E8B7}";
     /// An open folder.
     pub(crate) const FOLDER_OPEN: &str = "\u{E838}";
     /// A pencil: quick mark-up.
-    pub const EDIT: &str = "\u{E70F}";
+    pub(crate) const EDIT: &str = "\u{E70F}";
     /// A dashed square of squares: the snipping area.
     pub(crate) const SELECT_AREA: &str = "\u{E8B3}";
     /// Two sliders: the tool a capture starts with.
@@ -82,7 +82,7 @@ pub mod glyph {
     /// A triangle with "!": something needs a look.
     pub(crate) const WARNING: &str = "\u{E7BA}";
     /// A video camera (`Video`).
-    pub const VIDEO: &str = "\u{E714}";
+    pub(crate) const VIDEO: &str = "\u{E714}";
     /// A microphone (`Microphone`).
     pub(crate) const MICROPHONE: &str = "\u{E720}";
     /// A speedometer (`SpeedHigh`): the frame rate.
@@ -102,13 +102,13 @@ pub mod glyph {
     /// Window caption: close (`ChromeClose`).
     pub(crate) const CHROME_CLOSE: &str = "\u{E8BB}";
     /// A game controller (`Game`): full-screen game mode.
-    pub const GAME: &str = "\u{E7FC}";
+    pub(crate) const GAME: &str = "\u{E7FC}";
     /// A pin (`Pin`): Pin to screen, as Quick markup's Pin button.
-    pub const PIN: &str = "\u{E718}";
+    pub(crate) const PIN: &str = "\u{E718}";
 }
 
 /// A glyph of Segoe Fluent Icons, `size` px square, in the text colour around it.
-pub fn glyph(code: &'static str, size: f32) -> Div {
+pub(crate) fn glyph(code: &'static str, size: f32) -> Div {
     div()
         .flex_none()
         .flex()
@@ -143,7 +143,7 @@ const APP_MARK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 
 impl Tile {
     /// WinUI 3 Segoe Fluent Icons glyph for this settings page.
-    pub fn glyph(self) -> &'static str {
+    pub(crate) fn glyph(self) -> &'static str {
         match self {
             Tile::General => glyph::SETTINGS,
             Tile::Shortcuts => glyph::KEYBOARD,

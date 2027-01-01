@@ -16,14 +16,18 @@ use tracing::{info, warn};
 
 /// Core's `SNIP_DATA_DIR`: when set, Core's settings, data and pipe are that folder's own.
 /// Read only with the `test-hooks` feature.
-pub const DATA_DIR_VAR: &str = "SNIP_DATA_DIR";
+#[cfg_attr(
+    not(feature = "test-hooks"),
+    expect(dead_code, reason = "read only with test hooks")
+)]
+pub(crate) const DATA_DIR_VAR: &str = "SNIP_DATA_DIR";
 /// How often a failed report is tried again.
-pub const RETRY: Duration = Duration::from_secs(2);
+pub(crate) const RETRY: Duration = Duration::from_secs(2);
 /// How long one report may take.
 const SEND_TIMEOUT_MS: u32 = 1000;
 
 /// The folder `SNIP_DATA_DIR` names, if set and not empty.
-pub fn data_dir_override() -> Option<PathBuf> {
+pub(crate) fn data_dir_override() -> Option<PathBuf> {
     snip_win::test_var_os!(DATA_DIR_VAR)
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
@@ -50,7 +54,7 @@ impl Folders {
 
     /// The settings file: the one Core named, else `<SNIP_DATA_DIR>\settings.toml`; else
     /// none, and the defaults are used.
-    pub fn settings_path(&self, override_dir: Option<PathBuf>) -> Option<PathBuf> {
+    pub(crate) fn settings_path(&self, override_dir: Option<PathBuf>) -> Option<PathBuf> {
         self.settings
             .clone()
             .or_else(|| override_dir.map(|d| d.join("settings.toml")))
@@ -76,7 +80,7 @@ pub fn data_dir() -> Option<PathBuf> {
 }
 
 /// Core's settings file ([`Folders::settings_path`]).
-pub fn settings_path() -> Option<PathBuf> {
+pub(crate) fn settings_path() -> Option<PathBuf> {
     folders().settings_path(data_dir_override())
 }
 
@@ -123,7 +127,7 @@ fn rejected_settings_do_not_echo_the_value() {
 }
 
 /// Core's pipe, for this session and data folder.
-pub fn core_pipe() -> Option<String> {
+pub(crate) fn core_pipe() -> Option<String> {
     match snip_ipc::session_pipe_name(data_dir_override().as_deref()) {
         Ok(p) => Some(p),
         Err(e) => {

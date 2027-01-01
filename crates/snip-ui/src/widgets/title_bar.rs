@@ -128,7 +128,7 @@ impl TitleBar {
 
     /// Places a single subtle utility control (such as Home's compact `32×28` `…` More button)
     /// 4 px left of the caption buttons.
-    pub fn trailing(mut self, element: impl IntoElement) -> TitleBar {
+    pub(crate) fn trailing(mut self, element: impl IntoElement) -> TitleBar {
         self.trailing = Some(element.into_any_element());
         self
     }

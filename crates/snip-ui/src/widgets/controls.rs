@@ -28,7 +28,7 @@ type ChangeHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
 /// Windows' keyboard focus: a 2 px outer ring and a 1 px inner one, outside the control.
 /// Put it last in a `relative` control whose corners are `radius`.
-pub fn focus_ring(radius: f32, p: &Palette) -> Div {
+pub(crate) fn focus_ring(radius: f32, p: &Palette) -> Div {
     div()
         .absolute()
         .top(px(-3.0))
@@ -109,7 +109,7 @@ pub(crate) fn accent_veil(p: &Palette) -> Hsla {
 
 /// The accent veil's strength under the pointer: the accent at 90 %, WinUI's
 /// `AccentFillColorSecondary`, as the renderer's.
-pub const ACCENT_HOVER: f32 = 0.10;
+pub(crate) const ACCENT_HOVER: f32 = 0.10;
 /// The accent veil's strength while a split half is pressed: the accent at 80 %,
 /// `AccentFillColorTertiary`.
 pub(crate) const ACCENT_PRESS: f32 = 0.20;
@@ -159,7 +159,7 @@ impl TextLink {
     }
 
     /// What a click, Enter or Space does.
-    pub fn on_click(
+    pub(crate) fn on_click(
         mut self,
         f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> TextLink {
@@ -353,7 +353,7 @@ impl Toggle {
     }
 
     /// Greyed, and deaf to clicks.
-    pub fn disabled(mut self, disabled: bool) -> Toggle {
+    pub(crate) fn disabled(mut self, disabled: bool) -> Toggle {
         self.disabled = disabled;
         self
     }
@@ -382,7 +382,7 @@ impl Toggle {
     }
 
     /// Called with the state asked for, by a click or by Space or Enter.
-    pub fn on_change(mut self, f: impl Fn(bool, &mut Window, &mut App) + 'static) -> Toggle {
+    pub(crate) fn on_change(mut self, f: impl Fn(bool, &mut Window, &mut App) + 'static) -> Toggle {
         self.on_change = Some(Rc::new(f));
         self
     }
@@ -822,32 +822,32 @@ impl PushButton {
 
     /// Takes the keyboard focus through `handle` (a button the window focuses as it opens)
     /// instead of a handle of its own.
-    pub fn focus(mut self, handle: &FocusHandle) -> PushButton {
+    pub(crate) fn focus(mut self, handle: &FocusHandle) -> PushButton {
         self.focus = Some(handle.clone());
         self
     }
 
     /// At least `width` wide.
-    pub fn min_width(mut self, width: f32) -> PushButton {
+    pub(crate) fn min_width(mut self, width: f32) -> PushButton {
         self.min_width = Some(width);
         self
     }
 
     /// Its text.
-    pub fn label(mut self, label: impl Into<SharedString>) -> PushButton {
+    pub(crate) fn label(mut self, label: impl Into<SharedString>) -> PushButton {
         self.label = Some(label.into());
         self
     }
 
     /// A glyph before the text ([`crate::widgets::icon::glyph`]'s code points); alone, the
     /// button is square.
-    pub fn icon(mut self, code: &'static str) -> PushButton {
+    pub(crate) fn icon(mut self, code: &'static str) -> PushButton {
         self.icon = Some(code);
         self
     }
 
     /// A small glyph after the text (an arrow out for a button that opens Windows' settings).
-    pub fn trailing(mut self, code: &'static str) -> PushButton {
+    pub(crate) fn trailing(mut self, code: &'static str) -> PushButton {
         self.trailing = Some(code);
         self
     }
@@ -860,7 +860,7 @@ impl PushButton {
 
     /// Greyed, and deaf to clicks. Its fill, edge and text go grey and come back over 167 ms
     /// on decelerate, as the switch's do.
-    pub fn disabled(mut self, disabled: bool) -> PushButton {
+    pub(crate) fn disabled(mut self, disabled: bool) -> PushButton {
         self.disabled = disabled;
         self
     }
@@ -868,7 +868,7 @@ impl PushButton {
     /// Waits for a state not known yet (Core's first answer): disabled meanwhile, and the
     /// change into or out of the wait lands at once, as a first frame does, instead of
     /// greying over a fade.
-    pub fn pending(mut self, pending: bool) -> PushButton {
+    pub(crate) fn pending(mut self, pending: bool) -> PushButton {
         self.pending = Some(pending);
         self.disabled |= pending;
         self
@@ -910,7 +910,7 @@ impl PushButton {
     }
 
     /// What a click (or Space or Enter) does.
-    pub fn on_click(
+    pub(crate) fn on_click(
         mut self,
         f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> PushButton {

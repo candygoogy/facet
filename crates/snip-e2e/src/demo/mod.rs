@@ -69,7 +69,7 @@ impl Take {
     }
 
     /// The take named `name`.
-    pub fn from_name(name: &str) -> Option<Take> {
+    pub(crate) fn from_name(name: &str) -> Option<Take> {
         Take::ALL.into_iter().find(|t| t.name() == name)
     }
 
@@ -128,13 +128,13 @@ pub(crate) const PATH_STEP_MS: f64 = 8.0;
 
 /// How long a hand takes to move the pointer `distance` pixels: 0.4 s for a short hop,
 /// growing with the distance to 0.8 s from 1600 pixels on.
-pub fn move_ms(distance: f64) -> f64 {
+pub(crate) fn move_ms(distance: f64) -> f64 {
     400.0 + 400.0 * (distance / 1600.0).clamp(0.0, 1.0)
 }
 
 /// Minimum-jerk easing: slow out, fast through the middle, slow in, as a hand moves
 /// (0 at 0, 1 at 1, flat at both ends).
-pub fn ease(t: f64) -> f64 {
+pub(crate) fn ease(t: f64) -> f64 {
     let t = t.clamp(0.0, 1.0);
     t * t * t * (10.0 - 15.0 * t + 6.0 * t * t)
 }

@@ -217,7 +217,7 @@ impl Layer {
     /// Takes the opacity of what it shows to `to` from `now` on the compositor, over `ms`
     /// on decelerate from where it is (at once with `ms` 0), under the window's own
     /// ([`Layer::set_opacity`]): no paint and no present ([`Target::fade_content`]).
-    pub fn fade_content(&mut self, to: f32, ms: u64, now: Instant) -> Result<(), WinError> {
+    pub(crate) fn fade_content(&mut self, to: f32, ms: u64, now: Instant) -> Result<(), WinError> {
         match self.target.as_mut() {
             Some(t) => t.fade_content(to, ms, now).map(|_| ()),
             None => Ok(()),
@@ -225,7 +225,7 @@ impl Layer {
     }
 
     /// The opacity [`Layer::fade_content`] gives what it shows at `now`: 1 until it is set.
-    pub fn content_opacity(&self, now: Instant) -> f32 {
+    pub(crate) fn content_opacity(&self, now: Instant) -> f32 {
         self.target
             .as_ref()
             .and_then(|t| t.content_opacity(now))
@@ -233,7 +233,7 @@ impl Layer {
     }
 
     /// Sets the whole window's opacity, 0 to 1.
-    pub fn set_opacity(&mut self, opacity: f32) {
+    pub(crate) fn set_opacity(&mut self, opacity: f32) {
         let a = transient::alpha(opacity);
         if a != self.alpha {
             self.alpha = a;
@@ -250,7 +250,7 @@ impl Layer {
     }
 
     /// Hides it.
-    pub fn hide(&mut self) {
+    pub(crate) fn hide(&mut self) {
         if self.shown {
             self.shown = false;
             on_top::hidden(self.hwnd);

@@ -48,7 +48,7 @@ const LIT_RATIO: f32 = 0.6;
 /// What `actual` shows over the pattern's `expected` pixel, judged on `channel` (BGRA index:
 /// 1, green, which follows y and is constant along a row; 0, blue, along a column). Lines
 /// are chosen where the pattern's channel is bright (180 to 240), so the ratio is sharp.
-pub fn classify(actual: [u8; 4], expected: [u8; 4], channel: usize) -> Px {
+pub(crate) fn classify(actual: [u8; 4], expected: [u8; 4], channel: usize) -> Px {
     if actual[..3].iter().all(|&c| c >= WHITE) {
         return if expected[..3].iter().all(|&c| c >= PATTERN_WHITE) {
             Px::Unknown
@@ -97,7 +97,7 @@ fn read_edge(seg: &[Px]) -> EdgeRead {
 /// from the line's end back to it; without `inside`, the middle of the longest run of
 /// pixels that are not dimmed (which a split wider than the hole's inside can mislead).
 /// Each in pixels from its own outer end ([`EdgeRead`]).
-pub fn read_line(
+pub(crate) fn read_line(
     actual: &[[u8; 4]],
     expected: &[[u8; 4]],
     channel: usize,

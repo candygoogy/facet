@@ -131,7 +131,7 @@ impl PauseClock {
     }
 
     /// Whether the clock is paused.
-    pub fn is_paused(&self) -> bool {
+    pub(crate) fn is_paused(&self) -> bool {
         self.paused_since.is_some()
     }
 }

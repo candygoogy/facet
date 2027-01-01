@@ -147,7 +147,7 @@ impl OpenProblem {
     }
 
     /// Descriptive sentence in the InfoBar.
-    pub fn message(&self) -> SharedString {
+    pub(crate) fn message(&self) -> SharedString {
         match self {
             OpenProblem::NotFound(_) => "The file isn\u{2019}t there.".into(),
             OpenProblem::Broken(_) => "The file is damaged or isn\u{2019}t a picture.".into(),

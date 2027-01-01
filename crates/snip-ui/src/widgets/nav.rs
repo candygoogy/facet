@@ -93,7 +93,7 @@ impl NavItem {
     }
 
     /// The page shown.
-    pub fn selected(mut self, selected: bool) -> NavItem {
+    pub(crate) fn selected(mut self, selected: bool) -> NavItem {
         self.selected = selected;
         self
     }
@@ -121,7 +121,10 @@ impl NavItem {
     }
 
     /// What a click (or Space or Enter) does.
-    pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> NavItem {
+    pub(crate) fn on_click(
+        mut self,
+        f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> NavItem {
         self.on_click = Some(Rc::new(f));
         self
     }

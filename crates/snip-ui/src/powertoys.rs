@@ -31,7 +31,7 @@ pub struct PowerToysKey {
 
 impl PowerToysKey {
     /// Whether `shortcut` is the same key.
-    pub fn is(&self, shortcut: Shortcut) -> bool {
+    pub(crate) fn is(&self, shortcut: Shortcut) -> bool {
         self.win == shortcut.win
             && self.ctrl == shortcut.ctrl
             && self.alt == shortcut.alt

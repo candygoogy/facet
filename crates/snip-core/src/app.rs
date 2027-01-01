@@ -5440,7 +5440,7 @@ impl App {
 
     /// Opens an editor window on `picture`, saved as `file` if it was, centred on the
     /// monitor of `near` (the corner card's area). Each call opens its own window.
-    pub fn open_editor(
+    pub(crate) fn open_editor(
         &mut self,
         picture: Arc<Bitmap>,
         file: Option<PathBuf>,
@@ -9056,7 +9056,7 @@ impl App {
 
     /// Closes every pin, each fading out (the tray menu's and the pin menu's "Close all
     /// pins").
-    pub fn close_all_pins(&mut self) {
+    pub(crate) fn close_all_pins(&mut self) {
         self.pins.close_all();
     }
 

@@ -237,7 +237,11 @@ impl GameHudMetrics {
     }
 
     /// Resting Start pill rectangle in window coordinates.
-    pub fn start_rect(&self) -> RectF {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used only by this crate's tests")
+    )]
+    pub(crate) fn start_rect(&self) -> RectF {
         self.pill_rect(self.start_width, self.pill_height)
     }
 
