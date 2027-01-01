@@ -652,20 +652,23 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_number_is_rebuilt_from_its_digits() {
-        let t = qr_target("tel:+39 (090) 555-0142");
-        assert_eq!(t.open.as_deref(), Some("tel:+390905550142"));
-        assert_eq!(t.label, "+39 (090) 555-0142");
-        let t = qr_target("TEL:*21*555%23;EXT=7");
-        assert_eq!(t.open.as_deref(), Some("tel:*21*555%23;ext=7"));
-        assert_eq!(t.label, "*21*555# ext. 7");
-    }
-
-    /// Codes as common makers write them, separators escaped or as slashes, are still
-    /// numbers and addresses; what opens is rebuilt all the same.
-    #[test]
-    fn ordinary_escapes_and_separators_still_open() {
+    fn phone_and_email_targets_strip_unwanted_arguments_and_reject_bad_escapes() {
         for (text, open, label) in [
+            (
+                "tel:+39 (090) 555-0142",
+                "tel:+390905550142",
+                "+39 (090) 555-0142",
+            ),
+            (
+                "mailto:anna@Example.com?subject=Hi&bcc=x@evil.example",
+                "mailto:anna@example.com",
+                "anna@example.com",
+            ),
+            (
+                "mailto:o'brien+x@b\u{fc}cher.example",
+                "mailto:o%27brien+x@xn--bcher-kva.example",
+                "o'brien+x@xn--bcher-kva.example",
+            ),
             (
                 "tel:+1%20555%20010%209999",
                 "tel:+15550109999",
@@ -691,6 +694,12 @@ mod tests {
             ),
         ] {
             let t = qr_target(text);
+            let kind = if open.starts_with("tel:") {
+                QrKind::Phone
+            } else {
+                QrKind::Email
+            };
+            assert_eq!(t.kind, kind, "{text}");
             assert_eq!(t.open.as_deref(), Some(open), "{text}");
             assert_eq!(
                 (t.label.as_str(), t.copy.as_str()),
@@ -699,6 +708,9 @@ mod tests {
             );
         }
         // An escape is no way round the checks, and is taken back once only.
+        let t = qr_target("TEL:*21*555%23;EXT=7");
+        assert_eq!(t.open.as_deref(), Some("tel:*21*555%23;ext=7"));
+        assert_eq!(t.label, "*21*555# ext. 7");
         for text in [
             "tel:555%22%20--a=1",
             "tel:555%0A0142",
@@ -713,20 +725,5 @@ mod tests {
         ] {
             assert_eq!(qr_target(text).open, None, "{text}");
         }
-    }
-
-    #[test]
-    fn an_email_opens_the_address_alone() {
-        let t = qr_target("mailto:anna@Example.com?subject=Hi&bcc=x@evil.example");
-        assert_eq!(t.kind, QrKind::Email);
-        assert_eq!(t.open.as_deref(), Some("mailto:anna@example.com"));
-        assert_eq!(t.label, "anna@example.com");
-        assert_eq!(t.copy, "anna@example.com");
-        let t = qr_target("mailto:o'brien+x@bücher.example");
-        assert_eq!(
-            t.open.as_deref(),
-            Some("mailto:o%27brien+x@xn--bcher-kva.example")
-        );
-        assert_eq!(t.label, "o'brien+x@xn--bcher-kva.example");
     }
 }

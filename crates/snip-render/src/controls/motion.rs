@@ -2484,30 +2484,37 @@ mod tests {
         assert_eq!(off.motion(now), Motion::SETTLED);
     }
 
-    #[track_caller]
-    fn check_running(a: &BarAnimations, now: Instant) {
-        for ms in (0..300).step_by(7) {
-            let t = now + Duration::from_millis(ms);
-            assert_eq!(a.running(t), a.motion(t) != Motion::SETTLED, "{ms} ms");
-        }
-    }
-
     #[test]
-    fn a_copy_button_s_check_cross_fades_with_the_bar_s_motion() {
+    fn running_tracks_the_copy_check_and_menu_motion() {
         let now = Instant::now();
-        let mut bar = picker_bar();
-        let mut a = settled(&bar, now);
-        for c in &mut bar.controls {
+        let mut picker = picker_bar();
+        let mut copy = settled(&picker, now);
+        for c in &mut picker.controls {
             c.copied = c.id == ControlId::HexValue;
         }
-        a.update(&bar, None, now);
-        let fades = a.motion(now + Duration::from_millis(100)).copy_fades;
+        copy.update(&picker, None, now);
+        let fades = copy.motion(now + Duration::from_millis(100)).copy_fades;
         assert_eq!(
             fades.iter().map(|f| f.id).collect::<Vec<_>>(),
             [ControlId::HexValue]
         );
-        check_running(&a, now);
-        assert!(!a.running(now + Duration::from_millis(250)));
+        assert!(!copy.running(now + Duration::from_millis(250)));
+        let mut menu = BarAnimations::new(true);
+        let mut bar = bar();
+        menu.update(&bar, None, now);
+        bar.menu.open = true;
+        bar.controls[0].state = ControlState::Hovered;
+        menu.update(&bar, None, now);
+        for (case, a) in [("copy", copy), ("menu", menu)] {
+            for ms in (0..300).step_by(7) {
+                let t = now + Duration::from_millis(ms);
+                assert_eq!(
+                    a.running(t),
+                    a.motion(t) != Motion::SETTLED,
+                    "{case} at {ms} ms"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2559,18 +2566,6 @@ mod tests {
         assert_eq!(off.motion(now), Motion::SETTLED);
         off.set_tooltip(None, now);
         assert_eq!(off.motion(now), Motion::SETTLED);
-    }
-
-    #[test]
-    fn running_agrees_with_the_motion() {
-        let now = Instant::now();
-        let mut a = BarAnimations::new(true);
-        let mut bar = bar();
-        a.update(&bar, None, now);
-        bar.menu.open = true;
-        bar.controls[0].state = ControlState::Hovered;
-        a.update(&bar, None, now);
-        check_running(&a, now);
     }
 
     fn highlights() -> Highlights {

@@ -2417,8 +2417,6 @@ fn move_to(visual: &IDCompositionVisual, x: f32, y: f32) -> windows::core::Resul
 pub(crate) mod tests {
     use super::*;
 
-    /// The label goes under the pin, inside its bottom edge near the monitor's bottom, above
-    /// a pin too low for that, and never past the monitor's sides.
     #[test]
     fn the_label_stays_on_the_pins_monitor() {
         let m = pin_chrome_margin(100);
@@ -2430,86 +2428,66 @@ pub(crate) mod tests {
             right: 10_000,
             bottom: 10_000,
         };
-        // Under the pin, centred: 8 px down, less the shadow's 3.
-        let at = label_at(pin, Around::margin(pin, m), label, far, (100, false));
-        assert_eq!(
-            at,
-            Point {
-                x: m + 200 - 54,
-                y: m + 300 + 8 - 3
-            }
-        );
-        // The monitor ends 10 px under the pin: inside its bottom edge.
-        let low = Rect {
-            bottom: m + 310,
-            ..far
-        };
-        let at = label_at(pin, Around::margin(pin, m), label, low, (100, false));
-        assert_eq!(at.y, m + 300 - 8 - 24 - 3);
-        // A 20 px pin there: above it and its badge.
         let tiny = Size { w: 20, h: 20 };
-        let low = Rect {
-            bottom: m + 30,
-            ..far
-        };
-        let at = label_at(tiny, Around::margin(tiny, m), label, low, (100, true));
-        let badge = pin_badge(100, true);
-        assert!(
-            at.y + 3 + 24 <= m + badge.top - 8,
-            "{at:?} over the badge {badge:?}"
-        );
-        // At the monitor's left edge (the pin's left edge on it): not past it.
-        let edge = Rect { left: m, ..far };
-        assert_eq!(
-            label_at(tiny, Around::margin(tiny, m), label, edge, (100, true)).x,
-            m
-        );
-        let edge = Rect {
-            right: m + 20,
-            ..far
-        };
-        assert_eq!(
-            label_at(tiny, Around::margin(tiny, m), label, edge, (100, true)).x,
-            m + 20 - 108
-        );
-    }
-
-    /// Round a pin larger than its monitor the chrome's window is only the monitor's part:
-    /// the label is placed from the pin's real top-left pixel, far outside the window, and
-    /// stays on the monitor: under the pin's middle where that is on it, the gap above the
-    /// monitor's bottom.
-    #[test]
-    fn the_label_of_a_pin_larger_than_its_monitor_stays_on_it() {
-        let label = Size { w: 108, h: 30 };
-        // A 9520 x 5600 pin whose top-left pixel is at (-3571, -2357) on a 1920 x 1080
-        // monitor, its chrome's window the monitor: (3571, 2357) .. in the pin's pixels.
-        let pin = Size { w: 9520, h: 5600 };
-        let window = Rect {
-            left: 3571,
-            top: 2357,
-            right: 3571 + 1920,
-            bottom: 2357 + 1080,
-        };
-        let around = Around::of(window);
-        assert_eq!(around.origin, Point { x: -3571, y: -2357 });
+        let huge = Size { w: 9520, h: 5600 };
         let monitor = Rect {
             left: 0,
             top: 0,
             right: 1920,
             bottom: 1080,
         };
-        let at = label_at(pin, around, label, monitor, (100, false));
-        // Across: centred under the pin's middle, which is on the monitor.
-        assert_eq!(at.x, -3571 + 9520 / 2 - 108 / 2);
-        // A pin whose middle is past the monitor's right side: held inside it.
+        let window = monitor.translate(3571, 2357);
+        let around = Around::of(window);
+        assert_eq!(around.origin, Point { x: -3571, y: -2357 });
         let right = Around::of(window.translate(-3000, 0));
-        assert_eq!(
-            label_at(pin, right, label, monitor, (100, false)).x,
-            1920 - 108
+        for (case, border, x) in [
+            ("oversized", around, -3571 + 9520 / 2 - 54),
+            ("past right", right, 1920 - 108),
+        ] {
+            assert_eq!(
+                label_at(huge, border, label, monitor, (100, false)).x,
+                x,
+                "{case}"
+            );
+        }
+        let left = Rect { left: m, ..far };
+        let right = Rect {
+            right: m + 20,
+            ..far
+        };
+        for (case, size, screen, badge, x) in [
+            ("under", pin, far, false, m + 200 - 54),
+            ("left", tiny, left, true, m),
+            ("right", tiny, right, true, m + 20 - 108),
+        ] {
+            let border = Around::margin(size, m);
+            assert_eq!(
+                label_at(size, border, label, screen, (100, badge)).x,
+                x,
+                "{case}"
+            );
+        }
+        let at = |size, bottom, badge| {
+            label_at(
+                size,
+                Around::margin(size, m),
+                label,
+                Rect { bottom, ..far },
+                (100, badge),
+            )
+            .y
+        };
+        assert_eq!(at(pin, far.bottom, false), m + 300 + 8 - 3, "under");
+        assert_eq!(at(pin, m + 310, false), m + 300 - 8 - 24 - 3, "inside");
+        assert!(
+            at(tiny, m + 30, true) + 3 + 24 <= m + pin_badge(100, true).top - 8,
+            "above badge"
         );
-        // Down: the gap above the monitor's bottom, not inside the pin's far bottom edge.
-        assert_eq!(at.y, 1080 - 8 - 24 - 3);
-        // The usual window, the pin 40 px larger each side, is the margin's.
+        assert_eq!(
+            label_at(huge, around, label, monitor, (100, false)).y,
+            1080 - 8 - 24 - 3,
+            "oversized"
+        );
         let usual = Around::margin(Size { w: 400, h: 300 }, 40);
         assert_eq!(
             usual,

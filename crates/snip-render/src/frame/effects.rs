@@ -639,18 +639,21 @@ mod tests {
     }
 
     #[test]
-    fn every_blur_and_shadow_strength_rounds_like_a_division() {
+    fn blur_and_shadow_round_like_division_even_across_threads() {
+        let check = |w, h, sigma| {
+            let mut fast = noise::<4>(w * h);
+            let mut plain = fast.clone();
+            soften(&mut fast, w, sigma).unwrap();
+            divided(&mut plain, w, sigma);
+            assert!(fast == plain, "sigma {sigma} at {w}x{h}");
+        };
         for strength in 1..=100u8 {
             let sigma = 0.3 * f32::from(strength);
             let native = sigma / (sigma * 0.5).floor().max(1.);
             // Widths on both sides of a block of columns, and one pixel.
             for (w, h) in [(37, 21), (16, 40), (1, 33), (66, 1)] {
                 for sigma in [sigma, native] {
-                    let mut fast = noise::<4>(w * h);
-                    let mut plain = fast.clone();
-                    soften(&mut fast, w, sigma).unwrap();
-                    divided(&mut plain, w, sigma);
-                    assert_eq!(fast, plain, "strength {strength} at {w} x {h}");
+                    check(w, h, sigma);
                 }
             }
             let mut fast = noise::<1>(71 * 35);
@@ -659,18 +662,10 @@ mod tests {
             divided(&mut plain, 71, sigma);
             assert_eq!(fast, plain, "mask {strength}");
         }
-    }
-
-    #[test]
-    fn a_blur_shared_between_threads_is_the_same_picture() {
         let (w, h) = (613, 467);
         assert!(w * h * 4 > SPLIT_BYTES);
         for sigma in [0.3, 1.5, 3.9] {
-            let mut fast = noise::<4>(w * h);
-            let mut plain = fast.clone();
-            soften(&mut fast, w, sigma).unwrap();
-            divided(&mut plain, w, sigma);
-            assert!(fast == plain, "sigma {sigma}");
+            check(w, h, sigma);
         }
     }
 

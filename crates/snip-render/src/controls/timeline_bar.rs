@@ -518,16 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn timeline_maps_ends() {
-        let t = timeline_bar(area(), 600, 0, None);
-        assert_eq!(t.frame_at(t.track.left, 600), 0);
-        assert_eq!(t.frame_at(t.track.right, 600), 599);
-        assert_eq!(t.frame_at(t.track.left - 50, 600), 0);
-        assert_eq!(t.frame_at(t.track.right + 50, 600), 599);
-    }
-
-    #[test]
-    fn playhead_follows_position() {
+    fn timeline_clamps_clicks_and_tracks_the_playhead() {
         let t = timeline_bar(area(), 600, 300, None);
         let middle = (t.track.left + t.track.right) / 2;
         assert!(
@@ -535,6 +526,14 @@ mod tests {
             "{} vs {middle}",
             t.playhead_x
         );
+        for (x, frame) in [
+            (t.track.left, 0),
+            (t.track.left - 50, 0),
+            (t.track.right, 599),
+            (t.track.right + 50, 599),
+        ] {
+            assert_eq!(t.frame_at(x, 600), frame, "x={x}");
+        }
     }
 }
 

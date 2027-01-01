@@ -147,27 +147,22 @@ mod tests {
     }
 
     #[test]
-    fn a_point_off_every_monitor_goes_to_the_nearest_edge() {
-        let cases = [
-            // In the gap: 160 px right of monitor 1, 920 px below monitor 2.
-            (Point { x: 4000, y: 2000 }, MonitorId(1)),
-            // In the gap: 420 px below monitor 2, 1160 px right of monitor 1.
-            (Point { x: 5000, y: 1500 }, MonitorId(2)),
-            // Left of the desktop.
-            (Point { x: -10, y: 500 }, MonitorId(1)),
-        ];
+    fn nearest_monitor_includes_points_outside_the_desktop() {
         let layout = two();
-        for (p, nearest) in cases {
-            assert!(layout.monitor_at(p).is_none(), "{p:?}");
-            assert_eq!(layout.nearest(p).id, nearest, "{p:?}");
+        for (x, y, on, nearest) in [
+            (4000, 2000, false, 1),
+            (5000, 1500, false, 2),
+            (-10, 500, false, 1),
+            (3840, 0, true, 2),
+        ] {
+            let p = Point { x, y };
+            let id = MonitorId(nearest);
+            assert_eq!(
+                layout.monitor_at(p).map(|m| m.id),
+                on.then_some(id),
+                "{p:?}"
+            );
+            assert_eq!(layout.nearest(p).id, id, "{p:?}");
         }
-    }
-
-    #[test]
-    fn point_on_a_monitor_finds_it() {
-        let layout = two();
-        let p = Point { x: 3840, y: 0 };
-        assert_eq!(layout.monitor_at(p).map(|m| m.id), Some(MonitorId(2)));
-        assert_eq!(layout.nearest(p).id, MonitorId(2));
     }
 }

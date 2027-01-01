@@ -266,34 +266,42 @@ mod tests {
     }
 
     #[test]
-    fn stroke_hit_within_half_width_plus_tolerance() {
-        let stroke = |width| {
-            Object::Stroke(Stroke {
-                points: vec![p(0.0, 10.0), p(20.0, 10.0)].into(),
-                color: RED,
-                width,
-                highlighter: false,
-            })
-        };
-        let (d, id) = doc_with(stroke(4.0));
-        assert_eq!(hit_test(&d, p(5.0, 13.0), 2.0), Some(id));
-        assert_eq!(hit_test(&d, p(5.0, 15.0), 2.0), None);
-        assert_eq!(hit_test(&d, p(23.0, 14.0), 2.0), None, "beyond the end");
-        let dot = p(0.0, 0.0);
-        assert!((distance_sq_to_segment(p(3.0, 4.0), dot, dot) - 25.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn an_oval_is_hit_in_the_centre_only_when_filled() {
+    fn hit_tolerance_follows_stroke_ends_and_oval_fill() {
+        let stroke = Object::Stroke(Stroke {
+            points: vec![p(0.0, 10.0), p(20.0, 10.0)].into(),
+            color: RED,
+            width: 4.0,
+            highlighter: false,
+        });
         let oval = |fill| shape(ShapeKind::Oval, p(0.0, 0.0), p(100.0, 50.0), fill);
-        let (d, id) = doc_with(oval(Some(RED)));
-        assert_eq!(hit_test(&d, p(50.0, 25.0), 2.0), Some(id));
-        assert_eq!(hit_test(&d, p(2.0, 2.0), 2.0), None);
-
-        let (d, id) = doc_with(oval(None));
-        assert_eq!(hit_test(&d, p(50.0, 25.0), 2.0), None);
-        assert_eq!(hit_test(&d, p(100.0, 25.0), 2.0), Some(id));
-        assert_eq!(hit_test(&d, p(50.0, 1.0), 2.0), Some(id));
+        for (case, object, probes) in [
+            (
+                "stroke",
+                stroke,
+                vec![(5., 13., true), (5., 15., false), (23., 14., false)],
+            ),
+            (
+                "filled",
+                oval(Some(RED)),
+                vec![(50., 25., true), (2., 2., false)],
+            ),
+            (
+                "outline",
+                oval(None),
+                vec![(50., 25., false), (100., 25., true), (50., 1., true)],
+            ),
+        ] {
+            let (d, id) = doc_with(object);
+            for (x, y, hit) in probes {
+                assert_eq!(
+                    hit_test(&d, p(x, y), 2.0),
+                    hit.then_some(id),
+                    "{case} at {x},{y}"
+                );
+            }
+        }
+        let dot = p(0., 0.);
+        assert!((distance_sq_to_segment(p(3., 4.), dot, dot) - 25.).abs() < 1e-4);
     }
 
     fn rect(left: f32, top: f32, right: f32, bottom: f32) -> RectF {

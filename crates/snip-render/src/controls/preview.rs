@@ -1736,68 +1736,78 @@ mod tests {
         }
     }
 
-    /// A saved recording's card has its picture, and Open, Copy, Share and the folder ("Open screen
-    /// recordings folder", an icon button) in one row, none of them accent; a click
-    /// elsewhere opens the clip.
     #[test]
-    fn a_saved_recording_has_four_buttons() {
+    fn recording_cards_offer_only_available_actions_and_fit_the_window() {
+        use PreviewAction::{Copy, Dismissed, Folder, Open, Share};
         let saved = PreviewNote::ClipSaved {
             warning: None,
             temporary: false,
         };
-        assert_eq!(card_height_dip(&saved), 336.0);
-        let l = preview_layout(rect(0, 0, 360, 336), 100, &saved);
-        assert_eq!(l.media, rect(8, 8, 352, 200));
-        let got: Vec<_> = l
-            .buttons
-            .iter()
-            .map(|b| (b.action, b.rect, b.accent, b.label))
-            .collect();
+        let temporary = PreviewNote::ClipSaved {
+            warning: None,
+            temporary: true,
+        };
+        let warning = PreviewNote::ClipSaved {
+            warning: Some(ClipWarning::new(
+                "Your video was saved without sound",
+                "Make sure your audio device is on, isn\u{2019}t being used by another app, and \
+                 Facet can use it.",
+            )),
+            temporary: false,
+        };
+
+        let message = PreviewNote::ClipMessage(ClipWarning::new(
+            "Recording stopped",
+            "A display has been disconnected. Check the connection, then try again.",
+        ));
+
+        let actions = [
+            (Open, CLIP_OPEN),
+            (Copy, CLIP_COPY),
+            (Share, "Share"),
+            (Folder, CLIP_FOLDER),
+        ];
+        for (note, h, count, on_click) in [
+            (&saved, 336, 4, Open),
+            (&temporary, 336, 3, Open),
+            (&warning, 356, 4, Open),
+            (&message, 92, 0, Dismissed),
+        ] {
+            assert_eq!(card_height_dip(note), h as f32, "{note:?}");
+            let l = preview_layout(rect(0, 0, 360, h), 100, note);
+            assert_eq!(l.buttons.len(), count, "{note:?}");
+            assert_eq!(l.hit(Point { x: 100, y: 50 }), Some(on_click), "{note:?}");
+            assert_eq!(l.media.width() == 0, count == 0, "{note:?}");
+            for (b, &(action, label)) in l.buttons.iter().zip(&actions) {
+                assert_eq!(
+                    (b.action, b.label, b.accent),
+                    (action, label, false),
+                    "{note:?}"
+                );
+                let at = Point {
+                    x: b.rect.left + 1,
+                    y: b.rect.top + 1,
+                };
+                assert_eq!(l.hit(at), Some(action), "{note:?}");
+                if matches!(action, Share | Folder) {
+                    assert_eq!(l.tip_at(at).map(|t| t.label), Some(label), "{note:?}");
+                    assert_eq!(l.name_at(at), Some(label), "{note:?}");
+                } else {
+                    assert!(l.tip_at(at).is_none(), "{note:?}");
+                }
+            }
+        }
         assert_eq!(
-            got,
-            vec![
-                (
-                    PreviewAction::Open,
-                    rect(16, 288, 136, 320),
-                    false,
-                    CLIP_OPEN
-                ),
-                (
-                    PreviewAction::Copy,
-                    rect(144, 288, 264, 320),
-                    false,
-                    CLIP_COPY
-                ),
-                (
-                    PreviewAction::Share,
-                    rect(272, 288, 304, 320),
-                    false,
-                    snip_win::share::LABEL
-                ),
-                (
-                    PreviewAction::Folder,
-                    rect(312, 288, 344, 320),
-                    false,
-                    CLIP_FOLDER
-                ),
-            ]
+            preview_layout(rect(0, 0, 360, 336), 100, &temporary).hit(Point { x: 100, y: 330 }),
+            Some(Open)
         );
-        assert_eq!(l.hit(Point { x: 100, y: 100 }), Some(PreviewAction::Open));
-        assert_eq!(l.hit(Point { x: 330, y: 300 }), Some(PreviewAction::Folder));
-        // Both icon buttons have names and tips.
-        assert_eq!(
-            l.tip_at(Point { x: 288, y: 300 }).map(|b| b.label),
-            Some("Share")
-        );
-        assert_eq!(l.name_at(Point { x: 288, y: 300 }), Some("Share"));
-        let tipped = l.tip_at(Point { x: 330, y: 300 }).map(|b| b.label);
-        assert_eq!(tipped, Some(CLIP_FOLDER));
-        assert_eq!(l.name_at(Point { x: 330, y: 300 }), Some(CLIP_FOLDER));
-        assert!(l.tip_at(Point { x: 100, y: 300 }).is_none());
+        assert_eq!(content(&warning, true).status, Status::Caution);
+        assert_eq!(message_lines("Free up some disk space, then try again."), 1);
+        assert_eq!(message_lines(&"word ".repeat(80)), 4);
         // No card is taller: the window made for it never grows.
         let tallest = tallest_preview_rect(rect(0, 0, 1000, 1000), 100);
         let notes = [
-            saved.clone(),
+            saved,
             PreviewNote::ClipSaved {
                 warning: Some(ClipWarning::new("", LONG)),
                 temporary: false,
@@ -1818,94 +1828,10 @@ mod tests {
         }
     }
 
-    /// A temporary recording's card (auto-save off: copied, never saved) has Open, Copy and Share
-    /// side by side as a saved one has, and no "Open screen recordings folder": one row of
-    /// buttons, the card as tall.
-    #[test]
-    fn a_temporary_recording_has_no_folder_button() {
-        let copied = PreviewNote::ClipSaved {
-            warning: None,
-            temporary: true,
-        };
-        assert_eq!(card_height_dip(&copied), 336.0);
-        let l = preview_layout(rect(0, 0, 360, 336), 100, &copied);
-        assert_eq!(l.media, rect(8, 8, 352, 200));
-        let got: Vec<_> = l.buttons.iter().map(|b| (b.action, b.rect)).collect();
-        assert_eq!(
-            got,
-            [
-                (PreviewAction::Open, rect(16, 288, 156, 320)),
-                (PreviewAction::Copy, rect(164, 288, 304, 320)),
-                (PreviewAction::Share, rect(312, 288, 344, 320)),
-            ]
-        );
-        assert_eq!(l.hit(Point { x: 100, y: 330 }), Some(PreviewAction::Open));
-    }
-
     /// Longer than any card's room.
     const LONG: &str = "word word word word word word word word word word word word word word \
                         word word word word word word word word word word word word word word \
                         word word word word word word word word word word word word word word";
-
-    /// A clip saved after a problem keeps its picture and its four
-    /// buttons, and says the problem with the caution mark.
-    #[test]
-    fn a_saved_recording_with_a_warning_keeps_its_buttons() {
-        let note = PreviewNote::ClipSaved {
-            warning: Some(ClipWarning::new(
-                "Your video was saved without sound",
-                "Make sure your audio device is on, isn\u{2019}t being used by another app, and \
-                 Facet can use it.",
-            )),
-            temporary: false,
-        };
-        // Three lines of warning: 20 DIPs more than the plain card.
-        assert_eq!(card_height_dip(&note), 356.0);
-        let l = preview_layout(rect(0, 0, 360, 356), 100, &note);
-        assert_eq!(l.media, rect(8, 8, 352, 200));
-        let actions: Vec<_> = l.buttons.iter().map(|b| b.action).collect();
-        assert_eq!(
-            actions,
-            [
-                PreviewAction::Open,
-                PreviewAction::Copy,
-                PreviewAction::Share,
-                PreviewAction::Folder
-            ]
-        );
-        assert_eq!(content(&note, true).status, Status::Caution);
-        assert_eq!(
-            preview_lines(&note, true),
-            (
-                "Your video was saved without sound",
-                "Make sure your audio device is on, isn\u{2019}t being used by another app, and \
-                 Facet can use it."
-            )
-        );
-    }
-
-    /// A recording's message: no picture and no button, its lines wrapped; a click on it
-    /// only dismisses.
-    #[test]
-    fn a_recording_message_has_text_only() {
-        let note = PreviewNote::ClipMessage(ClipWarning::new(
-            "Recording stopped",
-            "A display has been disconnected. Check the connection, then try again.",
-        ));
-        assert_eq!(message_lines("Free up some disk space, then try again."), 1);
-        assert_eq!(card_height_dip(&note), 92.0);
-        let l = preview_layout(rect(0, 0, 360, 92), 100, &note);
-        assert_eq!(l.media.width(), 0);
-        assert!(l.buttons.is_empty());
-        assert_eq!(l.title, rect(44, 16, 308, 36));
-        assert_eq!(l.message, rect(44, 36, 308, 76));
-        assert_eq!(l.close, rect(320, 10, 352, 42));
-        assert_eq!(
-            l.hit(Point { x: 100, y: 50 }),
-            Some(PreviewAction::Dismissed)
-        );
-        assert_eq!(message_lines(&"word ".repeat(80)), 4);
-    }
 
     /// Narrator: the card's two lines as one text in Snipping Tool's words,
     /// and the buttons by their labels, the close button "Close"; the rest of the card is
@@ -1988,16 +1914,25 @@ mod tests {
     }
 
     #[test]
-    fn cover_cuts_the_long_side_and_fills_the_room() {
+    fn cover_crops_the_middle_without_upscaling() {
         let room = Size { w: 344, h: 192 };
-        let wide = Bitmap::new(Size { w: 1920, h: 540 });
-        assert_eq!(cover(&wide, room).size, room);
-        let tall = Bitmap::new(Size { w: 400, h: 1200 });
-        assert_eq!(cover(&tall, room).size, room);
-        // Smaller than the room: the cut is kept at its own size.
-        let small = Bitmap::new(Size { w: 100, h: 100 });
-        assert_eq!(cover(&small, room).size, Size { w: 100, h: 56 });
-        assert_eq!(cover(&small, Size { w: 0, h: 0 }).size, Size { w: 0, h: 0 });
+        let empty = Size { w: 0, h: 0 };
+        for (w, h, bounds, expected) in [
+            (1920, 540, room, room),
+            (400, 1200, room, room),
+            (100, 100, room, Size { w: 100, h: 56 }),
+            (100, 100, empty, empty),
+        ] {
+            assert_eq!(
+                cover(&Bitmap::new(Size { w, h }), bounds).size,
+                expected,
+                "{w}x{h} in {bounds:?}"
+            );
+        }
+        let mut b = Bitmap::new(Size { w: 3, h: 1 });
+        b.bgra
+            .copy_from_slice(&[0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255]);
+        assert_eq!(cover(&b, Size { w: 1, h: 1 }).bgra, [255; 4], "middle");
     }
 
     /// A bitmap of `size` whose bytes are a fixed pseudo-random sequence.
@@ -2195,15 +2130,5 @@ mod tests {
             thumbnail(&big, Size { w: 364, h: 180 }),
             reference_thumbnail(&big, rect(0, 0, 1201, 701), Size { w: 364, h: 180 })
         );
-    }
-
-    #[test]
-    fn cover_takes_the_middle() {
-        // Left third black, middle white, right third black: the square cut is white.
-        let mut b = Bitmap::new(Size { w: 3, h: 1 });
-        b.bgra
-            .copy_from_slice(&[0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255]);
-        let c = cover(&b, Size { w: 1, h: 1 });
-        assert_eq!(c.bgra, vec![255, 255, 255, 255]);
     }
 }

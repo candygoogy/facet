@@ -78,43 +78,50 @@ mod tests {
     }
 
     #[test]
-    fn tiny_zone_is_refused() {
-        assert!(!zone_is_recordable(Size { w: 47, h: 48 }));
-        assert!(!zone_is_recordable(Size { w: 48, h: 47 }));
-        assert!(!zone_is_recordable(Size { w: 46, h: 400 }));
-        assert!(!zone_is_recordable(Size { w: 400, h: 46 }));
-        assert!(zone_is_recordable(Size { w: 48, h: 48 }));
-        assert!(zone_is_recordable(Size { w: 49, h: 49 }));
+    fn recording_and_hardware_limits_apply_after_even_rounding() {
+        for (w, h, record, hardware) in [
+            (47, 48, false, false),
+            (48, 47, false, false),
+            (46, 400, false, false),
+            (400, 46, false, false),
+            (48, 48, true, false),
+            (49, 49, true, false),
+            (145, 50, true, false),
+            (146, 49, true, false),
+            (144, 400, true, false),
+            (400, 48, true, false),
+            (146, 50, true, true),
+            (147, 51, true, true),
+            (1920, 1080, true, true),
+        ] {
+            let size = Size { w, h };
+            assert_eq!(
+                (zone_is_recordable(size), uses_hardware_encoder(size)),
+                (record, hardware),
+                "{w}x{h}"
+            );
+        }
     }
 
     #[test]
-    fn small_recordable_zones_skip_hardware_encoder() {
-        assert!(!uses_hardware_encoder(Size { w: 145, h: 50 }));
-        assert!(!uses_hardware_encoder(Size { w: 146, h: 49 }));
-        assert!(!uses_hardware_encoder(Size { w: 144, h: 400 }));
-        assert!(!uses_hardware_encoder(Size { w: 400, h: 48 }));
-        assert!(uses_hardware_encoder(Size { w: 146, h: 50 }));
-        assert!(uses_hardware_encoder(Size { w: 147, h: 51 }));
-        assert!(uses_hardware_encoder(Size { w: 1920, h: 1080 }));
-    }
-
-    #[test]
-    fn zone_across_monitors_goes_to_the_larger_part() {
+    fn recording_clips_to_the_monitor_with_most_overlap() {
         let monitors = [r(0, 0, 1920, 1080), r(1920, 0, 3840, 1080)];
-        assert_eq!(
-            recording_zone(r(1800, 100, 2400, 500), &monitors),
-            Some((1, r(1920, 100, 2400, 500)))
-        );
-        assert_eq!(
-            recording_zone(r(100, 100, 500, 500), &monitors),
-            Some((0, r(100, 100, 500, 500)))
-        );
-    }
-
-    #[test]
-    fn zone_off_every_monitor_is_none() {
-        let monitors = [r(0, 0, 1920, 1080)];
-        assert_eq!(recording_zone(r(5000, 0, 5100, 100), &monitors), None);
-        assert_eq!(recording_zone(r(0, 0, 100, 100), &[]), None);
+        let inside = r(100, 100, 500, 500);
+        for (zone, n, want) in [
+            (
+                r(1800, 100, 2400, 500),
+                2,
+                Some((1, r(1920, 100, 2400, 500))),
+            ),
+            (inside, 2, Some((0, inside))),
+            (r(5000, 0, 5100, 100), 1, None),
+            (r(0, 0, 100, 100), 0, None),
+        ] {
+            assert_eq!(
+                recording_zone(zone, &monitors[..n]),
+                want,
+                "{zone:?}, {n} monitors"
+            );
+        }
     }
 }

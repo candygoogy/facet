@@ -146,8 +146,7 @@ fn base_offset_from_out_is_placed_by_origin() {
 
 #[test]
 fn flatten_matches_screen_painting() {
-    let size = Size { w: 120, h: 90 };
-    let d = doc_with([
+    let strokes = doc_with([
         Object::Stroke(Stroke {
             points: vec![p(10.0, 10.0), p(60.0, 70.0), p(110.0, 20.0)].into(),
             color: RED,
@@ -166,8 +165,53 @@ fn flatten_matches_screen_painting() {
             highlighter: true,
         }),
     ]);
-    let (screen, f) = screen_and_flattened(size, &d);
-    assert!(screen == f, "flattened differs from the screen");
+    let shape = |kind, a, bb, fill, degrees: f32| {
+        Object::Shape(
+            Shape {
+                kind,
+                a,
+                b: bb,
+                outline: RED,
+                width: 5.0,
+                fill,
+                angle: 0.0,
+            }
+            .turned(degrees.to_radians()),
+        )
+    };
+    let blue = Some(Color {
+        r: 0,
+        g: 0x78,
+        b: 0xd4,
+        a: 255,
+    });
+    let shapes = doc_with([
+        shape(
+            ShapeKind::Rectangle,
+            p(20.0, 20.0),
+            p(90.0, 60.0),
+            None,
+            30.0,
+        ),
+        shape(ShapeKind::Oval, p(70.0, 50.0), p(150.0, 100.0), blue, -45.0),
+        shape(ShapeKind::Arrow, p(10.0, 100.0), p(80.0, 100.0), None, 30.0),
+    ]);
+    for (case, size, doc, tolerance) in [
+        ("strokes", Size { w: 120, h: 90 }, strokes, 0),
+        ("rotated", Size { w: 160, h: 120 }, shapes, 1),
+    ] {
+        let (screen, f) = screen_and_flattened(size, &doc);
+        assert_eq!(f.size, screen.size, "{case}");
+        assert_eq!(f.bgra.len(), screen.bgra.len(), "{case}");
+        let worst = screen
+            .bgra
+            .iter()
+            .zip(&f.bgra)
+            .map(|(a, c)| a.abs_diff(*c))
+            .max()
+            .unwrap();
+        assert!(worst <= tolerance, "{case}: flattened differs by {worst}");
+    }
 }
 
 #[test]
@@ -208,52 +252,4 @@ fn freeform_clips_drawings_to_the_shape() {
     }
     // Inside, the line is there.
     assert_eq!(f.pixel(10, 40), Some(RED_BGRA));
-}
-
-#[test]
-fn screen_equals_flatten_rotated() {
-    // Turned shapes paint the same on the screen and in the copied picture, within 1 per
-    // channel.
-    let size = Size { w: 160, h: 120 };
-    let shape = |kind, a, bb, fill, degrees: f32| {
-        Object::Shape(
-            Shape {
-                kind,
-                a,
-                b: bb,
-                outline: RED,
-                width: 5.0,
-                fill,
-                angle: 0.0,
-            }
-            .turned(degrees.to_radians()),
-        )
-    };
-    let blue = Some(Color {
-        r: 0,
-        g: 0x78,
-        b: 0xd4,
-        a: 255,
-    });
-    let d = doc_with([
-        shape(
-            ShapeKind::Rectangle,
-            p(20.0, 20.0),
-            p(90.0, 60.0),
-            None,
-            30.0,
-        ),
-        shape(ShapeKind::Oval, p(70.0, 50.0), p(150.0, 100.0), blue, -45.0),
-        shape(ShapeKind::Arrow, p(10.0, 100.0), p(80.0, 100.0), None, 30.0),
-    ]);
-    let (screen, f) = screen_and_flattened(size, &d);
-    assert_eq!(f.size, screen.size);
-    let worst = screen
-        .bgra
-        .iter()
-        .zip(&f.bgra)
-        .map(|(a, c)| a.abs_diff(*c))
-        .max()
-        .unwrap_or(0);
-    assert!(worst <= 1, "flattened differs from the screen by {worst}");
 }

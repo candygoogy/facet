@@ -1117,10 +1117,19 @@ mod tests {
         assert!(!text.contains("anna"), "{text:?}");
     }
 
-    /// Two parts of a continuation, read right first. The ordinary pass
-    /// follows the host, the misread scheme follows the start of the line.
     #[test]
-    fn covering_either_continuation_hides_the_whole_address() {
+    fn covering_any_piece_hides_the_address_without_crossing_columns() {
+        let check = |r: &Recognised, covered: &[(usize, usize)], expected: &str| {
+            for &(line, word) in covered {
+                let w = &r.lines[line].words[word];
+                assert_eq!(
+                    crate::all_text(r, &[w.rect]),
+                    expected,
+                    "{} at {line},{word}",
+                    w.text
+                );
+            }
+        };
         let mut r = paragraph(&[
             (0.0, &[]),
             (149.0, &[("part-two", 70.0)]),
@@ -1137,17 +1146,12 @@ mod tests {
         let left = &mut r.lines[2].words[0].rect;
         left.top = 21.0;
         left.bottom = 33.0;
-        for (line, word) in [(0, 2), (1, 0), (2, 0)] {
-            let over = r.lines[line].words[word].rect;
-            assert_eq!(
-                crate::all_text(&r, &[over]),
-                "[REDACTED]\r\n[REDACTED]\r\n[REDACTED]\r\nDone"
-            );
-        }
-    }
 
-    #[test]
-    fn a_wrapped_address_prefers_its_own_column() {
+        check(
+            &r,
+            &[(0, 2), (1, 0), (2, 0)],
+            "[REDACTED]\r\n[REDACTED]\r\n[REDACTED]\r\nDone",
+        );
         let mut r = paragraph(&[
             (0.0, &[("Owner", 84.0)]),
             (96.0, &[("https://example.test/download?", 200.0)]),
@@ -1159,17 +1163,12 @@ mod tests {
             rect.top = (i / 2) as f32 * 20.0;
             rect.bottom = rect.top + 12.0;
         }
-        for i in [1, 3] {
-            let over = r.lines[i].words[0].rect;
-            assert_eq!(
-                crate::all_text(&r, &[over]),
-                "Owner\r\n[REDACTED]\r\nAlice\r\n[REDACTED]"
-            );
-        }
-    }
 
-    #[test]
-    fn a_neighbouring_column_does_not_make_an_address_line_wider() {
+        check(
+            &r,
+            &[(1, 0), (3, 0)],
+            "Owner\r\n[REDACTED]\r\nAlice\r\n[REDACTED]",
+        );
         let mut r = paragraph(&[
             (0.0, &[("www.example.test/orders/", 210.0)]),
             (0.0, &[("2026/december/482139/d", 205.0)]),
@@ -1179,17 +1178,47 @@ mod tests {
         let beside = &mut r.lines[3].words[0].rect;
         beside.top = 8.0;
         beside.bottom = 20.0;
-        for i in 0..3 {
-            let over = r.lines[i].words[0].rect;
+
+        check(
+            &r,
+            &[(0, 0), (1, 0), (2, 0)],
+            "[REDACTED]\r\n[REDACTED]\r\n[REDACTED]\r\nAlice",
+        );
+        let mut r = paragraph(&[
+            (0.0, &[("See", 30.0), ("example.", 40.0), ("co", 20.0)]),
+            (0.0, &[("m/share/48213", 100.0)]),
+            (14.0, &[("to", 16.0), ("continue", 58.0)]),
+            (0.0, &[("9", 8.0)]),
+        ]);
+        let digit = &mut r.lines[3].words[0].rect;
+        digit.top = 41.0;
+        digit.bottom = 53.0;
+
+        let pieces = [(0, 1), (0, 2), (1, 0), (3, 0)];
+        check(
+            &r,
+            &pieces,
+            "See [REDACTED]\r\n[REDACTED]\r\nto continue\r\n[REDACTED]",
+        );
+        let digit = crate::WordIndex { line: 3, word: 0 };
+        for (line, word) in pieces {
+            let over = [r.lines[line].words[word].rect];
             assert_eq!(
-                crate::all_text(&r, &[over]),
-                "[REDACTED]\r\n[REDACTED]\r\n[REDACTED]\r\nAlice"
+                crate::text_of(&r, (digit, digit), &over),
+                "[REDACTED]",
+                "digit from {line},{word}"
             );
         }
     }
 
     #[test]
-    fn a_host_cut_at_the_margin_stays_hidden_with_its_path() {
+    fn damaged_prefix_or_split_host_keeps_the_path_hidden() {
+        let check = |r: &Recognised, first: usize, expected: &str| {
+            for (line, word) in [(0, first), (1, 0)] {
+                let w = &r.lines[line].words[word];
+                assert_eq!(crate::all_text(r, &[w.rect]), expected, "{}", w.text);
+            }
+        };
         for (start, end) in [
             ("exam", "ple.test/share/1234"),
             ("example.te", "st/share/1234"),
@@ -1199,10 +1228,8 @@ mod tests {
                 (0.0, &[("See", 30.0), (start, 65.0)]),
                 (0.0, &[(end, 100.0)]),
             ]);
-            for (line, word) in [(0, 1), (1, 0)] {
-                let over = r.lines[line].words[word].rect;
-                assert_eq!(crate::all_text(&r, &[over]), "See [REDACTED]\r\n[REDACTED]");
-            }
+
+            check(&r, 1, "See [REDACTED]\r\n[REDACTED]");
         }
         let r = paragraph(&[
             (0.0, &[("Please", 38.0), ("open", 28.0)]),
@@ -1210,6 +1237,21 @@ mod tests {
         ]);
         let over = r.lines[1].words[0].rect;
         assert_eq!(crate::all_text(&r, &[over]), "Please open\r\n[REDACTED]");
+        for (start, end, left) in [
+            ("https:/'example.test/account?", "code=482139", 78.0),
+            ("https_/]example.test/reset-", "file-482139", 30.0),
+        ] {
+            let r = paragraph(&[
+                (30.0, &[(start, 210.0)]),
+                (left, &[(end, 81.0)]),
+                (30.0, &[("Done", 40.0)]),
+            ]);
+
+            check(&r, 0, "[REDACTED]\r\n[REDACTED]\r\nDone");
+        }
+        let r = paragraph(&[(0.0, &[("Order?", 70.0)]), (0.0, &[("id=7234", 90.0)])]);
+        let over = [r.lines[0].words[0].rect];
+        assert_eq!(crate::all_text(&r, &over), "[REDACTED]\r\nid=7234");
     }
 
     #[test]
@@ -1237,48 +1279,106 @@ mod tests {
     }
 
     #[test]
-    fn a_dot_read_apart_and_a_misread_hyphen_stay_with_the_email() {
+    fn split_addresses_hide_all_lines_for_each_covered_word() {
+        let check = |r: Recognised| {
+            let expected = vec!["[REDACTED]"; r.lines.len()].join("\r\n");
+            for w in r.lines.iter().flat_map(|l| &l.words) {
+                assert_eq!(
+                    crate::all_text(&r, &[w.rect]),
+                    expected,
+                    "{} in {:?}",
+                    w.text,
+                    r.lines[0].words[0].text
+                );
+            }
+        };
         for pieces in [
             &[("anna.", 40.0), ("smith-", 45.0)][..],
             &[("anna_smith", 90.0)],
         ] {
             let r = paragraph(&[(0.0, pieces), (0.0, &[("jones@example.test", 125.0)])]);
-            for word in r.lines.iter().flat_map(|l| &l.words) {
-                assert_eq!(
-                    crate::all_text(&r, &[word.rect]),
-                    "[REDACTED]\r\n[REDACTED]"
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn a_path_can_wrap_again_after_the_host() {
-        let mut r = paragraph(&[
-            (0.0, &[("See", 30.0), ("example.", 40.0), ("co", 20.0)]),
-            (0.0, &[("m/share/48213", 100.0)]),
-            (14.0, &[("to", 16.0), ("continue", 58.0)]),
-            (0.0, &[("9", 8.0)]),
+            check(r);
+        }
+        let mut r = paragraph(&[(0.0, &[]), (0.0, &[("abc12/join", 85.0)])]);
+        r.lines[0] = spaced(&[
+            ("https", 38.0, 3.0),
+            (":", 3.0, 5.0),
+            ("/", 4.0, 3.0),
+            ("/", 4.0, 3.0),
+            ("example.test/invite/9", 120.0, 0.0),
+        ])
+        .lines
+        .remove(0);
+
+        check(r);
+        let note = spaced(&[("Note:", 40.0, 5.0), ("/tmp", 60.0, 0.0)]);
+        assert_eq!(copied(&note, 1), "Note: [REDACTED]");
+        for prefix in [
+            "https_;/]cdn.example.org/services/",
+            "HTTPS/_/_cdn.example.org/services/",
+            "www_:_example.org/orders/",
+        ] {
+            let r = paragraph(&[(0.0, &[(prefix, 270.0)]), (0.0, &[("details", 48.0)])]);
+
+            check(r);
+        }
+        for word in ["http/user.id/profile", "http/1.1/home", "www_:_notes/today"] {
+            let r = paragraph(&[(0.0, &[(word, 210.0)]), (0.0, &[("details", 48.0)])]);
+            assert_eq!(copied(&r, 0), "[REDACTED]\r\ndetails", "{word}");
+        }
+        let r = paragraph(&[
+            (0.0, &[("https://example.test/confirm?", 232.0)]),
+            (
+                0.0,
+                &[
+                    ("code=482139", 88.0),
+                    ("ABC", 24.0),
+                    ("DEF", 24.0),
+                    ("XYZ", 24.0),
+                    ("&id=333", 56.0),
+                ],
+            ),
         ]);
-        let digit = &mut r.lines[3].words[0].rect;
-        digit.top = 41.0;
-        digit.bottom = 53.0;
-        for (line, word) in [(0, 1), (0, 2), (1, 0), (3, 0)] {
-            let over = [r.lines[line].words[word].rect];
-            assert_eq!(
-                crate::all_text(&r, &over),
-                "See [REDACTED]\r\n[REDACTED]\r\nto continue\r\n[REDACTED]"
-            );
-            let at = |line, word| crate::WordIndex { line, word };
-            assert_eq!(
-                crate::text_of(&r, (at(3, 0), at(3, 0)), &over),
-                "[REDACTED]"
-            );
-        }
+
+        check(r);
+        let r = paragraph(&[
+            (0.0, &[("https://example.test/confirm?code=", 272.0)]),
+            (0.0, &[("1234567", 56.0)]),
+            (0.0, &[("89ABC", 40.0)]),
+        ]);
+
+        check(r);
+        let mut r = paragraph(&[
+            (0.0, &[("https://example.test/reset-", 220.0)]),
+            (0.0, &[("password?", 66.0)]),
+            (0.0, &[("user\u{2014}anna.", 54.0), ("907&next=home", 72.0)]),
+        ]);
+        let right = &mut r.lines[2].words[1].rect;
+        right.left += 72.0;
+        right.right += 72.0;
+
+        check(r);
     }
 
     #[test]
-    fn two_separate_addresses_and_a_note_stay_copyable() {
+    fn covering_one_word_leaves_prose_numbers_and_independent_addresses_copyable() {
+        let check = |r: &Recognised, line: usize, word: usize| {
+            let over = r.lines[line].words[word].rect;
+            let mut lines: Vec<Vec<_>> = r
+                .lines
+                .iter()
+                .map(|l| l.words.iter().map(|w| w.text.as_str()).collect())
+                .collect();
+            lines[line][word] = "[REDACTED]";
+            let want: Vec<_> = lines.iter().map(|l| l.join(" ")).collect();
+            assert_eq!(
+                crate::all_text(r, &[over]),
+                want.join("\r\n"),
+                "{line},{word}: {}",
+                r.lines[line].words[word].text
+            );
+        };
         for (first, last) in [
             ("End.", "alice@example.test"),
             ("Alice", "alice@example.test"),
@@ -1292,132 +1392,102 @@ mod tests {
             ("https://first.test?", "https://second.test?key=value"),
         ] {
             let r = paragraph(&[(0.0, &[(first, 110.0)]), (0.0, &[(last, 110.0)])]);
-            let over = [r.lines[0].words[0].rect];
-            assert_eq!(crate::all_text(&r, &over), format!("[REDACTED]\r\n{last}"));
+
+            check(&r, 0, 0);
+        }
+        let link = ("https://example.com/", 150.0);
+        let long: &[_] = &[("Then", 30.0), ("call", 25.0), ("me", 200.0)];
+        let account = &[("account", 60.)][..];
+        let cases: [(usize, &[Placed<'_>]); 6] = [
+            (0, &[(0., &[link]), (0., long)]),
+            (1, &[(0., long), (0., &[link]), (0., &[("Bye", 20.)])]),
+            (0, &[(0., &[link]), (0., &[("https://example.org/", 148.)])]),
+            (
+                0,
+                &[
+                    (0., &[("anna@example.com", 130.)]),
+                    (0., &[("bo@example.org", 110.)]),
+                ],
+            ),
+            (0, &[(0., &[link]), (300., account)]),
+            (0, &[(0., &[link]), (0., &[]), (0., &[]), (0., account)]),
+        ];
+        for (line, lines) in cases {
+            check(&paragraph(lines), line, 0);
+        }
+        for word in [
+            "HTTP/1.1",
+            "HTTP/2",
+            "http(s)",
+            "HTTP's",
+            "http_proxy",
+            "http.server",
+            "http::StatusCode",
+            "http:80",
+            "http,https",
+            "http+tls",
+            "\"http\":80",
+            "HTTP:",
+        ] {
+            let r = paragraph(&[
+                (0.0, &[("Enable", 60.0), (word, 80.0)]),
+                (0.0, &[("requests", 70.0), ("today", 50.0)]),
+            ]);
+
+            for (line, word) in [(0, 0), (0, 1), (1, 0)] {
+                check(&r, line, word);
+            }
+        }
+        let words = [
+            "Pay",
+            "1.50/2",
+            "by",
+            "12.05.",
+            "and/or",
+            "well-known",
+            "end.",
+        ];
+        let r = spaced(&words.map(|w| (w, 40.0, 5.0)));
+        for at in 0..words.len() {
+            check(&r, 0, at);
         }
     }
 
     #[test]
-    fn a_short_query_after_a_wrap_can_be_missing_letters() {
+    fn a_gap_in_a_damaged_query_hides_its_tail_but_keeps_unrelated_numbers() {
+        let separate = |r: &mut Recognised, line: usize| {
+            let tail = &mut r.lines[line].words[1].rect;
+            tail.left += 80.;
+            tail.right += 80.;
+        };
         let mut r = paragraph(&[
             (0.0, &[("https://example.test/reset-", 220.0)]),
             (0.0, &[("password?", 66.0)]),
             (0.0, &[("user=an", 44.0), ("&next=home", 66.0)]),
             (0.0, &[("Done", 40.0)]),
         ]);
-        let tail = &mut r.lines[2].words[1].rect;
-        tail.left += 80.0;
-        tail.right += 80.0;
+
+        separate(&mut r, 2);
         for i in 0..3 {
             let mask = r.lines[i].words[0].rect;
             assert_eq!(
                 crate::all_text(&r, &[mask]),
-                "[REDACTED]\r\n[REDACTED]\r\n[REDACTED]\r\nDone"
+                "[REDACTED]\r\n[REDACTED]\r\n[REDACTED]\r\nDone",
+                "query row {i}"
             );
         }
-    }
-
-    #[test]
-    fn a_damaged_query_can_start_inside_the_left_margin() {
-        for (start, end, left) in [
-            ("https:/'example.test/account?", "code=482139", 78.0),
-            ("https_/]example.test/reset-", "file-482139", 30.0),
-        ] {
-            let r = paragraph(&[
-                (30.0, &[(start, 210.0)]),
-                (left, &[(end, 81.0)]),
-                (30.0, &[("Done", 40.0)]),
-            ]);
-            for i in 0..2 {
-                let over = [r.lines[i].words[0].rect];
-                assert_eq!(
-                    crate::all_text(&r, &over),
-                    "[REDACTED]\r\n[REDACTED]\r\nDone"
-                );
-            }
-        }
-        let r = paragraph(&[(0.0, &[("Order?", 70.0)]), (0.0, &[("id=7234", 90.0)])]);
-        let over = [r.lines[0].words[0].rect];
-        assert_eq!(crate::all_text(&r, &over), "[REDACTED]\r\nid=7234");
-    }
-
-    #[test]
-    fn a_misread_equals_sign_can_precede_missing_letters() {
-        let mut r = paragraph(&[
-            (0.0, &[("https://example.test/reset-", 220.0)]),
-            (0.0, &[("password?", 66.0)]),
-            (0.0, &[("user\u{2014}anna.", 54.0), ("907&next=home", 72.0)]),
-        ]);
-        let right = &mut r.lines[2].words[1].rect;
-        right.left += 72.0;
-        right.right += 72.0;
-        for word in r.lines.iter().flat_map(|line| &line.words) {
-            assert_eq!(
-                crate::all_text(&r, &[word.rect]),
-                "[REDACTED]\r\n[REDACTED]\r\n[REDACTED]"
-            );
-        }
-    }
-
-    #[test]
-    fn unrelated_numbers_after_a_path_stay_copyable() {
         for other in ["total=246", "2026", "tax 7%"] {
             let mut r = paragraph(&[
                 (0.0, &[("https://example.test/download/", 280.0)]),
                 (0.0, &[("build/file", 82.0), (other, 70.0)]),
             ]);
-            let beside = &mut r.lines[1].words[1].rect;
-            beside.left += 80.0;
-            beside.right += 80.0;
-            let over = [r.lines[0].words[0].rect];
-            assert_eq!(
-                crate::all_text(&r, &over),
-                format!("[REDACTED]\r\n[REDACTED] {other}")
-            );
-        }
-    }
 
-    #[test]
-    fn a_space_before_the_slashes_does_not_expose_the_next_line() {
-        let mut r = paragraph(&[(0.0, &[]), (0.0, &[("abc12/join", 85.0)])]);
-        r.lines[0] = spaced(&[
-            ("https", 38.0, 3.0),
-            (":", 3.0, 5.0),
-            ("/", 4.0, 3.0),
-            ("/", 4.0, 3.0),
-            ("example.test/invite/9", 120.0, 0.0),
-        ])
-        .lines
-        .remove(0);
-        for word in r.lines.iter().flat_map(|line| &line.words) {
+            separate(&mut r, 1);
             assert_eq!(
-                crate::all_text(&r, &[word.rect]),
-                "[REDACTED]\r\n[REDACTED]"
+                copied(&r, 0),
+                format!("[REDACTED]\r\n[REDACTED] {other}"),
+                "{other}"
             );
-        }
-        let note = spaced(&[("Note:", 40.0, 5.0), ("/tmp", 60.0, 0.0)]);
-        assert_eq!(copied(&note, 1), "Note: [REDACTED]");
-    }
-
-    #[test]
-    fn punctuation_in_a_web_prefix_does_not_expose_a_wrapped_path() {
-        for prefix in [
-            "https_;/]cdn.example.org/services/",
-            "HTTPS/_/_cdn.example.org/services/",
-            "www_:_example.org/orders/",
-        ] {
-            let r = paragraph(&[(0.0, &[(prefix, 270.0)]), (0.0, &[("details", 48.0)])]);
-            for row in &r.lines {
-                assert_eq!(
-                    crate::all_text(&r, &[row.words[0].rect]),
-                    "[REDACTED]\r\n[REDACTED]",
-                    "{prefix}"
-                );
-            }
-        }
-        for word in ["http/user.id/profile", "http/1.1/home", "www_:_notes/today"] {
-            let r = paragraph(&[(0.0, &[(word, 210.0)]), (0.0, &[("details", 48.0)])]);
-            assert_eq!(copied(&r, 0), "[REDACTED]\r\ndetails", "{word}");
         }
     }
 
@@ -1588,44 +1658,11 @@ mod tests {
                 let cover = word.rect.grow(2.0);
                 assert_eq!(
                     crate::all_text(&r, &[cover]),
-                    format!("[REDACTED]\r\n[REDACTED] {then} {rest}")
+                    format!("[REDACTED]\r\n[REDACTED] {then} {rest}"),
+                    "{prefix} {suffix}: {}",
+                    word.text
                 );
             }
-        }
-    }
-
-    #[test]
-    fn a_code_can_break_into_several_pieces_before_the_next_parameter() {
-        let r = paragraph(&[
-            (0.0, &[("https://example.test/confirm?", 232.0)]),
-            (
-                0.0,
-                &[
-                    ("code=482139", 88.0),
-                    ("ABC", 24.0),
-                    ("DEF", 24.0),
-                    ("XYZ", 24.0),
-                    ("&id=333", 56.0),
-                ],
-            ),
-        ]);
-        for w in r.lines.iter().flat_map(|l| &l.words) {
-            assert_eq!(crate::all_text(&r, &[w.rect]), "[REDACTED]\r\n[REDACTED]");
-        }
-    }
-
-    #[test]
-    fn a_query_code_can_span_three_rows() {
-        let r = paragraph(&[
-            (0.0, &[("https://example.test/confirm?code=", 272.0)]),
-            (0.0, &[("1234567", 56.0)]),
-            (0.0, &[("89ABC", 40.0)]),
-        ]);
-        for row in &r.lines {
-            assert_eq!(
-                crate::all_text(&r, &[row.words[0].rect]),
-                "[REDACTED]\r\n[REDACTED]\r\n[REDACTED]"
-            );
         }
     }
 
@@ -1674,100 +1711,6 @@ mod tests {
             w.rect.right -= i as f32 * 8.0;
         }
         assert_eq!(crate::all_text(&r, &[cover]), "[REDACTED]\r\n[REDACTED]");
-    }
-
-    /// What has "http" in it and is no link is a word like others: covered, it hides nothing
-    /// beside it or in the next line, and nothing beside it hides it.
-    #[test]
-    fn ordinary_words_with_http_in_them_are_no_addresses() {
-        for word in [
-            "HTTP/1.1",
-            "HTTP/2",
-            "http(s)",
-            "HTTP's",
-            "http_proxy",
-            "http.server",
-            "http::StatusCode",
-            "http:80",
-            "http,https",
-            "http+tls",
-            "\"http\":80",
-            "HTTP:",
-        ] {
-            let r = paragraph(&[
-                (0.0, &[("Enable", 60.0), (word, 80.0)]),
-                (0.0, &[("requests", 70.0), ("today", 50.0)]),
-            ]);
-            let over = |line: usize, at: usize| {
-                crate::all_text(&r, &[r.lines[line].words[at].rect]).replace("\r\n", " ")
-            };
-            assert_eq!(over(0, 0), format!("[REDACTED] {word} requests today"));
-            assert_eq!(over(0, 1), "Enable [REDACTED] requests today");
-            assert_eq!(over(1, 0), format!("Enable {word} [REDACTED] today"));
-        }
-    }
-
-    /// The text after a link that ends before its line is full is copied, and so are a list's
-    /// other addresses, and what stands in another column or further down.
-    #[test]
-    fn what_follows_a_covered_address_in_the_next_line_is_copied() {
-        let link = ("https://example.com/", 150.0);
-        let long: &[_] = &[("Then", 30.0), ("call", 25.0), ("me", 200.0)];
-        let cases: [&[Placed<'_>]; 6] = [
-            &[(0.0, &[link]), (0.0, long)],
-            &[(0.0, long), (0.0, &[link]), (0.0, &[("Bye", 20.0)])],
-            &[
-                (0.0, &[link][..]),
-                (0.0, &[("https://example.org/", 148.0)]),
-            ],
-            &[
-                (0.0, &[("anna@example.com", 130.0)][..]),
-                (0.0, &[("bo@example.org", 110.0)]),
-            ],
-            &[(0.0, &[link][..]), (300.0, &[("account", 60.0)])],
-            &[
-                (0.0, &[link][..]),
-                (0.0, &[]),
-                (0.0, &[]),
-                (0.0, &[("account", 60.0)]),
-            ],
-        ];
-        for lines in cases {
-            let r = paragraph(lines);
-            let of = |l: &Line| l.words.iter().any(|w| w.text.contains("example.com"));
-            let at = r.lines.iter().position(of).unwrap();
-            let text = crate::all_text(&r, &[r.lines[at].words[0].rect]);
-            let mut want: Vec<String> = Vec::new();
-            for (i, l) in r.lines.iter().enumerate() {
-                let words: Vec<_> = l.words.iter().map(|w| w.text.as_str()).collect();
-                want.push(if i == at {
-                    "[REDACTED]".into()
-                } else {
-                    words.join(" ")
-                });
-            }
-            assert_eq!(text, want.join("\r\n"));
-        }
-    }
-
-    /// Words of ordinary text, dates and sums stay apart at the same gaps.
-    #[test]
-    fn ordinary_words_beside_a_covered_one_are_copied() {
-        let words = [
-            "Pay",
-            "1.50/2",
-            "by",
-            "12.05.",
-            "and/or",
-            "well-known",
-            "end.",
-        ];
-        let r = spaced(&words.map(|w| (w, 40.0, 5.0)));
-        for at in 0..words.len() {
-            let mut want = words;
-            want[at] = "[REDACTED]";
-            assert_eq!(copied(&r, at), want.join(" "));
-        }
     }
 
     /// A link standing behind larger text on the same visual line (which OCR splits into

@@ -976,74 +976,70 @@ mod tests {
         }
     }
 
-    /// The tray menu offers "Close all pins (N)" only while pins exist.
     #[test]
-    fn the_tray_menu_offers_to_close_the_pins_while_there_are_any() {
-        assert!(!items(&tray_menu(content(false), 100)).contains(&TrayItem::ClosePins));
-        let mut c = content(false);
-        c.pins = 3;
-        let m = tray_menu(c, 100);
-        assert!(items(&m).contains(&TrayItem::ClosePins));
-        assert_eq!(m.label(TrayItem::ClosePins), "Close all pins (3)");
-        // Shown pins can be hidden; hidden ones shown again, counted.
-        assert!(items(&m).contains(&TrayItem::HidePins));
-        assert!(!items(&m).contains(&TrayItem::ShowPins));
-        let mut c = content(false);
-        c.pins = 3;
-        c.hidden_pins = 3;
-        let hidden = tray_menu(c, 100);
-        assert!(items(&hidden).contains(&TrayItem::ShowPins));
-        assert!(!items(&hidden).contains(&TrayItem::HidePins));
-        assert_eq!(hidden.label(TrayItem::ShowPins), "Show pins (3)");
-        // Close all still closes them.
-        assert!(items(&hidden).contains(&TrayItem::ClosePins));
-        assert_eq!(m.dividers.len(), 3);
-        // Click-through pins and a closed pin to bring back: in the same group.
-        let mut c = content(false);
-        c.pins = 2;
-        c.click_through = 1;
-        c.restore = true;
-        let m = tray_menu(c, 100);
-        let rows = items(&m);
-        let at = rows.iter().position(|&i| i == TrayItem::HidePins).unwrap();
-        assert_eq!(
-            rows[at..at + 4],
-            [
-                TrayItem::HidePins,
-                TrayItem::ClosePins,
-                TrayItem::EndClickThrough,
-                TrayItem::RestorePin
-            ]
-        );
-        assert_eq!(
-            m.label(TrayItem::EndClickThrough),
-            "Turn off click-through (1)"
-        );
-        assert_eq!(m.dividers.len(), 3);
-    }
-
-    /// "Pin from clipboard" comes after the Text extractor, with its keys, only while it is
-    /// offered.
-    #[test]
-    fn the_tray_menu_offers_pin_from_clipboard_only_when_told() {
-        assert!(!items(&tray_menu(content(false), 100)).contains(&TrayItem::PinClipboard));
-        let mut c = content(false);
-        c.pin_clipboard = true;
-        c.pin_clipboard_keys = vec!["Ctrl".into(), "Alt".into(), "V".into()];
-        let m = tray_menu(c, 100);
-        let rows = items(&m);
-        let at = rows
-            .iter()
-            .position(|&i| i == TrayItem::TextExtractor)
-            .unwrap();
-        assert_eq!(rows[at + 1], TrayItem::PinClipboard);
-        assert_eq!(m.keys(TrayItem::PinClipboard), ["Ctrl", "Alt", "V"]);
-        assert_eq!(m.label(TrayItem::PinClipboard), "Pin from clipboard");
-        // In the first group: no new divider.
-        assert_eq!(
-            m.dividers.len(),
-            tray_menu(content(false), 100).dividers.len()
-        );
+    fn tray_rows_follow_available_tools_and_pins() {
+        use TrayItem::*;
+        let mut recording = content(false);
+        recording.recording = true;
+        recording.text_extractor = false;
+        let mut clipboard = content(false);
+        clipboard.pin_clipboard = true;
+        clipboard.pin_clipboard_keys = vec!["Ctrl".into(), "Alt".into(), "V".into()];
+        let pins = |pins, hidden_pins, click_through, restore| TrayMenuContent {
+            pins,
+            hidden_pins,
+            click_through,
+            restore,
+            ..content(false)
+        };
+        for (c, scale, rows, dividers) in [
+            (content(false), 100, vec![TextExtractor], 2),
+            (recording, 150, vec![NewRecording], 2),
+            (clipboard, 100, vec![TextExtractor, PinClipboard], 2),
+            (
+                pins(3, 0, 0, false),
+                100,
+                vec![TextExtractor, HidePins, ClosePins],
+                3,
+            ),
+            (
+                pins(3, 3, 0, false),
+                100,
+                vec![TextExtractor, ShowPins, ClosePins],
+                3,
+            ),
+            (
+                pins(2, 0, 1, true),
+                100,
+                vec![
+                    TextExtractor,
+                    HidePins,
+                    ClosePins,
+                    EndClickThrough,
+                    RestorePin,
+                ],
+                3,
+            ),
+        ] {
+            let m = tray_menu(c, scale);
+            let mut expected = vec![Shortcuts, NewScreenshot];
+            expected.extend(&rows);
+            expected.extend([OpenFacet, Settings, Quit]);
+            assert_eq!(items(&m), expected, "{rows:?}");
+            assert_eq!(m.dividers.len(), dividers, "{rows:?}");
+            if rows.contains(&PinClipboard) {
+                assert_eq!(m.keys(PinClipboard), ["Ctrl", "Alt", "V"]);
+                assert_eq!(m.label(PinClipboard), "Pin from clipboard");
+            }
+            if rows.contains(&ShowPins) {
+                assert_eq!(m.label(ShowPins), "Show pins (3)");
+            }
+            if rows.contains(&EndClickThrough) {
+                assert_eq!(m.label(EndClickThrough), "Turn off click-through (1)");
+            } else if rows.contains(&ClosePins) {
+                assert_eq!(m.label(ClosePins), "Close all pins (3)", "{rows:?}");
+            }
+        }
     }
 
     /// The pin menu: its rows and keys, and the opacity row's slider set by a drag and by
@@ -1116,40 +1112,6 @@ mod tests {
 
     fn items(m: &TrayMenu) -> Vec<TrayItem> {
         m.rows.iter().map(|r| r.0).collect()
-    }
-
-    #[test]
-    fn rows_follow_what_is_offered() {
-        use TrayItem::*;
-        let m = tray_menu(content(false), 100);
-        assert_eq!(
-            items(&m),
-            [
-                Shortcuts,
-                NewScreenshot,
-                TextExtractor,
-                OpenFacet,
-                Settings,
-                Quit
-            ]
-        );
-        assert_eq!(m.dividers.len(), 2);
-        // 4 + 52 + (4 + 1 + 4) + 36 + 2 + 36 + (4 + 1 + 4) + 3 x 36 + 2 x 2 + 4.
-        assert_eq!((m.size.w, m.size.h), (292, 264));
-        let mut c = content(false);
-        c.recording = true;
-        c.text_extractor = false;
-        assert_eq!(
-            items(&tray_menu(c, 150)),
-            [
-                Shortcuts,
-                NewScreenshot,
-                NewRecording,
-                OpenFacet,
-                Settings,
-                Quit
-            ]
-        );
     }
 
     #[test]

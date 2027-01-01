@@ -2879,7 +2879,24 @@ mod tests {
     }
 
     #[test]
-    fn bare_app_bar_rows_light_the_whole_band_with_the_row_one_step_down() {
+    fn rows_light_as_a_whole_with_inner_controls_on_the_wheel() {
+        let check = |tree: &ZoneTree, scale, at, expected, next| {
+            let mut chain = tree.chain(at);
+            let mut level = ZoneLevel::default();
+            assert_eq!(
+                level.build(&mut chain, scale).map(|z| z.rect),
+                Some(expected),
+                "{at:?} {expected:?}"
+            );
+            if let Some(inner) = next {
+                assert_eq!(
+                    level.wheel(&chain, -1).map(|z| z.rect),
+                    Some(inner),
+                    "{at:?} {expected:?}"
+                );
+            }
+            (level, chain)
+        };
         let tree = ZoneTree::new(
             WINDOW,
             [
@@ -2889,15 +2906,67 @@ mod tests {
                 part(rect(0, 40, 1000, 80), 50_021),
             ],
         );
-        let mut level = ZoneLevel::default();
+
         for y in [20, 60] {
             let mut chain = tree.chain(point(500, y));
-            level.reset();
-            assert_eq!(level.build(&mut chain, ZoneScale::new(100)), Some(chain[1]));
-            assert_eq!(level.wheel(&chain, -1), Some(chain[2]));
+            let mut level = ZoneLevel::default();
+            assert_eq!(
+                level.build(&mut chain, ZoneScale::new(100)),
+                Some(chain[1]),
+                "bar {y}"
+            );
+            assert_eq!(level.wheel(&chain, -1), Some(chain[2]), "bar {y}");
         }
         let mut tab = tree.chain(point(100, 20));
-        assert_eq!(level.build(&mut tab, ZoneScale::new(100)), Some(tab[3]));
+        assert_eq!(
+            ZoneLevel::default().build(&mut tab, ZoneScale::new(100)),
+            Some(tab[3])
+        );
+        let scale = ZoneScale::new(150);
+        for control in [50_007, 50_019, 50_024, 50_005, 50_000] {
+            let row = rect(30, 30, 210, 63);
+            let label = rect(36, 36, 164, 56);
+            let tree = ZoneTree::at_scale(WINDOW, [part(row, control), part(label, 50_020)], scale);
+
+            let (mut level, chain) = check(&tree, scale, point(90, 40), row, Some(label));
+            assert_eq!(level.wheel(&chain, 2).unwrap().rect, WINDOW, "{control}");
+        }
+        let row = rect(0, 0, 440, 60);
+        let link = rect(12, 3, 411, 57);
+        let separate = rect(14, 10, 110, 50);
+        let tree = ZoneTree::at_scale(
+            WINDOW,
+            [
+                part(row, 50_007),
+                part(link, 50_005),
+                part(separate, 50_000),
+            ],
+            scale,
+        );
+
+        check(&tree, scale, point(200, 30), row, Some(link));
+        check(&tree, scale, point(30, 30), separate, None);
+        for scale in [100u32, 150, 200] {
+            let s = |v: i32| v * scale as i32 / 100;
+            let r = |l, t, rr, b| rect(s(l), s(t), s(rr), s(b));
+            let z = ZoneScale::new(scale);
+            let (table, row, cell) = (r(0, 0, 480, 300), r(0, 100, 480, 141), r(0, 100, 200, 141));
+            let link = r(20, 110, 120, 130);
+            let tree = ZoneTree::at_scale(
+                WINDOW,
+                [
+                    part(table, 50_036),
+                    part(row, 50_029),
+                    part(cell, 50_029),
+                    part(link, 50_005),
+                    part(r(220, 100, 440, 141), 50_029),
+                ],
+                z,
+            );
+
+            check(&tree, z, point(s(160), s(120)), row, Some(cell));
+            check(&tree, z, point(s(60), s(120)), link, None);
+        }
     }
 
     #[test]
@@ -2984,157 +3053,137 @@ mod tests {
     }
 
     #[test]
-    fn a_small_avatar_list_in_a_table_cell_keeps_the_row_lit() {
-        let row = rect(344, 541, 1262, 579);
-        let cell = rect(1000, 541, 1136, 579);
-        let list = rect(1004, 544, 1082, 577);
-        let avatar = rect(1029, 548, 1057, 573);
-        for scale in [100, 150, 200] {
-            let mut chain = vec![
-                zone(ZoneKind::Window, sc(rect(0, 0, 1600, 920), scale)),
-                part(sc(rect(344, 0, 1262, 920), scale), 50_036),
-                part(sc(row, scale), 50_029),
-                part(sc(cell, scale), 50_029),
-                part(sc(list, scale), 50_008),
-                part(sc(avatar, scale), 50_006),
-            ];
-            let mut level = ZoneLevel::default();
-            let rule = ZoneScale::new(scale);
-            assert_eq!(level.build(&mut chain, rule).unwrap().rect, sc(row, scale));
-            for target in [cell, list, avatar] {
-                assert_eq!(level.wheel(&chain, -1).unwrap().rect, sc(target, scale));
-            }
-        }
-    }
-
-    #[test]
-    fn a_padded_table_cell_lights_the_row_except_on_a_control() {
-        let row = rect(385, 730, 1185, 795);
-        let cell = rect(889, 730, 1185, 795);
-        let content = rect(898, 735, 1177, 790);
-        let link = rect(908, 740, 1008, 766);
-        for scale in [100, 150, 200] {
+    fn padded_rows_and_links_keep_their_contents_on_the_wheel() {
+        for scale in SCALES {
             let rules = ZoneScale::new(scale);
-            let mut chain = vec![
-                part(sc(row, scale), 50_029),
-                part(sc(cell, scale), 50_029),
-                part(sc(content, scale), LAYOUT_GROUP),
-            ];
-            let mut level = ZoneLevel::default();
-            assert_eq!(level.build(&mut chain, rules).unwrap().rect, sc(row, scale));
-            for target in [cell, content] {
-                assert_eq!(level.wheel(&chain, -1).unwrap().rect, sc(target, scale));
-            }
-            level.reset();
-            chain.push(part(sc(link, scale), 50_005));
-            assert_eq!(
-                level.build(&mut chain, rules).unwrap().rect,
-                sc(link, scale)
+            let p = |rect, id| part(sc(rect, scale), id);
+            let check = |chain: &mut Vec<Zone>, targets: &[Rect]| {
+                let mut level = ZoneLevel::default();
+                let mut pick = level.build(chain, rules);
+                for target in targets {
+                    assert_eq!(
+                        pick.map(|z| z.rect),
+                        Some(sc(*target, scale)),
+                        "{targets:?} at {scale}"
+                    );
+                    pick = level.wheel(chain, -1);
+                }
+            };
+            let doc = rect(0, 0, 1600, 920);
+            let row = rect(344, 541, 1262, 579);
+            let cell = rect(1000, 541, 1136, 579);
+            let list = rect(1004, 544, 1082, 577);
+            let avatar = rect(1029, 548, 1057, 573);
+
+            check(
+                &mut vec![
+                    zone(ZoneKind::Window, sc(doc, scale)),
+                    p(rect(344, 0, 1262, 920), 50_036),
+                    p(row, 50_029),
+                    p(cell, 50_029),
+                    p(list, 50_008),
+                    p(avatar, 50_006),
+                ],
+                &[row, cell, list, avatar],
             );
+            let row = rect(385, 730, 1185, 795);
+            let cell = rect(889, 730, 1185, 795);
+            let content = rect(898, 735, 1177, 790);
+            let link = rect(908, 740, 1008, 766);
+
+            let mut chain = vec![p(row, 50_029), p(cell, 50_029), p(content, LAYOUT_GROUP)];
+            check(&mut chain, &[row, cell, content]);
+            chain.push(p(link, 50_005));
+            check(&mut chain, &[link]);
+            for (link, image) in [
+                (rect(192, 16, 292, 63), rect(192, 24, 292, 53)),
+                (rect(658, 96, 865, 212), rect(683, 117, 864, 211)),
+            ] {
+                check(
+                    &mut vec![p(doc, 50_030), p(link, 50_005), p(image, 50_006)],
+                    &[link, image],
+                );
+            }
+            let list = rect(474, 71, 1370, 920);
+            let row = rect(474, 679, 916, 819);
+            let link = rect(474, 679, 916, 781);
+            let image = rect(487, 692, 567, 772);
+
+            let mut chain = vec![
+                p(list, 50_008),
+                p(row, 50_007),
+                p(link, 50_005),
+                p(image, 50_006),
+            ];
+            check(&mut chain, &[row, link, image]);
+            chain.remove(1);
+            let mut level = ZoneLevel::default();
+            for expected in [link, image] {
+                assert_eq!(
+                    level.build(&mut chain, rules).map(|z| z.rect),
+                    Some(sc(expected, scale)),
+                    "{expected:?} at {scale}"
+                );
+                chain.remove(1);
+            }
         }
     }
 
     #[test]
-    fn a_picture_in_a_long_article_lights_the_picture() {
+    fn article_pictures_and_editor_gutters_keep_the_right_level() {
         let doc = rect(0, 0, 1600, 920);
+        let pane = rect(22, 78, 1578, 898);
         let column = rect(385, 100, 1186, 920);
         let image = rect(516, 371, 1055, 691);
-        for scale in [100, 150, 200] {
-            let mut chain = vec![
-                part(sc(doc, scale), 50_030),
-                part(sc(column, scale), LAYOUT_GROUP),
-                part(sc(image, scale), 50_006),
-            ];
-            let mut level = ZoneLevel::default();
-            let pick = level.build(&mut chain, ZoneScale::new(scale)).unwrap();
-            assert_eq!(pick.rect, sc(image, scale));
-            assert_eq!(level.wheel(&chain, 1).unwrap().rect, sc(column, scale));
-        }
-    }
-
-    #[test]
-    fn an_editor_with_a_narrow_gutter_lights_the_whole_pane() {
-        let pane = rect(22, 78, 1578, 898);
-        for scale in [100, 150, 200] {
-            // A full-height article margin stays outside the content.
+        let wide = rect(322, 78, 1578, 898);
+        let inset = rect(65, 99, 1578, 898);
+        for scale in SCALES {
+            let rules = ZoneScale::new(scale);
+            for (outer, inner, control, expected, direction, wheel) in [
+                (column, image, 50_006, image, 1, column),
+                (
+                    pane,
+                    rect(65, 78, 1578, 898),
+                    LAYOUT_GROUP,
+                    pane,
+                    -1,
+                    rect(65, 78, 1578, 898),
+                ),
+                (
+                    pane,
+                    rect(22, 78, 1535, 898),
+                    LAYOUT_GROUP,
+                    pane,
+                    -1,
+                    rect(22, 78, 1535, 898),
+                ),
+                (pane, wide, LAYOUT_GROUP, wide, -1, wide),
+                (pane, inset, LAYOUT_GROUP, inset, -1, inset),
+            ] {
+                let mut chain = vec![
+                    part(sc(doc, scale), 50_030),
+                    part(sc(outer, scale), LAYOUT_GROUP),
+                    part(sc(inner, scale), control),
+                ];
+                let mut level = ZoneLevel::default();
+                assert_eq!(
+                    level.build(&mut chain, rules).map(|z| z.rect),
+                    Some(sc(expected, scale)),
+                    "{inner:?} {scale}"
+                );
+                assert_eq!(
+                    level.wheel(&chain, direction).map(|z| z.rect),
+                    Some(sc(wheel, scale)),
+                    "{inner:?} {scale}"
+                );
+            }
             let mut article = vec![
                 part(sc(rect(0, 0, 1600, 920), scale), 50_030),
                 part(sc(rect(245, 0, 1205, 920), scale), LAYOUT_GROUP),
                 part(sc(rect(269, 0, 1205, 920), scale), LAYOUT_GROUP),
             ];
             let pick = ZoneLevel::default().build(&mut article, ZoneScale::new(scale));
-            assert_eq!(pick, article.last().copied());
-            for (inside, expected) in [
-                (rect(65, 78, 1578, 898), pane),
-                (rect(22, 78, 1535, 898), pane),
-                (rect(322, 78, 1578, 898), rect(322, 78, 1578, 898)),
-                (rect(65, 99, 1578, 898), rect(65, 99, 1578, 898)),
-            ] {
-                let mut chain = vec![
-                    part(sc(rect(0, 0, 1600, 920), scale), 50_030),
-                    part(sc(pane, scale), LAYOUT_GROUP),
-                    part(sc(inside, scale), LAYOUT_GROUP),
-                ];
-                let mut level = ZoneLevel::default();
-                let pick = level.build(&mut chain, ZoneScale::new(scale)).unwrap();
-                assert_eq!(pick.rect, sc(expected, scale));
-                assert_eq!(level.wheel(&chain, -1).unwrap().rect, sc(inside, scale));
-            }
-        }
-    }
-
-    #[test]
-    fn padded_image_links_keep_the_whole_link_lit_and_the_image_on_the_wheel() {
-        let doc = rect(0, 0, 1600, 920);
-        for scale in [100, 150, 200] {
-            for (link, image) in [
-                (rect(192, 16, 292, 63), rect(192, 24, 292, 53)),
-                (rect(658, 96, 865, 212), rect(683, 117, 864, 211)),
-            ] {
-                let mut chain = vec![
-                    part(sc(doc, scale), 50_030),
-                    part(sc(link, scale), 50_005),
-                    part(sc(image, scale), 50_006),
-                ];
-                let mut level = ZoneLevel::default();
-                let pick = level.build(&mut chain, ZoneScale::new(scale)).unwrap();
-                assert_eq!(pick.rect, sc(link, scale));
-                assert_eq!(level.wheel(&chain, -1).unwrap().rect, sc(image, scale));
-            }
-        }
-    }
-
-    #[test]
-    fn a_thumbnail_at_the_side_of_a_list_link_lights_its_row() {
-        let list = rect(474, 71, 1370, 920);
-        let row = rect(474, 679, 916, 819);
-        let link = rect(474, 679, 916, 781);
-        let image = rect(487, 692, 567, 772);
-        for scale in [100, 150, 200] {
-            let mut chain = vec![
-                part(sc(list, scale), 50_008),
-                part(sc(row, scale), 50_007),
-                part(sc(link, scale), 50_005),
-                part(sc(image, scale), 50_006),
-            ];
-            let mut level = ZoneLevel::default();
-            let rules = ZoneScale::new(scale);
-            assert_eq!(level.build(&mut chain, rules).unwrap().rect, sc(row, scale));
-            for target in [link, image] {
-                assert_eq!(level.wheel(&chain, -1).unwrap().rect, sc(target, scale));
-            }
-            level.reset();
-            chain.remove(1);
-            assert_eq!(
-                level.build(&mut chain, rules).unwrap().rect,
-                sc(link, scale)
-            );
-            // An unlinked picture still stands alone.
-            chain.remove(1);
-            assert_eq!(
-                level.build(&mut chain, rules).unwrap().rect,
-                sc(image, scale)
-            );
+            assert_eq!(pick, article.last().copied(), "article {scale}");
         }
     }
 
@@ -3214,76 +3263,6 @@ mod tests {
             let thin = part(rect(0, 0, px(800), px(16) - 1), 50_010);
             assert!(!rules.worth_default(&thin), "{scale}");
             assert!(!rules.worth_default(&part(bar, 50_033)), "{scale}");
-        }
-    }
-
-    #[test]
-    fn zone_compact_rows_tabs_and_links_light_with_their_label_one_step_down() {
-        let scale = ZoneScale::new(150);
-        for control in [50_007, 50_019, 50_024, 50_005, 50_000] {
-            let row = rect(30, 30, 210, 63);
-            let label = rect(36, 36, 164, 56);
-            let tree = ZoneTree::at_scale(WINDOW, [part(row, control), part(label, 50_020)], scale);
-            let mut chain = tree.chain(point(90, 40));
-            let mut level = ZoneLevel::default();
-            assert_eq!(level.build(&mut chain, scale).unwrap().rect, row);
-            assert_eq!(level.wheel(&chain, -1).unwrap().rect, label);
-            assert_eq!(level.wheel(&chain, 2).unwrap().rect, WINDOW);
-        }
-    }
-
-    #[test]
-    fn inset_row_action_lights_the_whole_item_but_keeps_its_own_wheel_level() {
-        let scale = ZoneScale::new(150);
-        let row = rect(0, 0, 440, 60);
-        let link = rect(12, 3, 411, 57);
-        let separate = rect(14, 10, 110, 50);
-        let tree = ZoneTree::at_scale(
-            WINDOW,
-            [
-                part(row, 50_007),
-                part(link, 50_005),
-                part(separate, 50_000),
-            ],
-            scale,
-        );
-        let mut level = ZoneLevel::default();
-        let mut chain = tree.chain(point(200, 30));
-        assert_eq!(level.build(&mut chain, scale).unwrap().rect, row);
-        assert_eq!(level.wheel(&chain, -1).unwrap().rect, link);
-        level.reset();
-        let mut chain = tree.chain(point(30, 30));
-        assert_eq!(level.build(&mut chain, scale).unwrap().rect, separate);
-    }
-
-    #[test]
-    fn a_table_cell_lights_its_whole_row_with_the_cell_one_step_down() {
-        // Chromium gives a web table's row and its cells both as DataItem. The row is the
-        // thing to capture; the wheel reaches the cell, and a control in it keeps its own.
-        for scale in [100u32, 150, 200] {
-            let s = |v: i32| v * scale as i32 / 100;
-            let r = |l, t, rr, b| rect(s(l), s(t), s(rr), s(b));
-            let z = ZoneScale::new(scale);
-            let (table, row, cell) = (r(0, 0, 480, 300), r(0, 100, 480, 141), r(0, 100, 200, 141));
-            let link = r(20, 110, 120, 130);
-            let tree = ZoneTree::at_scale(
-                WINDOW,
-                [
-                    part(table, 50_036),
-                    part(row, 50_029),
-                    part(cell, 50_029),
-                    part(link, 50_005),
-                    part(r(220, 100, 440, 141), 50_029),
-                ],
-                z,
-            );
-            let mut level = ZoneLevel::default();
-            let mut chain = tree.chain(point(s(160), s(120)));
-            assert_eq!(level.build(&mut chain, z).unwrap().rect, row, "{scale}");
-            assert_eq!(level.wheel(&chain, -1).unwrap().rect, cell, "{scale}");
-            level.reset();
-            let mut chain = tree.chain(point(s(60), s(120)));
-            assert_eq!(level.build(&mut chain, z).unwrap().rect, link, "{scale}");
         }
     }
 
@@ -3566,11 +3545,19 @@ mod tests {
     }
 
     #[test]
-    fn zone_gap_between_rows_keeps_a_row_lit_instead_of_their_pane() {
-        // The rectangles of the user's log of 2026-12-12 (150 %): a list pane with three
-        // items 4 px apart and a 48 px button 6 px under the pane, in a larger container.
-        // Moving the pointer straight down over them lit the pane (or the container) for
-        // one frame in every gap: row, pane, next row, a twitch at each crossing.
+    fn sweeping_gaps_keeps_nearest_rows_and_toolbar_icons_lit() {
+        let scale = ZoneScale::new(150);
+        let sweep = |tree: &ZoneTree, points: &mut dyn Iterator<Item = Point>| {
+            let mut level = ZoneLevel::default();
+            let mut lit: Vec<_> = points
+                .map(|p| {
+                    let mut chain = tree.chain(p);
+                    level.build(&mut chain, scale).map(|z| z.rect)
+                })
+                .collect();
+            lit.dedup();
+            lit
+        };
         let window = rect(1025, 0, 3840, 2114);
         let container = rect(1767, 489, 2151, 1695);
         let pane = rect(1767, 621, 2150, 1629);
@@ -3590,28 +3577,67 @@ mod tests {
                 part(rows[2], 50_007),
                 part(button, 50_000),
             ],
-            ZoneScale::new(150),
+            scale,
         );
+
+        let mut points = (1400..1680).chain([900]).map(|y| point(1910, y));
+        assert_eq!(
+            sweep(&tree, &mut points),
+            [rows[0], rows[1], rows[2], button, pane].map(Some),
+            "rows then pane"
+        );
+        let button = |r| part(r, 50_000);
+        let window = rect(0, 0, 3021, 2088);
+        let sidebar = rect(0, 0, 384, 2088);
+        let panel = rect(0, 132, 383, 2022);
+        let row = rect(15, 1962, 368, 2010);
+        let bar = rect(12, 2028, 371, 2076);
+        let icons = [12, 66, 120, 174].map(|x| rect(x, 2028, x + 48, 2076));
+        let tree = ZoneTree::at_scale(
+            window,
+            [button(sidebar), button(panel), button(row), button(bar)]
+                .into_iter()
+                .chain(icons.iter().map(|&r| button(r))),
+            scale,
+        );
+
+        let mut points = (20..215)
+            .map(|x| point(x, 2052))
+            .chain((1990..2086).map(|y| point(90, y)));
+        let expected = icons
+            .into_iter()
+            .chain([row, icons[1]])
+            .map(Some)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sweep(&tree, &mut points),
+            expected,
+            "along toolbar then down to it"
+        );
+        let doc = rect(131, 240, 2030, 1640);
+        let group = rect(423, 240, 1738, 1402);
+        let button = rect(1583, 252, 1726, 299);
+        let tree = ZoneTree::at_scale(
+            rect(129, 120, 2031, 1641),
+            [
+                part(doc, 50_030),
+                part(group, 50_026),
+                part(rect(423, 240, 1738, 312), 50_020),
+                part(button, 50_000),
+            ],
+            scale,
+        );
+
         let mut level = ZoneLevel::default();
-        let mut lit = Vec::new();
-        for y in 1400..1680 {
-            let mut chain = tree.chain(point(1910, y));
-            let pick = level.build(&mut chain, ZoneScale::new(150)).map(|z| z.rect);
-            if lit.last() != Some(&pick) {
-                lit.push(pick);
-            }
+        for x in 1737..=1756 {
+            let mut chain = tree.chain(point(x, 280));
+            let expected = if x == 1756 { doc } else { button };
+            assert_eq!(
+                level.build(&mut chain, scale).map(|z| z.rect),
+                Some(expected),
+                "bridge at {x}"
+            );
         }
-        let want: Vec<Option<Rect>> = rows.iter().chain([&button]).map(|&r| Some(r)).collect();
-        assert_eq!(
-            lit, want,
-            "each gap belongs to the nearest row, never the pane"
-        );
-        // Far from every row, the pane itself still lights.
-        let mut chain = tree.chain(point(1910, 900));
-        assert_eq!(
-            level.build(&mut chain, ZoneScale::new(150)).map(|z| z.rect),
-            Some(pane)
-        );
     }
 
     #[test]
@@ -3654,54 +3680,6 @@ mod tests {
                 assert_eq!(picked.map(|z| z.rect), Some(edit), "at ({x}, {y})");
             }
         }
-    }
-
-    #[test]
-    fn zone_gaps_in_a_toolbar_keep_an_icon_lit_instead_of_the_bar_or_sidebar() {
-        // The user's video and log of 2026-12-12 (T3 Code at 150 %): a sidebar with a list
-        // panel and, 6 px under it, a footer bar of 48 px icons 6 px apart, the bar as tall
-        // as the icons. Sliding along the icons lit the bar between each two; leaving the
-        // panel for the footer lit the whole sidebar: the outline grew and shrank back.
-        let button = |r| part(r, 50_000);
-        let window = rect(0, 0, 3021, 2088);
-        let sidebar = rect(0, 0, 384, 2088);
-        let panel = rect(0, 132, 383, 2022);
-        let row = rect(15, 1962, 368, 2010);
-        let bar = rect(12, 2028, 371, 2076);
-        let icons = [
-            rect(12, 2028, 60, 2076),
-            rect(66, 2028, 114, 2076),
-            rect(120, 2028, 168, 2076),
-            rect(174, 2028, 222, 2076),
-        ];
-        let tree = ZoneTree::at_scale(
-            window,
-            [button(sidebar), button(panel), button(row), button(bar)]
-                .into_iter()
-                .chain(icons.iter().map(|&r| button(r))),
-            ZoneScale::new(150),
-        );
-        let mut level = ZoneLevel::default();
-        let mut sweep = |points: &mut dyn Iterator<Item = Point>| {
-            let mut lit = Vec::new();
-            for p in points {
-                let mut chain = tree.chain(p);
-                let pick = level.build(&mut chain, ZoneScale::new(150)).map(|z| z.rect);
-                if lit.last() != Some(&pick) {
-                    lit.push(pick);
-                }
-            }
-            lit
-        };
-        let along = sweep(&mut (20..215).map(|x| point(x, 2052)));
-        let want: Vec<Option<Rect>> = icons.iter().map(|&r| Some(r)).collect();
-        assert_eq!(along, want, "icon to icon, never the bar between them");
-        let down = sweep(&mut (1990..2086).map(|y| point(90, y)));
-        assert_eq!(
-            down,
-            vec![Some(row), Some(icons[1])],
-            "row to icon, never the panel, the bar or the sidebar"
-        );
     }
 
     #[test]
@@ -3827,42 +3805,6 @@ mod tests {
             let held = level.build_for_hover(&mut chain, scale, p, true).unwrap();
             assert_eq!(held.rect, row.rect);
         }
-    }
-
-    #[test]
-    fn zone_gap_pixel_picks_what_its_nearest_pixel_inside_the_part_picks() {
-        // Recorded Edge dashboard at 150 % (bridge 18 px): a button 12 px inside its
-        // group's right edge. Right of the group, a pixel within the bridge lights what the
-        // group's own edge pixel lights, the button, so leaving the button lights the page
-        // next and never the 1315 x 1162 group for a 13 px band in between.
-        let scale = ZoneScale::new(150);
-        let doc = rect(131, 240, 2030, 1640);
-        let group = rect(423, 240, 1738, 1402);
-        let button = rect(1583, 252, 1726, 299);
-        let tree = ZoneTree::at_scale(
-            rect(129, 120, 2031, 1641),
-            [
-                part(doc, 50_030),
-                part(group, 50_026),
-                part(rect(423, 240, 1738, 312), 50_020),
-                part(button, 50_000),
-            ],
-            scale,
-        );
-        let mut level = ZoneLevel::default();
-        let mut pick = |x: i32| {
-            let mut chain = tree.chain(point(x, 280));
-            level.build(&mut chain, scale).map(|z| z.rect)
-        };
-        assert_eq!(pick(1737), Some(button), "the group's edge pixel");
-        for x in 1738..=1755 {
-            assert_eq!(
-                pick(x),
-                Some(button),
-                "x = {x} picks as its nearest pixel does"
-            );
-        }
-        assert_eq!(pick(1756), Some(doc), "past the bridge, the page");
     }
 
     #[test]
@@ -4066,7 +4008,7 @@ mod tests {
     }
 
     #[test]
-    fn a_control_wholly_beside_a_dialog_short_of_the_scrollbar_still_lights() {
+    fn top_dialog_covers_earlier_stories_but_leaves_the_scrollbar_strip() {
         let doc = web_rect(0, 80, 1600, 1000);
         let (tab, story) = (web_rect(1576, 300, 1600, 380), web_rect(640, 320, 780, 366));
         let wall = web_rect(0, 80, 1576, 1000);
@@ -4077,16 +4019,6 @@ mod tests {
             raw_part(wall, Some(0), 50_032),
             raw_part(web_rect(1010, 680, 1190, 728), Some(3), 50_000),
         ];
-        for scale in SCALES {
-            let lit = |x, y| lit_at(doc, &raw, Point { x, y }, scale).map(|(r, _)| r);
-            assert_eq!(lit(1588, 340), Some(sc(tab, scale)), "{scale}");
-            assert_ne!(lit(700, 340), Some(sc(story, scale)), "{scale}");
-        }
-    }
-
-    #[test]
-    fn a_dialog_in_an_inner_page_stays_under_a_later_one_over_everything() {
-        let doc = web_rect(0, 80, 1600, 1000);
         let frame = web_rect(200, 280, 800, 550);
         let button = web_rect(1010, 680, 1190, 728);
         // With and without an older dialog over everything holding the inner page.
@@ -4107,17 +4039,27 @@ mod tests {
             raw_part(doc, Some(0), 50_032),
             raw_part(button, Some(4), 50_000),
         ];
+
         for scale in SCALES {
-            for raw in [&older[..], &plain] {
-                let lit = |x, y| lit_at(doc, raw, Point { x, y }, scale).map(|(r, _)| r);
-                let of = raw.len();
-                assert_eq!(lit(300, 320), Some(sc(doc, scale)), "{of} parts {scale}");
+            for (page, x, y, want) in [
+                (&raw[..], 1588, 340, tab),
+                (&older, 300, 320, doc),
+                (&plain, 300, 320, doc),
+                (&older, 1100, 700, button),
+                (&plain, 1100, 700, button),
+            ] {
                 assert_eq!(
-                    lit(1100, 700),
-                    Some(sc(button, scale)),
-                    "{of} parts {scale}"
+                    lit_at(doc, page, point(x, y), scale).map(|z| z.0),
+                    Some(sc(want, scale)),
+                    "{} parts {x},{y} at {scale}",
+                    page.len()
                 );
             }
+            assert_ne!(
+                lit_at(doc, &raw, point(700, 340), scale).map(|z| z.0),
+                Some(sc(story, scale)),
+                "story {scale}"
+            );
         }
     }
 
@@ -4256,9 +4198,18 @@ mod tests {
     }
 
     #[test]
-    fn a_header_s_buttons_stay_lit_over_the_content_that_scrolls_under_it() {
-        // A chat: the header stays on top, though the content under it comes later in the
-        // page. An empty layer before both, below the header, changes nothing.
+    fn empty_layers_keep_header_panel_and_dialog_controls_reachable() {
+        let check = |doc, page: &[RawPart], points: &[(i32, i32, Rect)]| {
+            for scale in SCALES {
+                for &(x, y, want) in points {
+                    assert_eq!(
+                        lit_at(doc, page, point(x, y), scale).map(|z| z.0),
+                        Some(sc(want, scale)),
+                        "{x},{y} at {scale}"
+                    );
+                }
+            }
+        };
         let doc = web_rect(0, 0, 1600, 920);
         let button = web_rect(1503, 0, 1543, 40);
         let page = [
@@ -4270,10 +4221,54 @@ mod tests {
             raw_part(web_rect(17, 0, 1583, 920), Some(0), 50_026),
             raw_part(web_rect(1263, 0, 1583, 50), Some(5), 50_026),
         ];
-        for scale in SCALES {
-            let lit = lit_at(doc, &page, Point { x: 1520, y: 20 }, scale);
-            assert_eq!(lit.map(|z| z.0), Some(sc(button, scale)));
-        }
+
+        check(doc, &page, &[(1520, 20, button)]);
+        let panel = web_rect(0, 105, 350, 485);
+        let link = web_rect(16, 295, 294, 335);
+        let button = web_rect(1560, 65, 1600, 105);
+        let page = [
+            raw_part(doc, None, 50_030),
+            raw_part(web_rect(0, 55, 1600, 920), Some(0), 50_026),
+            raw_part(panel, Some(1), 50_026),
+            raw_part(link, Some(2), 50_005),
+            raw_part(web_rect(0, 55, 1600, 920), Some(1), 50_026),
+            raw_part(web_rect(0, 65, 1600, 930), Some(1), 50_026),
+            raw_part(button, Some(5), 50_005),
+        ];
+
+        check(
+            doc,
+            &page,
+            &[(200, 200, panel), (150, 315, link), (1580, 85, button)],
+        );
+        let doc = web_rect(0, 0, 1280, 720);
+        // A dialog nearly as large as the layer, over a post's button.
+        let dialog = web_rect(40, 40, 1240, 660);
+        let own = web_rect(1024, 580, 1176, 626);
+        let large = [
+            raw_part(doc, None, 50_030),
+            raw_part(web_rect(32, 40, 800, 660), Some(0), 50_026),
+            raw_part(web_rect(32, 300, 800, 550), Some(1), 50_026),
+            raw_part(web_rect(230, 450, 330, 490), Some(2), 50_000),
+            raw_part(web_rect(20, 20, 1260, 680), Some(0), 50_026),
+            raw_part(dialog, Some(0), 50_032),
+            raw_part(own, Some(5), 50_000),
+        ];
+        // A floating button after the layer, then a panel over it.
+        let panel = web_rect(725, 398, 1220, 690);
+        let send = web_rect(748, 644, 884, 674);
+        let chat = [
+            raw_part(doc, None, 50_030),
+            raw_part(web_rect(756, 0, 1240, 1480), Some(0), 50_026),
+            raw_part(web_rect(756, 480, 1240, 798), Some(1), 50_026),
+            raw_part(web_rect(20, 30, 1260, 630), Some(0), 50_026),
+            raw_part(web_rect(1130, 600, 1200, 644), Some(0), 50_000),
+            raw_part(panel, Some(0), 50_026),
+            raw_part(send, Some(5), 50_000),
+        ];
+
+        check(doc, &large, &[(260, 470, dialog), (1100, 600, own)]);
+        check(doc, &chat, &[(1160, 620, panel), (820, 660, send)]);
     }
 
     #[test]
@@ -4327,68 +4322,6 @@ mod tests {
     }
 
     #[test]
-    fn a_panel_beside_a_map_stays_lit_under_the_map_s_own_box() {
-        // openstreetmap.org: a side panel, empty layers over the map and it, then the box
-        // the map's buttons are in, as large as the layers.
-        let doc = web_rect(0, 0, 1600, 920);
-        let panel = web_rect(0, 105, 350, 485);
-        let link = web_rect(16, 295, 294, 335);
-        let button = web_rect(1560, 65, 1600, 105);
-        let page = [
-            raw_part(doc, None, 50_030),
-            raw_part(web_rect(0, 55, 1600, 920), Some(0), 50_026),
-            raw_part(panel, Some(1), 50_026),
-            raw_part(link, Some(2), 50_005),
-            raw_part(web_rect(0, 55, 1600, 920), Some(1), 50_026),
-            raw_part(web_rect(0, 65, 1600, 930), Some(1), 50_026),
-            raw_part(button, Some(5), 50_005),
-        ];
-        for scale in SCALES {
-            let lit = |x, y| lit_at(doc, &page, Point { x, y }, scale).map(|z| z.0);
-            assert_eq!(lit(200, 200), Some(sc(panel, scale)));
-            assert_eq!(lit(150, 315), Some(sc(link, scale)));
-            assert_eq!(lit(1580, 85), Some(sc(button, scale)));
-        }
-    }
-
-    #[test]
-    fn after_an_empty_layer_nothing_takes_what_comes_before_it() {
-        let doc = web_rect(0, 0, 1280, 720);
-        // A dialog nearly as large as the layer, over a post's button.
-        let dialog = web_rect(40, 40, 1240, 660);
-        let own = web_rect(1024, 580, 1176, 626);
-        let large = [
-            raw_part(doc, None, 50_030),
-            raw_part(web_rect(32, 40, 800, 660), Some(0), 50_026),
-            raw_part(web_rect(32, 300, 800, 550), Some(1), 50_026),
-            raw_part(web_rect(230, 450, 330, 490), Some(2), 50_000),
-            raw_part(web_rect(20, 20, 1260, 680), Some(0), 50_026),
-            raw_part(dialog, Some(0), 50_032),
-            raw_part(own, Some(5), 50_000),
-        ];
-        // A floating button after the layer, then a panel over it.
-        let panel = web_rect(725, 398, 1220, 690);
-        let send = web_rect(748, 644, 884, 674);
-        let chat = [
-            raw_part(doc, None, 50_030),
-            raw_part(web_rect(756, 0, 1240, 1480), Some(0), 50_026),
-            raw_part(web_rect(756, 480, 1240, 798), Some(1), 50_026),
-            raw_part(web_rect(20, 30, 1260, 630), Some(0), 50_026),
-            raw_part(web_rect(1130, 600, 1200, 644), Some(0), 50_000),
-            raw_part(panel, Some(0), 50_026),
-            raw_part(send, Some(5), 50_000),
-        ];
-        for scale in SCALES {
-            let lit =
-                |page: &[RawPart], x, y| lit_at(doc, page, Point { x, y }, scale).map(|z| z.0);
-            assert_eq!(lit(&large, 260, 470), Some(sc(dialog, scale)));
-            assert_eq!(lit(&large, 1100, 600), Some(sc(own, scale)));
-            assert_eq!(lit(&chat, 1160, 620), Some(sc(panel, scale)));
-            assert_eq!(lit(&chat, 820, 660), Some(sc(send, scale)));
-        }
-    }
-
-    #[test]
     fn an_empty_box_in_a_link_is_part_of_the_link() {
         let doc = web_rect(0, 80, 1600, 1000);
         let link = web_rect(0, 100, 1600, 800);
@@ -4408,7 +4341,7 @@ mod tests {
             } else {
                 page[4].rect
             };
-            assert_eq!(lit.map(|z| z.0), Some(whole));
+            assert_eq!(lit.map(|z| z.0), Some(whole), "{control}");
         }
     }
 
@@ -4486,9 +4419,15 @@ mod tests {
     }
 
     #[test]
-    fn a_long_article_keeps_its_callout_lit_whatever_part_of_it_is_left_in_view() {
+    fn article_callouts_stay_lit_beside_related_or_skipped_stories() {
         let doc = web_rect(0, 80, 1600, 1000);
-        // 691 px of the article remain in view, then 690: three quarters of the page.
+        let check = |raw: &[RawPart], at: Point, callout: Rect, scale| {
+            assert_eq!(
+                lit_at(doc, raw, at, scale),
+                Some((sc(callout, scale), LAYOUT_GROUP)),
+                "{at:?} {scale}: {raw:?}"
+            );
+        };
         for bottom in [80 + 691, 80 + 690] {
             let callout = web_rect(400, bottom - 150, 1200, bottom - 50);
             let raw = [
@@ -4502,21 +4441,9 @@ mod tests {
                 ),
                 raw_part(web_rect(400, bottom, 1200, 1400), Some(0), LAYOUT_GROUP),
             ];
-            let at = Point {
-                x: 800,
-                y: bottom - 100,
-            };
-            assert_eq!(
-                lit_at(doc, &raw, at, 100),
-                Some((callout, LAYOUT_GROUP)),
-                "bottom {bottom}"
-            );
-        }
-    }
 
-    #[test]
-    fn a_story_under_a_long_article_leaves_its_callout_lit() {
-        let doc = web_rect(0, 80, 1600, 1000);
+            check(&raw, point(800, bottom - 100), callout, 100);
+        }
         let callout = web_rect(400, 600, 1200, 700);
         let at = Point { x: 800, y: 650 };
         for wrapped in [false, true] {
@@ -4535,9 +4462,9 @@ mod tests {
                 raw_part(callout, Some(article), LAYOUT_GROUP),
                 raw_part(web_rect(420, 620, 1180, 680), Some(article + 1), 50_020),
             ]);
+
             for scale in SCALES {
-                let want = Some((sc(callout, scale), LAYOUT_GROUP));
-                assert_eq!(lit_at(doc, &raw, at, scale), want, "{scale}");
+                check(&raw, at, callout, scale);
             }
             let related = raw.len();
             for (top, wrapper) in [(860, true), (800, wrapped)] {
@@ -4555,22 +4482,41 @@ mod tests {
                     Some(parent),
                     50_026,
                 ));
+
                 for scale in SCALES {
-                    assert_eq!(
-                        lit_at(doc, &raw, at, scale),
-                        Some((sc(callout, scale), LAYOUT_GROUP)),
-                        "wrapped {wrapped}, next story at {top}, scale {scale}"
-                    );
+                    check(&raw, at, callout, scale);
                 }
+            }
+        }
+        let callout = web_rect(400, 300, 1000, 400);
+        // A skipped post, or a skipped wrapper holding an unskipped one, beside a story.
+        for nested in [false, true] {
+            let mut raw = vec![
+                raw_part(doc, None, 50_030),
+                raw_part(web_rect(400, 100, 1000, 700), Some(0), 50_026),
+                raw_part(callout, Some(1), LAYOUT_GROUP),
+                raw_part(web_rect(420, 320, 980, 380), Some(2), 50_020),
+            ];
+            let mut skipped = raw_part(web_rect(400, 700, 1000, 1300), Some(0), 50_026);
+            skipped.skip = true;
+            raw.push(skipped);
+            if nested {
+                let up = raw.len() - 1;
+                raw[up].control = LAYOUT_GROUP;
+                raw.push(raw_part(web_rect(400, 700, 1000, 1300), Some(up), 50_026));
+            }
+
+            for scale in SCALES {
+                check(&raw, point(700, 350), callout, scale);
             }
         }
     }
 
     #[test]
-    fn a_tall_post_among_other_posts_lights_whole() {
+    fn repeated_posts_light_whole_while_an_isolated_post_lights_its_text() {
         let doc = web_rect(0, 80, 1600, 1000);
         let tall = web_rect(400, 100, 1000, 800);
-        let raw = [
+        let posts = [
             raw_part(doc, None, 50_030),
             raw_part(web_rect(400, -500, 1000, 3000), Some(0), LAYOUT_GROUP),
             raw_part(web_rect(400, -500, 1000, 100), Some(1), 50_026),
@@ -4581,12 +4527,42 @@ mod tests {
             raw_part(web_rect(400, 800, 1000, 1100), Some(1), 50_026),
             raw_part(web_rect(470, 820, 990, 1080), Some(7), LAYOUT_GROUP),
         ];
-        let at = Point { x: 700, y: 180 };
+        let ad = [
+            raw_part(doc, None, 50_030),
+            raw_part(web_rect(400, -500, 1100, 3000), Some(0), LAYOUT_GROUP),
+            raw_part(tall, Some(1), 50_026),
+            raw_part(web_rect(470, 140, 990, 220), Some(2), LAYOUT_GROUP),
+            raw_part(web_rect(400, 800, 1090, 1000), Some(1), 50_026),
+            raw_part(web_rect(420, 820, 1070, 980), Some(4), LAYOUT_GROUP),
+            raw_part(web_rect(401, 1000, 1000, 1300), Some(1), 50_026),
+            raw_part(web_rect(470, 1020, 990, 1280), Some(6), LAYOUT_GROUP),
+        ];
+        let tab = web_rect(400, 80, 700, 133);
+        let text = web_rect(470, 150, 990, 1100);
+        let raw = [
+            raw_part(doc, None, 50_030),
+            raw_part(web_rect(400, 80, 1000, 1000), Some(0), LAYOUT_GROUP),
+            raw_part(web_rect(400, 80, 1000, 133), Some(1), LAYOUT_GROUP),
+            raw_part(tab, Some(2), 50_019),
+            raw_part(web_rect(400, 110, 1000, 9000), Some(1), LAYOUT_GROUP),
+            raw_part(web_rect(400, 110, 1000, 1150), Some(4), 50_026),
+            raw_part(web_rect(470, 122, 570, 142), Some(5), 50_005),
+            raw_part(text, Some(5), LAYOUT_GROUP),
+        ];
+
         for scale in SCALES {
+            for (case, page) in [("posts", &posts[..]), ("ad and jitter", &ad)] {
+                assert_eq!(
+                    lit_at(doc, page, point(700, 180), scale),
+                    Some((sc(tall, scale), ITEM_GROUP)),
+                    "{case} {scale}"
+                );
+            }
+            let body = web_rect(470, 150, 990, 1000);
             assert_eq!(
-                lit_at(doc, &raw, at, scale),
-                Some((sc(tall, scale), ITEM_GROUP)),
-                "{scale}"
+                lit_at(doc, &raw, point(700, 600), scale).map(|z| z.0),
+                Some(sc(body, scale)),
+                "isolated {scale}"
             );
         }
     }
@@ -4623,34 +4599,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    #[test]
-    fn a_single_tall_post_lights_its_text() {
-        // The only post in the walk, taller than the page, scrolled under the tabs.
-        let doc = web_rect(0, 80, 1600, 1000);
-        let tab = web_rect(400, 80, 700, 133);
-        let text = web_rect(470, 150, 990, 1100);
-        let raw = [
-            raw_part(doc, None, 50_030),
-            raw_part(web_rect(400, 80, 1000, 1000), Some(0), LAYOUT_GROUP),
-            raw_part(web_rect(400, 80, 1000, 133), Some(1), LAYOUT_GROUP),
-            raw_part(tab, Some(2), 50_019),
-            raw_part(web_rect(400, 110, 1000, 9000), Some(1), LAYOUT_GROUP),
-            raw_part(web_rect(400, 110, 1000, 1150), Some(4), 50_026),
-            raw_part(web_rect(470, 122, 570, 142), Some(5), 50_005),
-            raw_part(text, Some(5), LAYOUT_GROUP),
-        ];
-        for scale in SCALES {
-            // With no other post in view there is no list to call it an item of: its text
-            // lights, the post one wheel step up (as in 0.5.0).
-            let body = web_rect(470, 150, 990, 1000);
-            assert_eq!(
-                lit_at(doc, &raw, Point { x: 700, y: 600 }, scale).map(|(r, _)| r),
-                Some(sc(body, scale)),
-                "{scale}"
-            );
         }
     }
 
@@ -4703,59 +4651,6 @@ mod tests {
                     lit.map(|(_, control)| control),
                     Some(ITEM_GROUP),
                     "wrappers {wrappers} separator {sep} nudge {nudge} at {scale}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn an_ad_of_another_width_and_a_pixel_of_jitter_keep_the_post_whole() {
-        let doc = web_rect(0, 80, 1600, 1000);
-        let tall = web_rect(400, 100, 1000, 800);
-        let raw = [
-            raw_part(doc, None, 50_030),
-            raw_part(web_rect(400, -500, 1100, 3000), Some(0), LAYOUT_GROUP),
-            raw_part(tall, Some(1), 50_026),
-            raw_part(web_rect(470, 140, 990, 220), Some(2), LAYOUT_GROUP),
-            raw_part(web_rect(400, 800, 1090, 1000), Some(1), 50_026),
-            raw_part(web_rect(420, 820, 1070, 980), Some(4), LAYOUT_GROUP),
-            raw_part(web_rect(401, 1000, 1000, 1300), Some(1), 50_026),
-            raw_part(web_rect(470, 1020, 990, 1280), Some(6), LAYOUT_GROUP),
-        ];
-        for scale in SCALES {
-            assert_eq!(
-                lit_at(doc, &raw, Point { x: 700, y: 180 }, scale),
-                Some((sc(tall, scale), ITEM_GROUP)),
-                "{scale}"
-            );
-        }
-    }
-
-    #[test]
-    fn skipped_posts_are_no_neighbours_of_a_story() {
-        let doc = web_rect(0, 80, 1600, 1000);
-        let callout = web_rect(400, 300, 1000, 400);
-        // A skipped post, or a skipped wrapper holding an unskipped one, beside a story.
-        for nested in [false, true] {
-            let mut raw = vec![
-                raw_part(doc, None, 50_030),
-                raw_part(web_rect(400, 100, 1000, 700), Some(0), 50_026),
-                raw_part(callout, Some(1), LAYOUT_GROUP),
-                raw_part(web_rect(420, 320, 980, 380), Some(2), 50_020),
-            ];
-            let mut skipped = raw_part(web_rect(400, 700, 1000, 1300), Some(0), 50_026);
-            skipped.skip = true;
-            raw.push(skipped);
-            if nested {
-                let up = raw.len() - 1;
-                raw[up].control = LAYOUT_GROUP;
-                raw.push(raw_part(web_rect(400, 700, 1000, 1300), Some(up), 50_026));
-            }
-            for scale in SCALES {
-                assert_eq!(
-                    lit_at(doc, &raw, Point { x: 700, y: 350 }, scale),
-                    Some((sc(callout, scale), LAYOUT_GROUP)),
-                    "nested {nested} at {scale}"
                 );
             }
         }

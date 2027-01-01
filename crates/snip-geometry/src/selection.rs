@@ -1241,23 +1241,21 @@ mod tests {
     }
 
     #[test]
-    fn full_screen_selects_monitor_under_pointer() {
-        let mut s = Selection::new(Mode::Rectangle, two_monitors(), vec![], HANDLE);
-        s.on_pointer(Pointer::Move(p(4000, 10)));
-        assert_eq!(
-            s.set_mode(Mode::FullScreen),
-            Outcome::Selected(Region::Rect(r(3840, 0, 5760, 1080)))
-        );
-    }
-
-    #[test]
-    fn full_screen_without_a_known_pointer_waits_for_it() {
-        let mut s = Selection::new(Mode::FullScreen, two_monitors(), vec![], HANDLE);
-        assert!(s.region().is_none());
-        assert_eq!(
-            s.on_pointer(Pointer::Move(p(10, 10))),
-            Outcome::Selected(Region::Rect(r(0, 0, 3840, 2160)))
-        );
+    fn full_screen_selects_when_the_pointer_becomes_known() {
+        for (mode, at, expected) in [
+            (Mode::Rectangle, p(4000, 10), r(3840, 0, 5760, 1080)),
+            (Mode::FullScreen, p(10, 10), r(0, 0, 3840, 2160)),
+        ] {
+            let mut s = Selection::new(mode, two_monitors(), vec![], HANDLE);
+            assert!(s.region().is_none(), "{mode:?}");
+            let moved = s.on_pointer(Pointer::Move(at));
+            let out = if mode == Mode::FullScreen {
+                moved
+            } else {
+                s.set_mode(Mode::FullScreen)
+            };
+            assert_eq!(out, Outcome::Selected(Region::Rect(expected)), "{mode:?}");
+        }
     }
 
     #[test]
@@ -1506,17 +1504,55 @@ mod tests {
     }
 
     #[test]
-    fn a_quick_drag_without_a_move_replaces_the_selection() {
-        let mut s = with_selection();
-        s.on_pointer(Pointer::Down(p(1000, 800)));
-        assert_eq!(
-            s.on_pointer(Pointer::Up(p(1200, 900))),
-            Outcome::Selected(Region::Rect(r(1000, 800, 1201, 901)))
-        );
-        // Too short to select anything: the old one stays.
-        s.on_pointer(Pointer::Down(p(700, 500)));
-        assert_eq!(s.on_pointer(Pointer::Up(p(702, 600))), Outcome::None);
-        assert_eq!(selected_rect(&s), Some(r(1000, 800, 1201, 901)));
+    fn only_a_real_drag_replaces_or_clears_the_selection() {
+        let old = r(100, 100, 401, 301);
+        let new = r(1000, 800, 1201, 901);
+        let down = p(1000, 800);
+        let end = p(1200, 900);
+        for (row, moves, up, expected) in [
+            ("click", vec![], down, Some(old)),
+            (
+                "thin",
+                vec![p(1002, 802), p(1300, 801)],
+                p(1300, 801),
+                Some(old),
+            ),
+            ("quick", vec![], end, Some(new)),
+            ("shrunk", vec![end], p(1001, 801), None),
+        ] {
+            let mut s = with_selection();
+            let revision = s.revision();
+            assert_eq!(s.on_pointer(Pointer::Down(down)), Outcome::None, "{row}");
+            for m in moves {
+                let out = s.on_pointer(Pointer::Move(m));
+                if expected == Some(old) {
+                    assert_eq!(out, Outcome::None, "{row} {m:?}");
+                }
+            }
+            let out = s.on_pointer(Pointer::Up(up));
+            assert_eq!(selected_rect(&s), expected, "{row}");
+            if expected == Some(new) {
+                assert_eq!(out, Outcome::Selected(Region::Rect(new)), "{row}");
+                s.on_pointer(Pointer::Down(p(700, 500)));
+                assert_eq!(
+                    s.on_pointer(Pointer::Up(p(702, 600))),
+                    Outcome::None,
+                    "{row}"
+                );
+                assert_eq!(selected_rect(&s), Some(new), "{row}");
+            } else {
+                assert_eq!(out, Outcome::None, "{row}");
+                assert!(!s.follows_pointer(), "{row}");
+            }
+            if expected == Some(old) {
+                assert_eq!(s.revision(), revision, "{row}");
+                s.on_pointer(Pointer::Down(p(401, 200)));
+                s.on_pointer(Pointer::Up(p(451, 200)));
+                assert_eq!(selected_rect(&s), Some(r(100, 100, 451, 301)), "{row}");
+            } else if expected.is_none() {
+                assert!(s.region().is_none(), "{row}");
+            }
+        }
     }
 
     #[test]
@@ -1543,50 +1579,6 @@ mod tests {
             Outcome::Selected(Region::Rect(r(1000, 800, 1201, 901)))
         );
         assert_eq!(selected_rect(&s), Some(r(1000, 800, 1201, 901)));
-        assert!(!s.follows_pointer());
-    }
-
-    #[test]
-    fn a_click_or_tiny_drag_outside_the_selection_keeps_it() {
-        let cases: [(&str, &[Point], Point); 2] = [
-            ("click", &[], p(1000, 800)),
-            // Under the minimum both ways, and far on one axis only (thin drag).
-            (
-                "tiny and thin drag",
-                &[p(1002, 802), p(1300, 801)],
-                p(1300, 801),
-            ),
-        ];
-        for (row, moves, up) in cases {
-            let mut s = with_selection();
-            let revision = s.revision();
-            assert_eq!(
-                s.on_pointer(Pointer::Down(p(1000, 800))),
-                Outcome::None,
-                "{row}"
-            );
-            for &m in moves {
-                assert_eq!(s.on_pointer(Pointer::Move(m)), Outcome::None, "{row} {m:?}");
-            }
-            assert_eq!(s.on_pointer(Pointer::Up(up)), Outcome::None, "{row}");
-            assert_eq!(selected_rect(&s), Some(r(100, 100, 401, 301)), "{row}");
-            assert_eq!(s.revision(), revision, "{row}");
-            assert!(!s.follows_pointer(), "{row}");
-            // Still selected as before: its handles still resize it.
-            s.on_pointer(Pointer::Down(p(401, 200)));
-            s.on_pointer(Pointer::Up(p(451, 200)));
-            assert_eq!(selected_rect(&s), Some(r(100, 100, 451, 301)), "{row}");
-        }
-    }
-
-    #[test]
-    fn a_new_drag_that_shrinks_back_selects_nothing() {
-        let mut s = with_selection();
-        s.on_pointer(Pointer::Down(p(1000, 800)));
-        s.on_pointer(Pointer::Move(p(1200, 900)));
-        // Once it counted, the old selection is gone for good, as for a first selection.
-        assert_eq!(s.on_pointer(Pointer::Up(p(1001, 801))), Outcome::None);
-        assert!(s.region().is_none());
         assert!(!s.follows_pointer());
     }
 

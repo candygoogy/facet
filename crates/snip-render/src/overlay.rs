@@ -6352,33 +6352,30 @@ mod tests {
     }
 
     #[test]
-    fn a_new_end_far_from_the_line_is_one_stretch_from_its_last_segment() {
-        // A line along y = 100, 10 px a segment, then up to (95, 60).
-        let mut points: Vec<Point> = (0..10).map(|i| pt(i * 10, 100)).collect();
-        points.push(pt(95, 60));
-        // Only the new segment (9) reaches the part; the stretch takes segment 8 too,
-        // for the join: points 8 to 10, after 80 px of line.
-        let runs = drawing_runs(&points, rect(90, 55, 100, 70), 3.0);
-        assert_eq!(runs.len(), 1, "{runs:?}");
-        let (range, before) = &runs[0];
-        assert_eq!(range.clone(), 8..11);
-        assert!((before - 80.0).abs() < 1e-9, "{before}");
-    }
-
-    #[test]
-    fn a_line_coming_back_across_the_part_makes_two_stretches() {
-        // Out along y = 100, back along y = 160, then up across the start.
-        let mut points: Vec<Point> = (0..20).map(|i| pt(i * 10, 100)).collect();
-        points.extend((0..20).rev().map(|i| pt(i * 10, 160)));
-        points.push(pt(5, 40));
-        let runs = drawing_runs(&points, rect(0, 40, 12, 110), 3.0);
-        assert_eq!(runs.len(), 2, "{runs:?}");
-        assert_eq!(runs[0].0.start, 0);
-        assert_eq!(runs[0].1, 0.0);
-        assert_eq!(runs[1].0.end, points.len());
-        // Nothing far from the part, and fewer than 2 points paint nothing.
-        assert!(drawing_runs(&points, rect(500, 500, 510, 510), 3.0).is_empty());
-        assert!(drawing_runs(&points[..1], rect(0, 0, 1000, 1000), 3.0).is_empty());
+    fn partial_line_repaint_keeps_joins_and_dash_offsets() {
+        let mut line: Vec<_> = (0..20).map(|i| pt(i * 10, 100)).collect();
+        let mut end = line[..10].to_vec();
+        end.push(pt(95, 60));
+        line.extend((0..20).rev().map(|i| pt(i * 10, 160)));
+        line.push(pt(5, 40));
+        for (case, points, area, expected) in [
+            (
+                "new end",
+                &end[..],
+                rect(90, 55, 100, 70),
+                vec![(8..11, 80.0)],
+            ),
+            (
+                "return",
+                &line,
+                rect(0, 40, 12, 110),
+                vec![(0..4, 0.0), (38..41, 430.0)],
+            ),
+            ("distant", &line, rect(500, 500, 510, 510), vec![]),
+            ("point", &line[..1], rect(0, 0, 1000, 1000), vec![]),
+        ] {
+            assert_eq!(drawing_runs(points, area, 3.0), expected, "{case}");
+        }
     }
 
     fn any_rect() -> impl Strategy<Value = Rect> {

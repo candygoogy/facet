@@ -1264,39 +1264,46 @@ mod tests {
     }
 
     #[test]
-    fn pen_drag_adds_one_stroke_on_up() {
-        let (mut t, mut d) = setup(Tool::Pen);
-        t.on_input(&mut d, Input::Down(p(0.0, 0.0)), NO);
-        for i in 1..=9 {
+    fn pen_and_highlighter_commit_one_stroke_only_on_release() {
+        for (tool, from, to, moves, width, highlighter) in [
+            (Tool::Pen, p(0., 0.), p(20., 0.), 9, 4., false),
+            (Tool::Highlighter, p(0., 0.), p(30., 0.), 0, 16., true),
+            (Tool::Pen, p(5., 5.), p(5., 5.), 0, 4., false),
+        ] {
+            let (mut t, mut d) = setup(tool);
+            t.on_input(&mut d, Input::Down(from), NO);
+            for i in 1..=moves {
+                assert_eq!(
+                    t.on_input(&mut d, Input::Move(p(i as f32 * 2., 0.)), NO),
+                    Effect::Redraw,
+                    "{tool:?} move {i}"
+                );
+            }
+            assert!(t.in_progress().is_some(), "{tool:?} to {to:?}");
+            assert_eq!(d.objects().count(), 0, "{tool:?} to {to:?}");
             assert_eq!(
-                t.on_input(&mut d, Input::Move(p(i as f32 * 2.0, 0.0)), NO),
-                Effect::Redraw
+                t.on_input(&mut d, Input::Up(to), NO),
+                Effect::Changed,
+                "{tool:?} to {to:?}"
             );
+            assert_eq!(d.objects().count(), 1, "{tool:?} to {to:?}");
+            let s = stroke(&d);
+            assert_eq!(s.points.len(), moves + 2, "{tool:?} to {to:?}");
+            assert_eq!(
+                (s.points[0], s.points[moves + 1]),
+                (from, to),
+                "{tool:?} to {to:?}"
+            );
+            assert_eq!(
+                (s.width, s.highlighter),
+                (width, highlighter),
+                "{tool:?} to {to:?}"
+            );
+            if !highlighter {
+                assert_eq!(s.color, default_style().pen.0, "pen to {to:?}");
+            }
+            assert!(t.in_progress().is_none(), "{tool:?} to {to:?}");
         }
-        assert!(t.in_progress().is_some());
-        assert_eq!(d.objects().count(), 0);
-        assert_eq!(
-            t.on_input(&mut d, Input::Up(p(20.0, 0.0)), NO),
-            Effect::Changed
-        );
-        assert_eq!(d.objects().count(), 1);
-        let s = stroke(&d);
-        assert_eq!(s.points.len(), 11);
-        assert_eq!(
-            (s.color, s.width, s.highlighter),
-            (default_style().pen.0, 4.0, false)
-        );
-        assert!(t.in_progress().is_none());
-    }
-
-    #[test]
-    fn highlighter_strokes_are_marked() {
-        let (mut t, mut d) = setup(Tool::Highlighter);
-        t.on_input(&mut d, Input::Down(p(0.0, 0.0)), NO);
-        t.on_input(&mut d, Input::Up(p(30.0, 0.0)), NO);
-        let s = stroke(&d);
-        assert!(s.highlighter);
-        assert_eq!(s.width, 16.0);
     }
 
     #[test]
@@ -1316,14 +1323,6 @@ mod tests {
         t.on_input(&mut d, Input::Up(p(50.0, 1.0)), SHIFT);
         assert_eq!(&stroke(&d).points[..], &[p(0.0, 0.0), p(50.0, 1.0)]);
         assert_eq!(replacements, 0);
-    }
-
-    #[test]
-    fn click_makes_a_dot() {
-        let (mut t, mut d) = setup(Tool::Pen);
-        t.on_input(&mut d, Input::Down(p(5.0, 5.0)), NO);
-        t.on_input(&mut d, Input::Up(p(5.0, 5.0)), NO);
-        assert_eq!(&stroke(&d).points[..], &[p(5.0, 5.0), p(5.0, 5.0)]);
     }
 
     #[test]
