@@ -1249,62 +1249,35 @@ impl VrrPacer {
         // Require the measured refresh span to cover at least half of VRR_ACTIVE_RECHECK
         // so a brief burst of nominal refreshes followed by a long VRR stall cannot clear VRR.
         let min_span_ticks = (qpc_freq as f64 * (VRR_ACTIVE_RECHECK.as_secs_f64() * 0.5)) as u64;
-        if let Some(now_comp) = comp {
+        let measured = if let Some(now_comp) = comp {
             self.active_swap_snap = None;
-            if now_comp.vblank_duration > 0
-                && (now_comp.vblank_duration as f64) > nominal_ticks * VRR_PERIOD_FACTOR
-            {
-                self.active_snap = Some(now_comp);
-                self.active_fixed_streak = 0;
-                return;
-            }
-            let Some(prev) = self.active_snap.replace(now_comp) else {
-                self.active_fixed_streak = 0;
-                return;
-            };
-            let span_ok = now_comp
-                .presented_time
-                .checked_sub(prev.presented_time)
-                .is_some_and(|dt| dt >= min_span_ticks);
-            let is_fixed = span_ok
-                && measured_ticks_from_comp(prev, now_comp, MIN_IDLE_REFRESHES, u32::MAX / 2)
-                    .is_some_and(|measured| measured <= nominal_ticks * FIXED_PERIOD_FACTOR);
-            if is_fixed {
-                self.active_fixed_streak = self.active_fixed_streak.saturating_add(1);
-                if self.active_fixed_streak >= ACTIVE_FIXED_STREAK {
-                    self.clear_vrr();
-                }
-            } else {
-                self.active_fixed_streak = 0;
-            }
+            let long_vblank = now_comp.vblank_duration > 0
+                && (now_comp.vblank_duration as f64) > nominal_ticks * VRR_PERIOD_FACTOR;
+            self.active_snap
+                .replace(now_comp)
+                .filter(|_| !long_vblank)
+                .and_then(|prev| {
+                    measured_comp_interval(prev, now_comp, MIN_IDLE_REFRESHES, u32::MAX / 2)
+                })
+        } else {
+            // Per-target compositor statistics unavailable for this window's monitor: fall back to
+            // window-specific swap-chain frame statistics rather than sampling another display.
+            self.active_snap = None;
+            std::mem::replace(&mut self.active_swap_snap, sample)
+                .zip(sample)
+                .and_then(|(prev, now_swap)| {
+                    measured_swap_interval(prev, now_swap, MIN_IDLE_REFRESHES, u32::MAX / 2)
+                })
+        };
+        if !measured.is_some_and(|(ticks, span)| {
+            span >= min_span_ticks && ticks <= nominal_ticks * FIXED_PERIOD_FACTOR
+        }) {
+            self.active_fixed_streak = 0;
             return;
         }
-        // Per-target compositor statistics unavailable for this window's monitor: fall back to
-        // window-specific swap-chain frame statistics rather than sampling another display.
-        self.active_snap = None;
-        let Some(now_swap) = sample else {
-            self.active_swap_snap = None;
-            self.active_fixed_streak = 0;
-            return;
-        };
-        let Some(prev) = self.active_swap_snap.replace(now_swap) else {
-            self.active_fixed_streak = 0;
-            return;
-        };
-        let span_ok = now_swap
-            .sync_qpc
-            .checked_sub(prev.sync_qpc)
-            .is_some_and(|dt| dt >= min_span_ticks as i64);
-        let is_fixed = span_ok
-            && measured_ticks_from_swap_range(prev, now_swap, MIN_IDLE_REFRESHES, u32::MAX / 2)
-                .is_some_and(|measured| measured <= nominal_ticks * FIXED_PERIOD_FACTOR);
-        if is_fixed {
-            self.active_fixed_streak = self.active_fixed_streak.saturating_add(1);
-            if self.active_fixed_streak >= ACTIVE_FIXED_STREAK {
-                self.clear_vrr();
-            }
-        } else {
-            self.active_fixed_streak = 0;
+        self.active_fixed_streak = self.active_fixed_streak.saturating_add(1);
+        if self.active_fixed_streak >= ACTIVE_FIXED_STREAK {
+            self.clear_vrr();
         }
     }
 
@@ -1491,19 +1464,8 @@ fn measured_swap_interval(
     if dr < min_refreshes || dr > max_refreshes || now.sync_qpc <= prev.sync_qpc {
         return None;
     }
-    let dt = (now.sync_qpc - prev.sync_qpc) as u64;
+    let dt = now.sync_qpc.checked_sub(prev.sync_qpc)? as u64;
     Some((dt as f64 / f64::from(dr), dt))
-}
-
-/// Measured QPC ticks per display refresh from two swap-chain statistics samples within
-/// `[min_refreshes, max_refreshes]`.
-fn measured_ticks_from_swap_range(
-    prev: SwapSample,
-    now: SwapSample,
-    min_refreshes: u32,
-    max_refreshes: u32,
-) -> Option<f64> {
-    measured_swap_interval(prev, now, min_refreshes, max_refreshes).map(|(ticks, _)| ticks)
 }
 
 /// Measured `(ticks_per_refresh, total_qpc_ticks)` from two compositor target statistics snapshots.
