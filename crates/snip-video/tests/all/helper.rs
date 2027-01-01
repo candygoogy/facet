@@ -331,7 +331,7 @@ fn rect_of(h: HWND) -> RECT {
 }
 
 #[test]
-#[ignore = "desktop: records the test pattern with pattern.exe. When the user is away, run `cargo nextest run -p snip-video --test all --run-ignored only --no-capture helper`"]
+#[ignore = "desktop: records the test pattern with pattern.exe. When the user is away, run `cargo test -p snip-video --test all helper::records_a_zone_with_countdown_border_and_bar_none_of_them_in_the_video -- --ignored --exact`"]
 fn records_a_zone_with_countdown_border_and_bar_none_of_them_in_the_video() {
     let (_back, _front, hwnd) = patterns();
     let folder = Folder::new("zone");
@@ -384,7 +384,7 @@ fn records_a_zone_with_countdown_border_and_bar_none_of_them_in_the_video() {
 }
 
 #[test]
-#[ignore = "desktop: records the test pattern with pattern.exe. When the user is away, run `cargo nextest run -p snip-video --test all --run-ignored only --no-capture helper`"]
+#[ignore = "desktop: records the test pattern with pattern.exe. When the user is away, run `cargo test -p snip-video --test all helper::border_and_bar_follow_the_recorded_window_and_hide_while_it_is_minimised -- --ignored --exact`"]
 fn border_and_bar_follow_the_recorded_window_and_hide_while_it_is_minimised() {
     let (_back, _front, hwnd) = patterns();
     let folder = Folder::new("window");
@@ -457,7 +457,7 @@ fn border_and_bar_follow_the_recorded_window_and_hide_while_it_is_minimised() {
 /// pattern. (The counter can't be read in a window capture: the caption sits where the
 /// marks are looked for, so every frame reads 0xFFFFF; the clip's content is not judged.)
 #[test]
-#[ignore = "desktop: records the test pattern with pattern.exe. When the user is away, run `cargo nextest run -p snip-video --test all --run-ignored only --no-capture helper`"]
+#[ignore = "desktop: records the test pattern with pattern.exe. When the user is away, run `cargo test -p snip-video --test all helper::a_window_moved_during_the_recording_keeps_its_video_border_and_bar -- --ignored --exact`"]
 fn a_window_moved_during_the_recording_keeps_its_video_border_and_bar() {
     let (_back, _front, hwnd) = patterns();
     let folder = Folder::new("window-moved");

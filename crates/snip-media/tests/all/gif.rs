@@ -187,7 +187,7 @@ fn total(delays: &[u16]) -> u32 {
 }
 
 #[test]
-#[ignore = "media: decodes video and encodes GIFs. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture gif`"]
+#[ignore = "media: decodes video and encodes GIFs. Run `cargo test -p snip-media --test all gif::ten_seconds_high_at_640 -- --ignored --exact`"]
 fn ten_seconds_high_at_640() {
     let clip = make_clip("high", FULL_HD, 10, Pattern::Stripes);
     let (_out, g) = export(&clip, None, opts(GifQuality::High, 640));
@@ -224,7 +224,7 @@ fn assert_stripes(g: &Gif, offset: u32) {
 }
 
 #[test]
-#[ignore = "media: decodes video and encodes GIFs. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture gif`"]
+#[ignore = "media: decodes video and encodes GIFs. Run `cargo test -p snip-media --test all gif::ten_seconds_low -- --ignored --exact`"]
 fn ten_seconds_low() {
     let clip = make_clip("low", FULL_HD, 10, Pattern::Gradient);
     let (_out, g) = export(&clip, None, opts(GifQuality::Low, 640));
@@ -234,7 +234,7 @@ fn ten_seconds_low() {
 }
 
 #[test]
-#[ignore = "media: decodes video and encodes GIFs. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture gif`"]
+#[ignore = "media: decodes video and encodes GIFs. Run `cargo test -p snip-media --test all gif::long_clip_stops_at_thirty_seconds -- --ignored --exact`"]
 fn long_clip_stops_at_thirty_seconds() {
     let clip = make_clip("long", FULL_HD, 40, Pattern::Gradient);
     let (_out, g) = export(&clip, None, opts(GifQuality::High, 480));
@@ -243,7 +243,7 @@ fn long_clip_stops_at_thirty_seconds() {
 }
 
 #[test]
-#[ignore = "media: decodes video and encodes GIFs. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture gif`"]
+#[ignore = "media: decodes video and encodes GIFs. Run `cargo test -p snip-media --test all gif::small_clip_is_not_enlarged -- --ignored --exact`"]
 fn small_clip_is_not_enlarged() {
     let clip = make_clip("small", Size { w: 300, h: 200 }, 2, Pattern::Gradient);
     let (_out, g) = export(&clip, None, opts(GifQuality::High, 640));
@@ -252,7 +252,7 @@ fn small_clip_is_not_enlarged() {
 }
 
 #[test]
-#[ignore = "media: decodes video and encodes GIFs. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture gif`"]
+#[ignore = "media: decodes video and encodes GIFs. Run `cargo test -p snip-media --test all gif::range_limits_the_frames -- --ignored --exact`"]
 fn range_limits_the_frames() {
     let clip = make_clip("range", FULL_HD, 10, Pattern::Stripes);
     let range = TrimRange {
@@ -267,7 +267,7 @@ fn range_limits_the_frames() {
 }
 
 #[test]
-#[ignore = "media: decodes video and encodes GIFs. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture gif`"]
+#[ignore = "media: decodes video and encodes GIFs. Run `cargo test -p snip-media --test all gif::left_out_frames_repeat_the_picture -- --ignored --exact`"]
 fn left_out_frames_repeat_the_picture() {
     // Six pictures a second. Even the last must show for four GIF frames at 24.
     let clip = make_clip_every("still", FULL_HD, 10, Pattern::Stripes, 10);
@@ -279,7 +279,7 @@ fn left_out_frames_repeat_the_picture() {
 }
 
 #[test]
-#[ignore = "media: decodes video and encodes GIFs. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture gif`"]
+#[ignore = "media: decodes video and encodes GIFs. Run `cargo test -p snip-media --test all gif::estimate_is_near_the_result -- --ignored --exact`"]
 fn estimate_is_near_the_result() {
     let clip = make_clip("estimate", FULL_HD, 10, Pattern::Gradient);
     let o = opts(GifQuality::High, 640);
@@ -311,7 +311,7 @@ fn estimate_is_near_the_result() {
 /// frames far apart) it stays near the GIF made, and a second one, on the device kept from
 /// the first, is the same.
 #[test]
-#[ignore = "media: decodes video and encodes GIFs. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture gif`"]
+#[ignore = "media: decodes video and encodes GIFs. Run `cargo test -p snip-media --test all gif::estimate_of_a_clip_with_left_out_frames_is_near_the_result -- --ignored --exact`"]
 fn estimate_of_a_clip_with_left_out_frames_is_near_the_result() {
     let clip = make_clip_every("estimate-still", FULL_HD, 10, Pattern::Stripes, 10);
     let range = None;
@@ -348,7 +348,7 @@ fn a_cancelled_estimate_does_not_try_to_open_a_missing_clip() {
 }
 
 #[test]
-#[ignore = "media: decodes video and encodes GIFs. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture gif`"]
+#[ignore = "media: decodes video and encodes GIFs. Run `cargo test -p snip-media --test all gif::cancel_leaves_no_file -- --ignored --exact`"]
 fn cancel_leaves_no_file() {
     let clip = make_clip("cancel", FULL_HD, 10, Pattern::Gradient);
     let out = Clip::with_extension("gif-cancel", "gif");
@@ -379,7 +379,7 @@ fn cancel_leaves_no_file() {
 /// Provisional unless run from an ordinary terminal (a lower-priority process on fewer
 /// cores gives slower numbers).
 #[test]
-#[ignore = "media: times a 30 s 4K GIF export. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture gif`"]
+#[ignore = "media: times a 30 s 4K GIF export. Run `cargo test -p snip-media --test all gif::thirty_seconds_high_at_640_exports_in_under_20_seconds -- --ignored --exact`"]
 fn thirty_seconds_high_at_640_exports_in_under_20_seconds() {
     let clip = make_clip("timing", Size { w: 3840, h: 2160 }, 30, Pattern::Gradient);
     let out = Clip::with_extension("gif-timing", "gif");
@@ -393,7 +393,7 @@ fn thirty_seconds_high_at_640_exports_in_under_20_seconds() {
 }
 
 #[test]
-#[ignore = "media: needs the GPU's video engine. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture gif`"]
+#[ignore = "media: needs the GPU's video engine. Run `cargo test -p snip-media --test all gif::strip_thumbnails_decodes_opaque_frames_and_respects_cancel -- --ignored --exact`"]
 fn strip_thumbnails_decodes_opaque_frames_and_respects_cancel() {
     let clip = make_clip("strip", Size { w: 640, h: 360 }, 2, Pattern::Stripes);
     let frames = [0, 30, 60, 90, 90, 119];

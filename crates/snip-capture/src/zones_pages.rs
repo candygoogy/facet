@@ -217,7 +217,7 @@ fn write_levels(out: &mut String, tree: &ZoneTree, p: Point, scale: u32, first: 
 /// Set `SNIP_ZONE_FIRST_LIGHT=1` for settled first picks. The 5 DIP move
 /// follows each pick, including a list chosen between rows.
 #[test]
-#[ignore = "measure: times the readers on .tree files in target/zone-pages. Run `SNIP_ZONE_PAGES=../../target/zone-pages cargo test -p snip-capture --lib zone_pages -- --ignored --nocapture --skip zone_pages_reach_what_is_painted`"]
+#[ignore = "measure: times the readers on .tree files in target/zone-pages. Run `SNIP_ZONE_PAGES=../../target/zone-pages cargo test -p snip-capture --lib zones::scorecard::pages::zone_pages -- --ignored --exact --nocapture`"]
 fn zone_pages() {
     let Some(dir) = std::env::var_os("SNIP_ZONE_PAGES") else {
         return;
@@ -540,7 +540,7 @@ fn painted_but_lost(
 /// follows it, and where its `*.hit` is there, the controls Chromium paints that no point
 /// reaches; into `lost.txt` there.
 #[test]
-#[ignore = "measure: checks reachability on .tree files in target/zone-pages. Run `SNIP_ZONE_PAGES=../../target/zone-pages cargo test -p snip-capture --lib zone_pages_reach_what_is_painted -- --ignored --nocapture`"]
+#[ignore = "measure: checks reachability on .tree files in target/zone-pages. Run `SNIP_ZONE_PAGES=../../target/zone-pages cargo test -p snip-capture --lib zones::scorecard::pages::zone_pages_reach_what_is_painted -- --ignored --exact --nocapture`"]
 fn zone_pages_reach_what_is_painted() {
     let Some(dir) = std::env::var_os("SNIP_ZONE_PAGES") else {
         return;

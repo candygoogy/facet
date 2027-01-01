@@ -295,7 +295,7 @@ fn show(cx: &mut VisualTestContext, main: &Entity<MainWindow>, view: View) {
 }
 
 #[test]
-#[ignore = "measure: times headless UI frames. Run `cargo nextest run -p snip-ui --release --test all --run-ignored only --no-capture frames`"]
+#[ignore = "measure: times headless UI frames. Run `cargo test -p snip-ui --release --test all frames::frame_times -- --ignored --exact --nocapture`"]
 fn frame_times() {
     let mut hover = Vec::new();
     let mut scroll = Vec::new();
@@ -366,7 +366,7 @@ fn frame_times() {
 /// The first turn to Settings in a window (Settings made then, unless made ahead), from
 /// the gear's `show` to the end of the turn's first frame, against the second turn's.
 #[test]
-#[ignore = "measure: times headless UI frames. Run `cargo nextest run -p snip-ui --release --test all --run-ignored only --no-capture frames`"]
+#[ignore = "measure: times headless UI frames. Run `cargo test -p snip-ui --release --test all frames::first_turn -- --ignored --exact --nocapture`"]
 fn first_turn() {
     let mut first = Vec::new();
     let mut second = Vec::new();
@@ -399,7 +399,7 @@ fn first_turn() {
 /// present are not included). The first open in each app pays for its text caches; the
 /// figures are over all opens.
 #[test]
-#[ignore = "measure: times headless UI frames. Run `cargo nextest run -p snip-ui --release --test all --run-ignored only --no-capture frames`"]
+#[ignore = "measure: times headless UI frames. Run `cargo test -p snip-ui --release --test all frames::open_times -- --ignored --exact --nocapture`"]
 fn open_times() {
     let opens = [
         ("home", Open::Home),
@@ -438,7 +438,7 @@ fn idle_frames(cx: &mut VisualTestContext, n: usize) -> usize {
 /// opening and closing, and first run's entrance: each frame's time, and how many frames are
 /// asked for during a second at rest after each has settled (none expected).
 #[test]
-#[ignore = "measure: times headless UI frames. Run `cargo nextest run -p snip-ui --release --test all --run-ignored only --no-capture frames`"]
+#[ignore = "measure: times headless UI frames. Run `cargo test -p snip-ui --release --test all frames::page_menu_and_first_run_frames -- --ignored --exact --nocapture`"]
 fn page_menu_and_first_run_frames() {
     let pages = [
         Page::General,
