@@ -1763,6 +1763,8 @@ describe('site', {concurrency: false}, () => {
           }
           const meta = JSON.parse(html.match(/<script type="application\/ld\+json">([^<]+)<\/script>/)[1]);
           assert.equal(meta.url, canonical);
+          const {author} = name === 'index.html' ? meta : meta.about;
+          assert.deepEqual([author.name, author['@id']], ['candygoogy', 'https://candygoogy.dev/#candygoogy']);
           assert.equal(new URL(meta.image).origin, new URL(origin).origin);
           assert.ok(statSync(join(root, new URL(meta.image).pathname)).size > 0);
           assert.ok(html.includes('="og:image" content="' + meta.image + '"'));
