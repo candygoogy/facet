@@ -86,8 +86,8 @@ use std::time::{Duration, Instant};
 use snip_e2e::dda::Duplication;
 use snip_e2e::sys::{self, Qpc};
 use snip_e2e::{
-    PATTERN_FOCUS_CLASS, PATTERN_READY_TITLE, is_provisional, is_screenshot_name, median_p95,
-    pattern_pixel, pattern_position,
+    PATTERN_FOCUS_CLASS, PATTERN_READY_TITLE, is_pattern, is_provisional, is_screenshot_name,
+    median_p95, pattern_pixel, pattern_position,
 };
 use snip_geometry::{Bitmap, Layout, Rect, dip_to_px};
 
@@ -2599,7 +2599,7 @@ fn bench(args: &Args) -> Result<bool, String> {
         }
         if left > 0 {
             notes.push(format!(
-                "{left} other new files are in the Screenshots folder: delete them by hand"
+                "{left} other new files in the Screenshots folder were left alone"
             ));
         }
     }
@@ -3195,8 +3195,8 @@ fn clean_screenshots(dir: &Path) {
     }
 }
 
-/// Deletes the screenshot files that appeared in `folder` since `before`: Snipping Tool's
-/// saved captures of the pattern. Returns how many were deleted, and how many other new
+/// Deletes the captures of the pattern that appeared in `folder` since `before`, saved by
+/// Snipping Tool. Returns how many were deleted, and how many other new
 /// files were left alone.
 fn delete_new_screenshots(folder: &Path, before: &[PathBuf]) -> (usize, usize) {
     let (mut deleted, mut left) = (0, 0);
@@ -3204,10 +3204,10 @@ fn delete_new_screenshots(folder: &Path, before: &[PathBuf]) -> (usize, usize) {
         .into_iter()
         .filter(|f| !before.contains(f))
     {
-        let named = f
-            .file_name()
-            .is_some_and(|n| is_screenshot_name(&n.to_string_lossy()));
-        if named && std::fs::remove_file(&f).is_ok() {
+        let name = f.file_name().unwrap_or_default().to_string_lossy();
+        // Somebody else's screenshot has such a name too.
+        let ours = is_screenshot_name(&name) && decode_png(&f).is_ok_and(|b| is_pattern(&b));
+        if ours && std::fs::remove_file(&f).is_ok() {
             deleted += 1;
         } else {
             left += 1;

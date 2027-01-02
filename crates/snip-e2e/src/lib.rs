@@ -60,6 +60,15 @@ pub fn pattern_position(bgra: [u8; 4]) -> (u32, u32) {
     (((r >> 4) << 8) | b, ((r & 15) << 8) | g)
 }
 
+/// Whether `b` is a piece of the pattern, every pixel of it.
+pub fn is_pattern(b: &snip_geometry::Bitmap) -> bool {
+    let Some((left, top)) = b.pixel(0, 0).map(pattern_position) else {
+        return false;
+    };
+    (0..b.size.h)
+        .all(|y| (0..b.size.w).all(|x| b.pixel(x, y) == Some(pattern_pixel(left + x, top + y))))
+}
+
 /// Whether `name` is a screenshot file name as Snipping Tool gives it:
 /// `Screenshot YYYY-MM-DD HHMMSS.png`, optionally with ` (n)` before the extension.
 pub fn is_screenshot_name(name: &str) -> bool {
