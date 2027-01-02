@@ -24,7 +24,6 @@
 //! run the end-to-end cases, the benchmark, the smoothness measurement and the recording
 //! test (`e2e.rs`, `bench.rs`, `smooth.rs`, `rec_test.rs`). All four take over the screen:
 //! run them only when nobody uses the PC.
-//! `cargo xtask soak` (`soak.rs`) runs the soak test; `--active` takes over the screen too.
 //! `cargo xtask regsnap <file>` and `regdiff <before> <after>` snapshot and compare the
 //! registry values snip can touch (`regsnap.rs`).
 //! `cargo xtask smooth --help` and `cargo xtask rec-test --help` describe what they run and
@@ -42,7 +41,6 @@ mod e2e;
 mod hidden;
 mod rec_test;
 mod smooth;
-mod soak;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -53,8 +51,6 @@ use xtask::{bench_diff, boundaries, licences, paths, regsnap, shipped, sizes, us
 
 const USAGE: &str = "usage: cargo xtask check | quick | licences | boundaries | paths | sizes [--update] | shipped | check-payload <folder> | bench-diff <base> <new> [--fail-pct <N>] | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--only <groups>] [--dir <folder>] [--build-only] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N] [--prefix-lead-ms N] [--grant-foreground] [--scenario picker|pin] [--region full]
                      [--out <file>] [--dir <folder>] | uselog [--since <date>] [--log <path>] | hidden [nextest args] | smooth [--only <name,...>] [--no-recorder] \n                     [--unfocused] [--out <file>] [--dir <folder>] [--help] \n                     | rec-test [--seconds N] [--countdown-runs N] [--out <file>] [--dir <folder>] [--help]
-                     | soak --active|--passive --hours N [--interval-minutes M] 
-                     [--with-recording] [--with-ui] [--with-editor] [--out <file>] [--help] 
                      | demo [--only <take,...>] [--wide] [--out <folder>] [--dir <folder>] [--help]";
 
 fn main() -> ExitCode {
@@ -98,9 +94,6 @@ fn main() -> ExitCode {
         ["rec-test", rest @ ..] => report(
             workspace_root()
                 .and_then(|root| rec_test::COMMAND.run(&cargo(), &root, &to_strings(rest))),
-        ),
-        ["soak", rest @ ..] => report(
-            workspace_root().and_then(|root| soak::COMMAND.run(&cargo(), &root, &to_strings(rest))),
         ),
         ["hidden", rest @ ..] => report(
             workspace_root().and_then(|root| hidden::hidden(&cargo(), &root, &to_strings(rest))),

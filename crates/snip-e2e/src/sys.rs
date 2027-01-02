@@ -37,11 +37,10 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetCurrentThreadId,
-    GetGuiResources, GetPriorityClass, GetProcessAffinityMask, GetProcessHandleCount,
-    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ, QueryFullProcessImageNameW,
-    TerminateProcess, WaitForSingleObject,
+    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, GetPriorityClass,
+    GetProcessAffinityMask, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ,
+    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::System::Time::FileTimeToSystemTime;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -64,8 +63,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_GETTEXT, WM_NULL, WM_SETTEXT, WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR, w};
-
-use crate::soak::Sample;
 
 /// The QueryPerformanceCounter clock, which DXGI frame times also use.
 #[derive(Debug, Clone, Copy)]
@@ -1110,8 +1107,7 @@ pub fn peak_private(pid: u32) -> Option<(u64, u64)> {
     ok.then_some((mem.PagefileUsage as u64, mem.PeakPagefileUsage as u64))
 }
 
-/// A handle to process `pid` that [`figures_of`], `GetProcessHandleCount` and
-/// `GetGuiResources` accept; the caller closes it.
+/// The caller closes the process handle after reading its figures.
 fn open_for_figures(pid: u32) -> Option<HANDLE> {
     // SAFETY: plain call; the caller closes the handle.
     unsafe {
@@ -1144,36 +1140,6 @@ fn figures_of(h: HANDLE) -> Option<(u64, u64)> {
     };
     let t = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
     ok.then(|| (mem.PrivateUsage as u64, t(k) + t(u)))
-}
-
-/// The soak's snapshot of process `pid` stamped `minute`: private bytes,
-/// open handles, USER and GDI objects, threads and CPU time. `None` when the process cannot
-/// be opened or read. `GetGuiResources` gives 0 both for a process without a user
-/// interface and when it fails, so the object counts cannot tell those apart.
-pub fn sample_process(pid: u32, minute: u32) -> Option<Sample> {
-    let h = open_for_figures(pid)?;
-    let figures = figures_of(h);
-    let mut handles = 0u32;
-    // SAFETY: `h` has PROCESS_QUERY_LIMITED_INFORMATION; `handles` is a live local.
-    let counted = unsafe { GetProcessHandleCount(h, &mut handles) }.is_ok();
-    // SAFETY: `h` refers to a process with PROCESS_QUERY_LIMITED_INFORMATION.
-    let user_objects = unsafe { GetGuiResources(h, GR_USEROBJECTS) };
-    // SAFETY: as above.
-    let gdi_objects = unsafe { GetGuiResources(h, GR_GDIOBJECTS) };
-    // SAFETY: `h` came from OpenProcess and is not used afterwards.
-    let _ = unsafe { CloseHandle(h) };
-    let (private_bytes, cpu_100ns) = figures?;
-    let threads = first_process(|e| e.th32ProcessID == pid)?.cntThreads;
-    counted.then_some(Sample {
-        minute,
-        private_bytes,
-        handles,
-        user_objects,
-        gdi_objects,
-        threads,
-        cpu_ms: cpu_100ns / 10_000,
-        cycle: false,
-    })
 }
 
 /// A running Core holds the hotkeys and single instance, so the harness must stop.

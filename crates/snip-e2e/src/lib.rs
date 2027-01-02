@@ -13,12 +13,11 @@ pub mod rec_check;
 pub mod rec_guard;
 pub mod recorder;
 pub mod smooth;
-pub mod soak;
 pub mod sys;
 pub mod text_patch;
 pub mod video_pattern;
 
-/// The `[general]` header every demo, smooth, e2e, bench and soak run starts its
+/// The `[general]` header every demo, smooth, e2e and bench run starts its
 /// `settings.toml` with: never added to Windows start-up, and `online = "off"` so the
 /// first-open question stays out of recordings, pictures and measurements and no run can
 /// start the updater.

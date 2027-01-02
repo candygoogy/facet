@@ -47,18 +47,13 @@ impl Harness {
     pub(super) fn parse(&self, args: &[String]) -> Result<Options, String> {
         let usage = self.usage;
         let mut o = Options::default();
-        let (mut active, mut passive, mut hours) = (false, false, false);
         let mut it = args.iter();
         while let Some(flag) = it.next() {
             match flag.as_str() {
                 "--help" | "-h" => o.help = true,
                 s if self.switches.contains(&s) => match s {
                     "--debug" => o.debug = true,
-                    _ => {
-                        active |= s == "--active";
-                        passive |= s == "--passive";
-                        o.harness.push(flag.clone());
-                    }
+                    _ => o.harness.push(flag.clone()),
                 },
                 s if matches!(s, "--dir" | "--out") || self.values.contains(&s) => {
                     let value = it
@@ -68,16 +63,6 @@ impl Harness {
                         "--dir" => {
                             o.dir = Some(value.clone());
                             continue;
-                        }
-                        "--hours" => {
-                            value
-                                .parse::<f64>()
-                                .ok()
-                                .filter(|h| h.is_finite() && *h > 0.0)
-                                .ok_or_else(|| {
-                                    format!("--hours takes a number above 0\n\n{usage}")
-                                })?;
-                            hours = true;
                         }
                         "--seconds" | "--countdown-runs" => {
                             value
@@ -94,11 +79,6 @@ impl Harness {
                 }
                 _ => return Err(format!("unknown argument {flag}\n\n{usage}")),
             }
-        }
-        if self.command == "soak" && !o.help && (active == passive || !hours) {
-            return Err(format!(
-                "give one of --active and --passive, and --hours\n\n{usage}"
-            ));
         }
         Ok(o)
     }

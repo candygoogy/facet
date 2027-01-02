@@ -117,7 +117,7 @@ fails if a variable's name is found in the programs built that way. Read a new o
 | `SNIP_NO_SYSTEM_CHANGES=1` | `facet` logs the Windows-setting changes it would make instead of making them |
 | `SNIP_TEST_REGISTRY` | `<tag>`: redirects `HKCU` journal reads and writes under `HKCU\Software\snip-test\<tag>` in test runs so the user's real registry stays untouched |
 | `SNIP_BLESS=1` | Picture tests write their reference picture instead of comparing; a failed picture test writes the actual picture to `target/picture-failures/` |
-| `SNIP_RESULTS_DIR` | Where `cargo xtask bench`, `smooth`, `rec-test` and `soak` write their reports without `--out` (default `target\results`) |
+| `SNIP_RESULTS_DIR` | Where `cargo xtask bench`, `smooth` and `rec-test` write their reports without `--out` (default `target\results`) |
 | `SNIP_DEMO_SHOW_CHROME=1` | For demos only: Facet leaves its own windows (overlay, recording bar and border, corner card, toast) capturable instead of hiding them from screen captures. Never touches other programs' windows. `cargo xtask demo` sets it |
 | `SNIP_DEMO_DIR` | Where `cargo xtask demo` puts its `demo-<date>` folder without `--out` (default `target\demo`) |
 | `SNIP_ISCC` | Inno Setup's `ISCC.exe` for `installer\build.ps1` (default: Inno Setup 6 under Program Files (x86)) |

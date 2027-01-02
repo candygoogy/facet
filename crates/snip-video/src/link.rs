@@ -182,7 +182,7 @@ pub fn report(state: &RecState) {
 
 /// Waits up to `limit` until Core has the latest report; true when it has (or there is
 /// none). Before the helper exits, so its last state is not lost.
-pub fn flush(limit: Duration) -> bool {
+pub(crate) fn flush(limit: Duration) -> bool {
     let Some(Some(link)) = LINK.get() else {
         return true;
     };

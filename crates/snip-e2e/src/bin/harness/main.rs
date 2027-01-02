@@ -15,13 +15,9 @@
 //!                [--out <file>] [--seconds 120] [--countdown-runs N]
 //! harness demo   --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
 //!                --out <folder> [--only <take,...>] [--wide]
-//! harness soak   --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
-//!                --out <file.csv> --active|--passive --hours N [--interval-minutes 10]
-//!                [--with-recording] [--with-ui] [--with-editor]
 //! ```
 //!
-//! `soak` (`soak.rs`) takes over the screen only with `--active`. `demo` (`demo.rs`) films
-//! the README's takes over the demo backdrop (`cargo xtask demo`).
+//! `demo` (`demo.rs`) films the README's takes over the demo backdrop (`cargo xtask demo`).
 //!
 //! `bench --gap-seconds N` waits N seconds before each key press, with no input, once
 //! snip's overlay, toast and card are gone: past Core's idle trim (10 s after the last
@@ -34,7 +30,7 @@
 //! `read_ms` and `copy_ms` (its `capture: after confirm` line), and Core's peak private
 //! bytes over the run.
 //!
-//! All commands except `soak --passive` can take over the screen,
+//! All commands can take over the screen,
 //! keyboard and clipboard. Run them only when nobody
 //! uses the PC. The pattern covers every monitor before any key is pressed, so only the pattern
 //! is ever captured. Every capture is deleted afterwards, and the scratch folder with it.
@@ -68,7 +64,6 @@ mod rec_test;
 mod record;
 mod recovery;
 mod smooth;
-mod soak;
 mod startup;
 mod text;
 mod wait;
@@ -88,12 +83,11 @@ use snip_e2e::{
 };
 use snip_geometry::{Bitmap, Layout, Rect, dip_to_px};
 
-const USAGE: &str = "usage: harness e2e|recovery|bench|smooth|rec-test|soak|demo|memory --snip <exe> --pattern <exe> \
+const USAGE: &str = "usage: harness e2e|recovery|bench|smooth|rec-test|demo|memory --snip <exe> --pattern <exe> \
                      --dir <dir> [--out <file>] [--runs N] [--idle-minutes M] \
                      [--tool snip|snipping-tool] [--gap-seconds N] [--prefix-lead-ms N] \
                      [--grant-foreground] [--trigger keys|uri] [--scenario picker|pin] [--region full] [--only <name,...>] [--no-recorder] \
-                     [--unfocused] [--seconds N] [--countdown-runs N] [--rounds N] [--rest-seconds N] [--active|--passive] [--hours N] \
-                     [--interval-minutes M] [--with-recording] [--with-ui] [--with-editor] [--wide]";
+                     [--unfocused] [--seconds N] [--countdown-runs N] [--rounds N] [--rest-seconds N] [--wide]";
 
 /// A pixel channel may differ this much and still count as unchanged (the benchmark probe).
 const PROBE_TOLERANCE: i16 = 8;
@@ -190,8 +184,6 @@ struct Args {
     memory_rounds: u32,
     /// `memory --rest-seconds N`: idle rest after each action.
     rest_seconds: u32,
-    /// `soak`'s options.
-    soak: soak::SoakArgs,
 }
 
 /// How `bench` asks for each open.
@@ -258,10 +250,6 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         countdown_runs: 0,
         memory_rounds: memory::DEFAULT_ROUNDS,
         rest_seconds: memory::DEFAULT_REST_SECONDS,
-        soak: soak::SoakArgs {
-            interval_minutes: 10,
-            ..Default::default()
-        },
     };
     let mut explicit_idle = false;
     while let Some(flag) = it.next() {
@@ -270,11 +258,6 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
             "--unfocused" => Some(&mut args.unfocused),
             "--wide" => Some(&mut args.wide),
             "--grant-foreground" => Some(&mut args.grant_foreground),
-            "--active" => Some(&mut args.soak.active),
-            "--passive" => Some(&mut args.soak.passive),
-            "--with-recording" => Some(&mut args.soak.with_recording),
-            "--with-ui" => Some(&mut args.soak.with_ui),
-            "--with-editor" => Some(&mut args.soak.with_editor),
             _ => None,
         };
         if let Some(on) = switch {
@@ -292,16 +275,6 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
             "--countdown-runs" => args.countdown_runs = whole_number(&flag, &value, 1..=u32::MAX)?,
             "--rounds" => args.memory_rounds = whole_number(&flag, &value, 1..=u32::MAX)?,
             "--rest-seconds" => args.rest_seconds = whole_number(&flag, &value, 1..=u32::MAX)?,
-            "--hours" => {
-                args.soak.hours = value
-                    .parse()
-                    .ok()
-                    .filter(|h: &f64| h.is_finite() && *h > 0.0)
-                    .ok_or("--hours takes a number above 0")?;
-            }
-            "--interval-minutes" => {
-                args.soak.interval_minutes = whole_number(&flag, &value, 1..=u32::MAX)?
-            }
             "--idle-minutes" => {
                 explicit_idle = true;
                 args.idle_minutes = value.parse().map_err(|_| "--idle-minutes takes a number")?;
@@ -404,7 +377,6 @@ fn main() -> ExitCode {
         "bench" => bench(&args),
         "smooth" => smooth::smooth(&args),
         "rec-test" => rec_test::rec_test(&args),
-        "soak" => soak::soak(&args),
         "demo" => demo::demo(&args),
         "memory" => memory::memory(&args),
         _ => Err(USAGE.to_owned()),

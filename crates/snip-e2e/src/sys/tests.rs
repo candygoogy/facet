@@ -22,9 +22,9 @@ use super::*;
 
 #[test]
 fn sampling_this_process_gives_plausible_figures() {
-    let s = sample_process(std::process::id(), 7).expect("the test process can be read");
-    assert_eq!(s.minute, 7);
-    assert!(s.private_bytes > 0, "{s:?}");
-    assert!(s.handles > 0, "{s:?}");
-    assert!(s.threads > 0, "{s:?}");
+    let (private_bytes, _) =
+        process_figures(std::process::id()).expect("the test process can be read");
+    assert!(private_bytes > 0, "{private_bytes}");
+    let process = first_process(|e| e.th32ProcessID == std::process::id()).unwrap();
+    assert!(process.cntThreads > 0);
 }
