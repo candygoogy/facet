@@ -146,14 +146,10 @@ const WM_EDITOR_FOREGROUND_DONE: u32 = WM_APP + 0x55;
 /// Maximum helper attempts to take foreground over a full-screen game.
 const EDITOR_FOREGROUND_RETRIES: u8 = 4;
 
-/// Shared guard deciding how the editor takes foreground around `ShowWindow` / `SW_RESTORE`.
-///
-/// The full-screen verdict and the verified non-zero HWND travel together (`Option<isize>`)
-/// from [`snip_win::full_screen_app_hwnd`], so a switch away from a verified full-screen game
-/// (or a transient null foreground) can never target a foreign application or fall back to
-/// synchronous takeover.
+/// Keep the full-screen verdict tied to its window across show and restore.
+/// After a verified game, a null sample or another app rules out an inline take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EditorForegroundDecision {
+enum EditorForegroundDecision {
     /// `ShowWindow` already made the editor the foreground window.
     AlreadyInFront { over_game: bool },
     /// Foreground switched away from the verified pre-show game (or became uncertain): skip
@@ -167,36 +163,31 @@ pub(crate) enum EditorForegroundDecision {
     Sync,
 }
 
-pub(crate) fn decide_editor_foreground(
+fn decide_editor_foreground(
     editor_hwnd: isize,
     fs_before: Option<isize>,
     after_fg: isize,
     fs_after: impl FnOnce() -> Option<isize>,
     live_fg: impl FnOnce() -> isize,
 ) -> EditorForegroundDecision {
-    let fs_before = fs_before.filter(|&h| h != 0 && h != editor_hwnd);
+    use EditorForegroundDecision::*;
+    let valid = |&h: &isize| h != 0 && h != editor_hwnd;
+    let before = fs_before.filter(valid);
     if after_fg == editor_hwnd {
-        return EditorForegroundDecision::AlreadyInFront {
-            over_game: fs_before.is_some(),
+        return AlreadyInFront {
+            over_game: before.is_some(),
         };
     }
-    if let Some(game_before) = fs_before {
-        if after_fg == game_before {
-            return EditorForegroundDecision::HelperThread {
-                game_hwnd: game_before,
-            };
-        }
-        return EditorForegroundDecision::Skip;
+    let Some(game_hwnd) = before.or_else(|| fs_after().filter(valid)) else {
+        return Sync;
+    };
+    // A null read may precede a newly detected game. Never substitute a
+    // different HWND for a game already identified before ShowWindow.
+    if after_fg == game_hwnd || (before.is_none() && after_fg == 0 && live_fg() == game_hwnd) {
+        HelperThread { game_hwnd }
+    } else {
+        Skip
     }
-    if let Some(game_after) = fs_after().filter(|&h| h != 0 && h != editor_hwnd) {
-        if after_fg == game_after || (after_fg == 0 && live_fg() == game_after) {
-            return EditorForegroundDecision::HelperThread {
-                game_hwnd: game_after,
-            };
-        }
-        return EditorForegroundDecision::Skip;
-    }
-    EditorForegroundDecision::Sync
 }
 
 /// An in-flight foreground switch queued on the helper thread for an editor opening over a
@@ -227,6 +218,88 @@ struct EditorForegroundHooks {
     raise_shown: fn(isize) -> snip_win::front::Raise,
     take_foreground_on_helper: fn(ForegroundRequest) -> bool,
     describe_window: fn(isize) -> String,
+}
+
+impl EditorForegroundHooks {
+    // ShowWindow can synchronously send DPI changes. Borrow the new editor
+    // only if a game actually needs a queued switch.
+    fn after_show(
+        self,
+        hwnd: HWND,
+        fs_before: Option<isize>,
+        repeat: Option<&'static str>,
+        queue: impl FnOnce(isize, String) -> bool,
+    ) {
+        let after = (self.foreground)();
+        let action = repeat.unwrap_or("show");
+        match decide_editor_foreground(
+            hwnd.0 as isize,
+            fs_before,
+            after,
+            self.full_screen_app,
+            self.foreground,
+        ) {
+            EditorForegroundDecision::Skip => {
+                info!(
+                    "editor: foreground switched away from full-screen game during {action}; skipping takeover"
+                );
+            }
+            EditorForegroundDecision::AlreadyInFront { .. } if repeat.is_some() => {}
+            EditorForegroundDecision::AlreadyInFront { over_game } => {
+                if over_game && (self.foreground)() == hwnd.0 as isize {
+                    (self.free_clip)();
+                }
+                let before = (self.describe_window)(after);
+                info!(before, "editor: in front");
+            }
+            EditorForegroundDecision::HelperThread { game_hwnd } => {
+                let before = (self.describe_window)(game_hwnd);
+                if !queue(game_hwnd, before.clone()) {
+                    if repeat.is_some() {
+                        warn!(
+                            before,
+                            "editor: {action} could not queue foreground switch on helper"
+                        );
+                    } else {
+                        warn!(
+                            before,
+                            "editor: could not queue foreground switch on helper"
+                        );
+                    }
+                } else if repeat.is_none() {
+                    info!(before, "editor: foreground queued on helper");
+                }
+            }
+            EditorForegroundDecision::Sync if repeat.is_some() => {
+                let _ = (self.set_foreground)(hwnd);
+            }
+            // Windows can refuse activation after a notification click.
+            // Raise a covered new window now so its entrance plays in front.
+            // Nothing will raise it again after the entrance.
+            EditorForegroundDecision::Sync => {
+                let shown = (self.bring_shown)(hwnd.0 as isize);
+                let (front, before) = (shown.front, shown.before);
+                if front.ours {
+                    info!(?front, before, "editor: in front");
+                } else {
+                    warn!(?front, before, "editor: shown but not in front");
+                }
+                match shown.raise {
+                    Some(r) if r.raised && r.covered_after.is_empty() => info!(
+                        covered_before = ?r.covered_before,
+                        "editor: the show left it behind; raised to the top at once"
+                    ),
+                    Some(r) => warn!(
+                        raised = r.raised,
+                        covered_before = ?r.covered_before,
+                        covered_after = ?r.covered_after,
+                        "editor: the show left it behind and the raise did not put it on top"
+                    ),
+                    None => {}
+                }
+            }
+        }
+    }
 }
 
 impl Default for EditorForegroundHooks {
@@ -1480,70 +1553,12 @@ impl Editor {
                 ));
             }
             (fg_hooks.show_window)(hwnd, SW_SHOWNORMAL);
-            let after_fg = (fg_hooks.foreground)();
-            match decide_editor_foreground(
-                hwnd.0 as isize,
-                fs_before,
-                after_fg,
-                fg_hooks.full_screen_app,
-                fg_hooks.foreground,
-            ) {
-                EditorForegroundDecision::Skip => {
-                    info!(
-                        "editor: foreground switched away from full-screen game during show; skipping takeover"
-                    );
-                }
-                EditorForegroundDecision::AlreadyInFront { over_game } => {
-                    if over_game && (fg_hooks.foreground)() == hwnd.0 as isize {
-                        (fg_hooks.free_clip)();
-                    }
-                    let before = (fg_hooks.describe_window)(after_fg);
-                    info!(before, "editor: in front");
-                }
-                EditorForegroundDecision::HelperThread { game_hwnd } => {
-                    let before = (fg_hooks.describe_window)(game_hwnd);
-                    let queued = editor
-                        .state
-                        .borrow_mut()
-                        .queue_foreground_on_helper(game_hwnd, before.clone());
-                    if queued {
-                        info!(before, "editor: foreground queued on helper");
-                    } else {
-                        warn!(
-                            before,
-                            "editor: could not queue foreground switch on helper"
-                        );
-                    }
-                }
-                EditorForegroundDecision::Sync => {
-                    // Showing alone leaves it behind the program in front whenever Windows refuses
-                    // the activation (a notification clicked from the notification centre, the
-                    // right to the foreground spent by another window): the foreground is asked
-                    // for as the overlay and pins do, and a window the show left behind is raised
-                    // to the top in the same call, so its entrance plays in front. Nothing brings
-                    // it up later.
-                    let shown = (fg_hooks.bring_shown)(hwnd.0 as isize);
-                    let (front, before) = (shown.front, shown.before);
-                    if front.ours {
-                        info!(?front, before, "editor: in front");
-                    } else {
-                        warn!(?front, before, "editor: shown but not in front");
-                    }
-                    match shown.raise {
-                        Some(r) if r.raised && r.covered_after.is_empty() => info!(
-                            covered_before = ?r.covered_before,
-                            "editor: the show left it behind; raised to the top at once"
-                        ),
-                        Some(r) => warn!(
-                            raised = r.raised,
-                            covered_before = ?r.covered_before,
-                            covered_after = ?r.covered_after,
-                            "editor: the show left it behind and the raise did not put it on top"
-                        ),
-                        None => {}
-                    }
-                }
-            }
+            fg_hooks.after_show(hwnd, fs_before, None, |game, before| {
+                editor
+                    .state
+                    .borrow_mut()
+                    .queue_foreground_on_helper(game, before)
+            });
             show_ms = Some(show_started.elapsed().as_secs_f64() * 1000.0);
         }
         let state = editor.state.borrow();
@@ -6111,33 +6126,10 @@ impl State {
             if (self.fg_hooks.is_iconic)(self.hwnd) {
                 (self.fg_hooks.show_window)(self.hwnd, SW_RESTORE);
             }
-            let after_fg = (self.fg_hooks.foreground)();
-            match decide_editor_foreground(
-                self.hwnd.0 as isize,
-                fs_before,
-                after_fg,
-                self.fg_hooks.full_screen_app,
-                self.fg_hooks.foreground,
-            ) {
-                EditorForegroundDecision::AlreadyInFront { .. } => {}
-                EditorForegroundDecision::Skip => {
-                    info!(
-                        "editor: foreground switched away from full-screen game during {action}; skipping takeover"
-                    );
-                }
-                EditorForegroundDecision::HelperThread { game_hwnd } => {
-                    let before = (self.fg_hooks.describe_window)(game_hwnd);
-                    if !self.queue_foreground_on_helper(game_hwnd, before.clone()) {
-                        warn!(
-                            before,
-                            "editor: {action} could not queue foreground switch on helper"
-                        );
-                    }
-                }
-                EditorForegroundDecision::Sync => {
-                    let _ = (self.fg_hooks.set_foreground)(self.hwnd);
-                }
-            }
+            self.fg_hooks
+                .after_show(self.hwnd, fs_before, Some(action), |game, before| {
+                    self.queue_foreground_on_helper(game, before)
+                });
         }
     }
 
@@ -6370,11 +6362,9 @@ impl State {
         {
             self.foreground_pending = Some(EditorForegroundPending {
                 generation,
-                expected_foreground: p.expected_foreground,
-                before: p.before,
-                since: p.since,
-                attempts: p.attempts + 1,
                 reply,
+                attempts: p.attempts + 1,
+                ..p
             });
             return;
         }

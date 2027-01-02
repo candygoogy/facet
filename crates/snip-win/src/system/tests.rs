@@ -239,6 +239,9 @@ fn full_screen_game_includes_game_lobbies_and_rts_but_excludes_browsers() {
 fn only_a_small_nonempty_clip_traps_the_pointer() {
     let monitor = rect(0, 0, 3840, 2160);
     assert!(clip_traps_pointer(rect(1920, 1080, 1921, 1081), monitor));
+    assert!(clip_traps_pointer(rect(0, 0, 1919, 1079), monitor));
+    assert!(!clip_traps_pointer(rect(0, 0, 1920, 1), monitor));
+    assert!(!clip_traps_pointer(rect(0, 0, 1, 1080), monitor));
     assert!(clip_traps_pointer(
         rect(928, 508, 992, 572),
         rect(0, 0, 1920, 1080)

@@ -338,6 +338,27 @@ fn cursor_trap_promotes_unfocused_overlay_to_focused_and_stops_firing() {
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);
 
+    for (dx, offset, ms, promotes) in [
+        ([20, 20, 10], 0, 100, true),
+        ([20, 20, 9], 0, 100, false),
+        ([20, -20, 10], 0, 100, false),
+        ([20, 20, 10], 4, 100, false),
+        ([20, 20, 10], 0, 301, false),
+    ] {
+        let overlay = overlay_for_focus(Activation::Unfocused, false);
+        queue_promotions(&overlay);
+        let now = Instant::now();
+        for (x, delta, millis) in [(640, dx[0], 0), (640, dx[1], 40), (640 + offset, dx[2], ms)] {
+            overlay.state.borrow_mut().on_cursor_trap_raw_delta(
+                delta,
+                0,
+                at(x, 360),
+                now + Duration::from_millis(millis),
+            );
+        }
+        assert_eq!(PROMOTE_REQ.with(|r| r.borrow().is_some()), promotes);
+    }
+
     // Triggered via pinned raw deltas on an unfocused overlay: promotes cleanly and stops.
     let mut overlay = overlay_for_focus(Activation::Unfocused, false);
     queue_promotions(&overlay);

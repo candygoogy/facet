@@ -167,6 +167,16 @@ fn a_device_lost_again_while_recovering_gives_the_frame_up_after_one_retry() {
     assert_eq!(s.lose_paints, (1, 2), "(losses left, paints tried)");
 }
 
+#[test]
+fn editor_only_rechecks_a_null_foreground_for_a_newly_detected_game() {
+    use EditorForegroundDecision::{HelperThread, Skip};
+    let game = HelperThread { game_hwnd: 17 };
+    for (before, live, expected) in [(None, 17, game), (None, 31, Skip), (Some(17), 17, Skip)] {
+        let decision = decide_editor_foreground(42, before, 0, || Some(17), || live);
+        assert_eq!(decision, expected);
+    }
+}
+
 /// Over a full-screen game, the editor uses the foreground helper, checks ownership
 /// before taking focus and cancels pending work on close.
 #[test]
@@ -492,6 +502,10 @@ fn check_foreign_switch_and_stale_reply() {
 
     // Deliver the stale reply first: must be ignored without dropping `current`.
     e.state.borrow_mut().on_foreground_done(prior.wparam, true);
+    assert!(
+        HELPER_REQS.with(|q| q.borrow().is_empty()),
+        "stale reply retried"
+    );
     assert_eq!(CLIP_FREED.get(), 0);
     assert_eq!(FOCUS_CALLS.get(), 0);
 

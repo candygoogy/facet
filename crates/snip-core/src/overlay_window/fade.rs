@@ -575,21 +575,11 @@ impl State {
                 w.strip_shown = false;
             }
         }
-        // Single pre-hide foreground read: used for deciding `fg_index` and, on ordinary
-        // desktop sessions, running synchronous restore before hiding. For game sessions,
-        // prove `Facet { overlay: true }` BEFORE hiding, hide the overlay windows first, and
-        // ONLY THEN re-check live foreground and queue the final hide helper restore (with
-        // `allow_none_until`) if foreground did not move to a foreign app or back to the game.
-        // That eliminates any race window where a helper worker with `allow_none_until` runs
-        // before the post-hide foreign check completes.
+        // Use the same sample for stacking and ownership. Desktop restore
+        // runs now, but hiding a game overlay can change the foreground.
         let fg = (self.foreground)();
         let fg_index = self.windows.iter().position(|w| w.hwnd.0 as isize == fg);
-        let pre_hide_game_ours = if over_game {
-            self.can_queue_hide_game_restore(&mut session, fg)
-        } else {
-            let _ = self.restore_foreground_if_ours_with(&mut session, true, fg);
-            false
-        };
+        let pre_hide_game_ours = self.restore_at(&mut session, super::RestoreAt::BeforeHide, fg);
         let place = self.place;
         let hide_one = |w: &mut super::Window| {
             // The zone line, selection line, underlay and hint layer show nothing; small
@@ -634,16 +624,14 @@ impl State {
         {
             hide_one(w);
         }
-        // Final hide check for game sessions: only reached when Facet owned the foreground
-        // right before `ShowWindow(SW_HIDE)`. Re-read foreground AFTER hiding:
-        // - `Foreign(_)`: permanently revoke restore, NEVER queue a worker job.
-        // - `Game(_)`: Windows already restored the game, no helper job needed.
-        // - `Unknown` (null `0` caused by hiding our own foreground window) or still
-        //   `Facet { overlay: true }`: queue the single final hide restore with bounded
-        //   `allow_none_until`.
+        // Only now can a worker accept a transient null. Queuing it before
+        // the last check could steal focus from an app revealed by hiding us.
         if pre_hide_game_ours {
-            let after_fg = (self.foreground)();
-            self.finish_hide_game_restore(&mut session, after_fg);
+            self.restore_at(
+                &mut session,
+                super::RestoreAt::AfterHide,
+                (self.foreground)(),
+            );
         }
         // Left out of captures for a pointer-free picture: they are retired, never set back
         // to `WDA_NONE` (after an excluded window was hidden and set back,
@@ -698,7 +686,7 @@ impl State {
             for w in &self.windows {
                 super::set_ex_style(w.hwnd, true, true);
             }
-            self.restore_foreground_if_ours(&mut session, false);
+            self.restore_on_fade(&mut session);
         } else {
             if click_through_now {
                 for w in &self.windows {
@@ -738,70 +726,6 @@ impl State {
         // A ready small bitmap can go to the clipboard thread while we commit the fade.
         if !copy_pending && self.paint_exit().is_err() {
             self.end_exit(false);
-        }
-    }
-
-    /// A confirm's [`State::restore_foreground_if_ours`]: when this session took the focus
-    /// and the foreground is still on one of the overlay's windows, the helper thread gives
-    /// it back to `session.shown_over` ([`super::hand_back`]), checking that again first.
-    /// `shown_over` stays: if the helper skipped it (a topmost or minimised window, no
-    /// foreground for a moment, no helper) or has not got to it yet, the foreground is
-    /// still the overlay's when it hides, and the hide gives it back
-    /// ([`State::restore_foreground_if_ours`]); once handed back, it is not ours and the
-    /// hide leaves it.
-    pub(super) fn hand_back_if_ours(&mut self) {
-        let Some((over_game, activation, restore_allowed, target, had_focus)) =
-            self.exit.as_ref().map(|e| {
-                (
-                    e.session.is_game_session(),
-                    e.session.activation,
-                    e.session.restore_allowed,
-                    e.session.shown_over,
-                    e.session.had_focus,
-                )
-            })
-        else {
-            return;
-        };
-        if !over_game {
-            // Ordinary desktop (20f6f5e): direct ownership check with zero game guard lookups.
-            if activation != super::Activation::Focused && !had_focus {
-                return;
-            }
-            let ours: Vec<isize> = self.windows.iter().map(|w| w.hwnd.0 as isize).collect();
-            if target == 0 || ours.contains(&target) {
-                return;
-            }
-            if ours.contains(&(self.foreground)()) {
-                (self.hand_back)(target, ours, self.session_restore_revoke.clone());
-            }
-            return;
-        }
-        if self.verify_game_worker_slots() != super::WorkerSlotsStatus::CleanAndReady {
-            return;
-        }
-        if self.restore_revoked
-            || self.session_restore_revoke.is_revoked()
-            || !restore_allowed
-            || !had_focus
-        {
-            return;
-        }
-        let ours: Vec<isize> = self.windows.iter().map(|w| w.hwnd.0 as isize).collect();
-        if target == 0 || ours.contains(&target) {
-            return;
-        }
-        let current = (self.foreground)();
-        match self.bound_check_with(target, current) {
-            super::BoundForeground::Facet { overlay: true, .. } => {
-                (self.hand_back)(target, ours, self.session_restore_revoke.clone());
-            }
-            super::BoundForeground::Foreign(_) => {
-                self.revoke_all_restore();
-            }
-            super::BoundForeground::Game(_)
-            | super::BoundForeground::Facet { overlay: false, .. }
-            | super::BoundForeground::Unknown => {}
         }
     }
 

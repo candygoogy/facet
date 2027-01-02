@@ -3,6 +3,8 @@
 use super::*;
 use snip_render::MarksSet;
 
+mod orders;
+
 /// Keep the graphics device across a table of cases. Each gets its own hidden windows,
 /// foreground jobs and session, even after a case that cancels a pending job.
 fn overlay_cases(bounds: Rect) -> impl Fn(bool) -> (Overlay, Layout) {
@@ -717,6 +719,7 @@ fn foreground_helper_token_is_cancelled_on_exit_downgrade_and_hwnd_reuse() {
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);
     let pre_reuse_token = overlay.state.borrow().foreground_gate.next_token();
+    let old_restore = overlay.state.borrow().restore_gate.next_token();
     assert!(pre_reuse_token.is_live());
     let frozen2 = grey_frozen(&mut overlay, &layout);
     overlay
@@ -737,6 +740,10 @@ fn foreground_helper_token_is_cancelled_on_exit_downgrade_and_hwnd_reuse() {
     assert!(
         !pre_reuse_token.is_live(),
         "HWND reuse for a new session must cancel any prior foreground helper token"
+    );
+    assert!(
+        !old_restore.is_live(),
+        "an unfocused reopen cancels the last restore"
     );
     assert!(overlay.state.borrow().foreground_pending.is_none());
     overlay.state.borrow_mut().close();
@@ -869,16 +876,7 @@ fn cancelled_helper_reply_after_downgrade_or_hwnd_reuse_repairs_stray_focus() {
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);
     overlay.set_full_screen_game(Some(Some(bounds)));
-    let frozen2 = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen2,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     FG.set(req2.hwnd);
     overlay
         .state
@@ -891,6 +889,13 @@ fn cancelled_helper_reply_after_downgrade_or_hwnd_reuse_repairs_stray_focus() {
         "late reply after HWND reuse must repair stray focus on the unfocused overlay"
     );
     assert_eq!(FG.get(), GAME);
+    let repair = HELPER_RESTORED.with(|q| q.borrow_mut().pop()).unwrap();
+    assert!(repair.token.is_live());
+    overlay.state.borrow_mut().promote_to_focused();
+    assert!(
+        !repair.token.is_live(),
+        "a later promotion cancels the repair"
+    );
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);
 }

@@ -18,8 +18,7 @@ const MOVE_GAP: Duration = Duration::from_millis(200);
 /// What [`migrate_folder`] found and did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FolderMove {
-    /// No old folder (the usual case, after the first start), or one of that name that is
-    /// another program's ([`is_ours`]): nothing to do.
+    /// There is no old folder or it contains neither Facet's settings nor its journal.
     Nothing,
     /// The old folder is the new one now.
     Moved,
@@ -44,7 +43,7 @@ impl FolderMove {
 }
 
 /// A fallback folder must contain Facet's settings or journal.
-pub fn is_ours(dir: &Path) -> bool {
+fn is_ours(dir: &Path) -> bool {
     holds_settings(dir) || holds_journal(dir)
 }
 
@@ -93,11 +92,9 @@ pub fn holds_journal(dir: &Path) -> bool {
             .is_ok_and(|j| targets().iter().any(|(id, ..)| j.recorded(id).is_some()))
 }
 
-/// Moves the folder `old` to `new` (Facet's), once. Idempotent: with `old` gone it
-/// only looks (one metadata call). An `old` that is another program's ([`is_ours`]) stays as
-/// it is. With both present, `new` is used and nothing moves, unless
-/// `new` is an empty folder (removed first, then the move goes ahead). Two programs moving
-/// at once is harmless: the one that finds `old` gone reports [`FolderMove::Nothing`].
+/// Move only Facet's folder into an absent or empty destination. Never merge
+/// journals or take another program's files. A second process can race us
+/// safely because a missing source needs only one lookup and no move.
 pub fn migrate_folder(old: &Path, new: &Path) -> FolderMove {
     migrate_folder_tries(old, new, MOVE_TRIES, MOVE_GAP)
 }
@@ -130,7 +127,7 @@ fn migrate_folder_tries(old: &Path, new: &Path, tries: u32, gap: Duration) -> Fo
 }
 
 /// The folder a running Core uses, without moving anything: `old` while it exists, is
-/// Facet's ([`is_ours`]) and `new` does not exist, else `new`. For the windows helper while
+/// Facet's and `new` does not exist, else `new`. For the windows helper while
 /// Core holds the instance.
 pub fn current<'a>(old: &'a Path, new: &'a Path) -> &'a Path {
     if old.is_dir() && !new.exists() && is_ours(old) {
