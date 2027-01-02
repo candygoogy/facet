@@ -1246,7 +1246,7 @@ impl State {
             return;
         };
         // A monitor fallback would silently lose a selection or drawing.
-        if s.is_snip() && (s.selection.region().is_some() || has_work(s)) {
+        if (s.is_snip() || s.is_recording()) && (s.selection.region().is_some() || has_work(s)) {
             return self.recover_unfocused_after_uncertain_promote();
         }
         self.pending_game_pointer = None;

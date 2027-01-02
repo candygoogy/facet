@@ -120,7 +120,22 @@ fn quick_markup_and_more_tools_keys_do_nothing_on_the_record_side() {
 #[test]
 fn alt_down_still_opens_the_mode_drop_down() {
     let overlay = bar_overlay(false);
+    // Press Alt again while Space is still repeating.
+    for repeat in [0, 1 << 30] {
+        let mut state = overlay.state.borrow_mut();
+        let hwnd = state.windows[0].hwnd;
+        state.session.as_mut().unwrap().focus = Some(ControlId::Close);
+        for (vk, flags) in [(VK_MENU, 0), (VK_SPACE, (1 << 29) | repeat)] {
+            state.handle_message(hwnd, WM_SYSKEYDOWN, WPARAM(vk.0.into()), LPARAM(flags));
+        }
+        state.handle_message(hwnd, WM_SYSKEYUP, WPARAM(VK_MENU.0.into()), LPARAM(0));
+        drop(state);
+        assert!(overlay.is_open() && tips(&overlay).is_none());
+    }
     overlay.state.borrow_mut().session.as_mut().unwrap().focus = Some(ControlId::ModeMenu);
+    alt_tap(&overlay);
+    assert!(key(&overlay, VK_SPACE.0, ALT));
+    assert!(!menu_open(&overlay) && tips(&overlay).is_none());
     alt_tap(&overlay);
     assert!(tips(&overlay).is_some());
     key(&overlay, VK_DOWN.0, ALT);

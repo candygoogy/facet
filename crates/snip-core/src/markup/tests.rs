@@ -973,6 +973,32 @@ fn the_slider_sets_the_pen_width() {
     );
     m.slide(left.x, &layout());
     assert_eq!(m.tools.style().pen.1, s.min);
+
+    let pressed = |m: &Markup| {
+        m.flyout
+            .as_ref()
+            .unwrap()
+            .controls
+            .iter()
+            .any(|c| c.state == ControlState::Pressed)
+    };
+    assert!(pressed(&m));
+    m.capture_lost();
+    m.hover(Some(at(0, 0)));
+    assert!(!pressed(&m), "slider stayed pressed after capture loss");
+
+    m.close_flyout();
+    m.set_text_tools(TextTools::On);
+    click(&mut m, &sel, ControlId::RedactOptions);
+    let id = ControlId::RedactEmails;
+    let before = m.flyout.as_ref().unwrap().switch(id);
+    let p = flyout_control(&m, id);
+    m.route_pointer(&sel, p, PointerKind::Down, NO);
+    assert!(pressed(&m));
+    m.lost_release(at(0, 0));
+    m.hover(Some(at(0, 0)));
+    assert!(!pressed(&m), "switch stayed pressed after a missed release");
+    assert_eq!(m.flyout.as_ref().unwrap().switch(id), before);
 }
 
 fn last_blur(m: &Markup) -> snip_draw::Blur {
@@ -1019,6 +1045,10 @@ fn the_blur_flyout_restyles_the_selected_blur_as_one_step() {
     click(&mut m, &sel, ControlId::Blur);
     assert_eq!(m.flyout.as_ref().map(|f| f.kind), Some(FlyoutKind::Blur));
     let _ = m.take_dirty();
+    // The old feather extends past the selection frame at maximum strength.
+    assert_eq!(m.slider_to_end(true, &layout()), Effect::Changed);
+    let feather = bounds(m.selected_object().unwrap()).whole_pixels();
+    drop(m.take_dirty_parts());
     // A look: the style for the next blur, and the selected one, as one step.
     assert_eq!(
         flyout_click(&mut m, &sel, ControlId::BlurLookPixelate),
@@ -1026,7 +1056,8 @@ fn the_blur_flyout_restyles_the_selected_blur_as_one_step() {
     );
     assert_eq!(m.tools.style().blur.look, BlurToolLook::Pixelate);
     assert_eq!(last_blur(&m).look, BlurLook::Pixelate);
-    assert!(m.take_dirty().is_some());
+    let dirty = m.take_dirty_parts().reduce(|a, b| a.union(&b)).unwrap();
+    assert_eq!(dirty.intersect(&feather), Some(feather));
     // The intensity, dragged along the slider: one step for the whole drag.
     let s = m.flyout.as_ref().unwrap().slider.unwrap();
     let y = (s.track.top + s.track.bottom) / 2;
@@ -1056,7 +1087,35 @@ fn the_blur_flyout_restyles_the_selected_blur_as_one_step() {
     m.undo();
     assert_eq!(last_blur(&m).look, BlurLook::Blur);
     m.undo();
+    assert_eq!(last_blur(&m).strength, snip_draw::BLUR_DEFAULT_STRENGTH);
+    m.undo();
     assert!(m.doc.objects().next().is_none());
+}
+
+/// A weaker blur repaints its old feather, not a blur beyond it that only the selection
+/// frame's reach would touch.
+#[test]
+fn weakening_a_blur_leaves_the_next_one_alone() {
+    let (sel, mut m) = with_tool(ControlId::Blur);
+    drag(&mut m, &sel, at(150, 150), at(300, 250));
+    click(&mut m, &sel, ControlId::Blur);
+    m.slider_to_end(true, &layout());
+    let feather = bounds(m.selected_object().unwrap()).whole_pixels();
+    let beside = Rect {
+        left: feather.right + 1,
+        right: feather.right + 160,
+        ..feather
+    };
+    m.doc.add(Object::Blur(snip_draw::Blur {
+        rect: beside.into(),
+        look: BlurLook::Pixelate,
+        strength: 5,
+    }));
+    drop(m.take_dirty_parts());
+    assert_eq!(m.slider_to_end(false, &layout()), Effect::Changed);
+    let dirty = m.take_dirty_parts().reduce(|a, b| a.union(&b)).unwrap();
+    assert_eq!(dirty.intersect(&feather), Some(feather));
+    assert_eq!(dirty.intersect(&beside), None);
 }
 
 /// Drags the open flyout's slider to `x`.

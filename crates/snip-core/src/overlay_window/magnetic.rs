@@ -135,6 +135,18 @@ impl MagneticState {
         changed
     }
 
+    fn release_drag(&mut self, immediate: bool, now: Instant) -> bool {
+        self.pulse_since = None;
+        let mut changed = self.note_lock(None, now);
+        if immediate {
+            changed |= self.drag_visual.take().is_some();
+        } else if let Some(vis) = &mut self.drag_visual {
+            vis.releasing = true;
+            changed = true;
+        }
+        changed
+    }
+
     pub(super) fn for_windows(
         windows: &[WindowInfo],
         layout: &Layout,
@@ -535,17 +547,8 @@ impl State {
             }
         }
         if !s.magnetic.gate.allows_snap(ctrl_held, on_release, now) {
-            let had_guides = s.magnetic.guides.take().is_some();
-            s.magnetic.last_snapped = (None, None);
-            if ctrl_held || on_release || !s.animations {
-                let had_vis = s.magnetic.drag_visual.take().is_some();
-                return (raw, had_guides || had_vis);
-            }
-            if let Some(vis) = &mut s.magnetic.drag_visual {
-                vis.releasing = true;
-                return (raw, true);
-            }
-            return (raw, had_guides);
+            let immediate = ctrl_held || on_release || !s.animations;
+            return (raw, s.magnetic.release_drag(immediate, now));
         }
         let reach_px = dip_to_px(DRAG_SNAP_REACH_DIP, scale).max(1);
         let release_px = dip_to_px(DRAG_SNAP_RELEASE_DIP, scale).max(reach_px);
@@ -557,12 +560,8 @@ impl State {
             if let Some(anchor) = dragging_anchor {
                 let min = MIN_DRAG_PX.unsigned_abs();
                 if anchor.x.abs_diff(raw.x) < min || anchor.y.abs_diff(raw.y) < min {
-                    let keep_start_point = s.magnetic.guides.is_some_and(SnapGuides::is_point);
-                    let changed = if keep_start_point {
-                        false
-                    } else {
-                        s.magnetic.guides.take().is_some()
-                    };
+                    let changed = !s.magnetic.guides.is_some_and(SnapGuides::is_point)
+                        && s.magnetic.release_drag(on_release || !s.animations, now);
                     return (raw, changed);
                 }
                 let x_span = (anchor.y.min(raw.y), anchor.y.max(raw.y));
@@ -729,32 +728,27 @@ impl State {
             dir: [0, 0],
             tether: None,
         });
-        if new_guides.is_none() {
-            s.magnetic.pulse_since = None;
-        }
+        let Some(g) = new_guides else {
+            return (
+                effective,
+                s.magnetic.release_drag(on_release || !s.animations, now),
+            );
+        };
         let mut changed = s.magnetic.note_lock(new_guides, now);
-
-        if let Some(g) = new_guides {
-            match &mut s.magnetic.drag_visual {
-                Some(vis) => {
-                    vis.ghost = g;
-                    vis.releasing = false;
-                }
-                None => {
-                    s.magnetic.drag_visual = Some(DragVisual {
-                        last_step: now,
-                        presence: if s.animations { 0.0 } else { 1.0 },
-                        ghost: g,
-                        releasing: false,
-                    });
-                    changed = true;
-                }
+        match &mut s.magnetic.drag_visual {
+            Some(vis) => {
+                vis.ghost = g;
+                vis.releasing = false;
             }
-        } else if on_release || !s.animations {
-            changed |= s.magnetic.drag_visual.take().is_some();
-        } else if let Some(vis) = &mut s.magnetic.drag_visual {
-            vis.releasing = true;
-            changed = true;
+            None => {
+                s.magnetic.drag_visual = Some(DragVisual {
+                    last_step: now,
+                    presence: if s.animations { 0.0 } else { 1.0 },
+                    ghost: g,
+                    releasing: false,
+                });
+                changed = true;
+            }
         }
         (effective, changed)
     }

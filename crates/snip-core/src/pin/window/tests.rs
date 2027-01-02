@@ -599,3 +599,168 @@ fn pin_same_dpi_move_from_60hz_to_240hz_invalidates_cached_nominal_period() {
     send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
     assert!(!has_boost(&s.motion_boost));
 }
+
+#[test]
+fn zooming_a_hovered_pin_updates_its_close_button_size_and_visibility() {
+    let drain = |pins: &mut super::super::PinManager, r: &Rc<Renderer>| {
+        for e in pins.take_events() {
+            if let PinEvent::Zoomed { id, zoom, .. } = e {
+                pins.show_label(r, id, &format!("{}%", (zoom * 100.0).round() as u32));
+            }
+        }
+    };
+    let btn = |s: &PinState| {
+        s.chrome
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .layer
+            .button_state_for_tests()
+    };
+
+    // The chrome follows the real monitor's scale, so the pictures do too.
+    let at = Point { x: 100, y: 100 };
+    let (_probe, hwnd, _) = pin(30, 30, at);
+    let scale = snip_render::window::frame_scale(hwnd.0 as isize);
+    let px = |dip: u32| dip * scale / 100;
+
+    let (mut pins, hwnd, s) = pin(px(200), px(200), at);
+    let r = Rc::clone(s.painter.borrow().as_ref().unwrap());
+    s.hovered.set(true);
+    sync_chrome(&s);
+    let counts = || {
+        let chrome = s.chrome.borrow();
+        let layer = &chrome.as_ref().unwrap().layer;
+        (layer.arts_painted(), layer.work_for_tests())
+    };
+    for (zoom, want_small, paints) in [
+        (0.9, false, 1),
+        (0.4, true, 4),
+        (0.35, true, 1),
+        (1.0, false, 4),
+    ] {
+        let (before, work) = counts();
+        set_zoom(hwnd, &s, zoom, Point { x: 200, y: 200 });
+        drain(&mut pins, &r);
+        let (after, now) = counts();
+        assert_eq!(
+            after - before,
+            paints,
+            "zoom {zoom} repainted the old label"
+        );
+        assert_eq!(now, work);
+        let (small, target, _) = btn(&s);
+        assert!(pin_close_button(s.placed.get().view.size(), scale, want_small).is_some());
+        assert_eq!((small, target), (want_small, 1.0), "zoom {zoom}");
+    }
+    // A new pin in the same window starts without the old one's button.
+    {
+        let chrome = s.chrome.borrow();
+        let layer = &chrome.as_ref().unwrap().layer;
+        let size = s.placed.get().view.size();
+        layer
+            .layout_frame(&r, size, None, scale, read_look())
+            .unwrap();
+        layer.pinned(false).unwrap();
+    }
+    assert_eq!(btn(&s).1, 0.0);
+
+    let (mut pins, hwnd, s) = pin(px(30), px(30), at);
+    let r = Rc::clone(s.painter.borrow().as_ref().unwrap());
+    let anchor = Point { x: 115, y: 115 };
+    set_zoom(hwnd, &s, 1.5, anchor);
+    drain(&mut pins, &r);
+    s.hovered.set(true);
+    sync_chrome(&s);
+    let (_, target, before_at) = btn(&s);
+    assert_eq!(target, 1.0);
+    set_zoom(hwnd, &s, 1.0, anchor);
+    drain(&mut pins, &r);
+    let (_, target, after_at) = btn(&s);
+    assert!(pin_close_button(s.placed.get().view.size(), scale, true).is_none());
+    assert_eq!((target, after_at), (0.0, before_at));
+}
+
+#[test]
+fn theme_and_contrast_broadcasts_refresh_all_live_pins_including_click_through() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_DWMCOLORIZATIONCOLORCHANGED, WM_SYSCOLORCHANGE,
+    };
+    let _contrast = crate::fixtures::contrast_guard();
+    struct ResetLook;
+    impl Drop for ResetLook {
+        fn drop(&mut self) {
+            LOOK.set(None);
+            CONTRAST_SEEN.set(snip_render::contrast::generation());
+        }
+    }
+    let _reset = ResetLook;
+    CONTRAST_SEEN.set(snip_render::contrast::generation());
+    let key = |l: ChromeLook| (l.accent, l.on_accent, l.high_contrast);
+    let real = read_look();
+    let fake = ChromeLook {
+        dark: !real.dark,
+        accent: [real.accent[0] ^ 0x55, 0x20, 0x30, 0xff],
+        on_accent: [0xff, 0xff, 0xff, 0xff],
+        high_contrast: !real.high_contrast,
+        animate: false,
+    };
+    LOOK.set(Some(fake));
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Rc::new(Renderer::new(snip_render::Backend::Software).unwrap());
+    let mut pins = super::super::PinManager::new(super::super::PinOptions {
+        show: false,
+        animate: Some(false),
+    });
+    let mut picture = Bitmap::new(Size { w: 120, h: 90 });
+    picture.bgra.fill(0xff);
+    let ids = [40, 200, 360].map(|x| {
+        pins.pin_bitmap(&renderer, &picture, Point { x, y: 40 })
+            .unwrap()
+    });
+    pins.set_click_through(ids[1], true);
+    let states = ids.map(|id| Rc::clone(&pins.find(id).unwrap().window.state));
+    let hwnds = ids.map(|id| HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void));
+    hide(hwnds[2], &states[2], false);
+    pins.take_events();
+    let ring = |s: &PinState| s.chrome.borrow().as_ref().unwrap().layer.ring_painted_key();
+
+    for (msg, bump_contrast) in [
+        (WM_DWMCOLORIZATIONCOLORCHANGED, false),
+        (WM_SYSCOLORCHANGE, true),
+    ] {
+        LOOK.set(Some(fake));
+        pins.refresh_look(&renderer);
+        assert_eq!(
+            (ring(&states[0]), ring(&states[1])),
+            (Some(key(fake)), Some(key(fake)))
+        );
+        if bump_contrast {
+            snip_render::contrast::set(Some(snip_render::contrast::NIGHT_SKY));
+        }
+        send(hwnds[0], msg, 0, Point::default());
+        send(hwnds[1], msg, 0, Point::default());
+        assert!(crate::fixtures::take_look_wake(hwnds[0]));
+        assert!(!crate::fixtures::take_look_wake(hwnds[1]));
+        assert_eq!(pins.take_events(), [PinEvent::LookChanged], "msg={msg}");
+        pins.refresh_look(&renderer);
+        for s in &states {
+            let chrome = s.chrome.borrow();
+            assert_eq!(
+                chrome.as_ref().unwrap().layer.work_for_tests().0,
+                0,
+                "intermediate presentations"
+            );
+        }
+        assert_eq!(
+            (ring(&states[0]), ring(&states[1])),
+            (Some(key(real)), Some(key(real)))
+        );
+        assert!(pins.is_click_through(ids[1]) && pins.is_hidden(ids[2]));
+        for s in &states {
+            let ch = s.chrome.borrow().as_ref().unwrap().hwnd;
+            // SAFETY: plain query of our hidden chrome window.
+            assert!(!unsafe { IsWindowVisible(ch) }.as_bool());
+        }
+    }
+}

@@ -2,6 +2,27 @@
 
 use super::*;
 
+pub(super) fn save_as_format(settings: &Screenshots) -> ImageFormat {
+    if settings.auto_save {
+        settings.format
+    } else {
+        ImageFormat::Png
+    }
+}
+
+pub(crate) fn save_as_name(format: ImageFormat, file: Option<&Path>, framed: bool) -> String {
+    let ext = extension(format);
+    let suffix = if framed { " - framed" } else { "" };
+    if let Some(stem) = file.and_then(Path::file_stem) {
+        return format!("{}{suffix}.{ext}", stem.to_string_lossy());
+    }
+    let mut name = file_name(Kind::Screenshot, local_now(), ext);
+    if framed {
+        name.insert_str(name.len() - ext.len() - 1, suffix);
+    }
+    name
+}
+
 /// Where a picture is saved.
 pub(super) enum SaveTarget {
     /// In `folder`, under `name` or the first free numbered form of it.

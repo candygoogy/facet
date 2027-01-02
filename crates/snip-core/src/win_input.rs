@@ -1,6 +1,7 @@
 //! Key state, flyout navigation and text actions shared by Core's windows.
 
-use snip_render::{Control, ControlId, ControlState, Flyout, FlyoutKind};
+use crate::app::CopyEnd;
+use snip_render::{Bar, Control, ControlId, ControlState, Flyout, FlyoutKind};
 use std::mem::{Discriminant, discriminant};
 use std::sync::{Arc, OnceLock};
 use tracing::warn;
@@ -10,6 +11,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_DOWN, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+
+/// The press on `bar` is over: no button looks pressed.
+pub(crate) fn release_looks(bar: &mut Bar) {
+    for c in &mut bar.controls {
+        if c.state == ControlState::Pressed {
+            c.state = ControlState::Normal;
+        }
+    }
+}
 
 pub(crate) fn enabled(controls: &[Control]) -> impl Iterator<Item = &Control> {
     controls
@@ -114,8 +124,8 @@ pub(crate) fn main_button_held() -> bool {
     }
 }
 
-/// The answer to a text copy. True only after Windows took it.
-pub(crate) type TextAnswer = Box<dyn FnOnce(bool) + Send>;
+/// The answer to a text copy.
+pub(crate) type TextAnswer = Box<dyn FnOnce(CopyEnd) + Send>;
 
 /// A window's copy function, replaced by a stand-in in tests.
 pub(crate) type CopyText = fn(&str, TextAnswer);
@@ -124,17 +134,17 @@ pub(crate) type CopyText = fn(&str, TextAnswer);
 /// responsive even while another application holds the clipboard open.
 pub(crate) fn copy_text_then(who: &'static str, text: &str, answer: TextAnswer) {
     snip_output::clipboard::copy_text_then(text, move |result| {
-        if let Err(e) = result {
+        if let Err(e) = &result {
             warn!("{who}: cannot copy the text: {e}");
         }
-        answer(result.is_ok());
+        answer(CopyEnd::from(&result));
     });
 }
 
 /// The UI feedback for a pending copy. Replacing it, closing the window or
 /// leaving the tool discards just that feedback, never the requested copy.
 pub(crate) struct PendingText<T> {
-    done: Arc<OnceLock<bool>>,
+    done: Arc<OnceLock<CopyEnd>>,
     feedback: T,
 }
 
@@ -149,9 +159,9 @@ impl<T> PendingText<T> {
         let live = Arc::downgrade(&done);
         copy(
             text,
-            Box::new(move |copied| {
+            Box::new(move |ended| {
                 if let Some(done) = live.upgrade() {
-                    let _ = done.set(copied);
+                    let _ = done.set(ended);
                     if let Some(wake) = wake {
                         wake();
                     }
@@ -161,11 +171,11 @@ impl<T> PendingText<T> {
         Self { done, feedback }
     }
 
-    /// Once when successful, never on a failure. No waits or locks while pending.
-    pub(crate) fn take(pending: &mut Option<Self>) -> Option<T> {
-        let copied = *pending.as_ref()?.done.get()?;
+    /// Once when answered. No waits or locks while pending.
+    pub(crate) fn take(pending: &mut Option<Self>) -> Option<(CopyEnd, T)> {
+        let ended = *pending.as_ref()?.done.get()?;
         let finished = pending.take()?;
-        copied.then_some(finished.feedback)
+        Some((ended, finished.feedback))
     }
 }
 
@@ -205,17 +215,20 @@ mod tests {
         assert_eq!(PendingText::take(&mut first), None);
         drop(first);
         let (mut second, current) = ask(2);
-        old(true);
+        old(CopyEnd::Copied);
         assert_eq!(wakes.load(Ordering::Relaxed), 0);
         assert_eq!(PendingText::take(&mut second), None);
-        current(true);
+        current(CopyEnd::Copied);
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
-        assert_eq!(PendingText::take(&mut second), Some(2));
+        assert_eq!(PendingText::take(&mut second), Some((CopyEnd::Copied, 2)));
         assert_eq!(PendingText::take(&mut second), None);
         let (mut third, fail) = ask(3);
-        fail(false);
-        assert_eq!(PendingText::take(&mut third), None);
+        fail(CopyEnd::Failed);
+        assert_eq!(PendingText::take(&mut third), Some((CopyEnd::Failed, 3)));
         assert!(third.is_none());
-        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        let (mut fourth, newer) = ask(4);
+        newer(CopyEnd::Newer);
+        assert_eq!(PendingText::take(&mut fourth), Some((CopyEnd::Newer, 4)));
+        assert_eq!(wakes.load(Ordering::Relaxed), 3);
     }
 }

@@ -267,6 +267,21 @@ fn back_esc_and_close_leave_the_picker() {
     assert_eq!(e.tool(), Tool::Pen);
     gone(&e);
     click(&e, ControlId::ColorPick);
+    let format = centre(e.control_rect(ControlId::ColorFormat).unwrap());
+    let state = || {
+        picker_bar(&e)
+            .controls
+            .into_iter()
+            .find(|c| c.id == ControlId::ColorFormat)
+            .unwrap()
+            .state
+    };
+    send(&e, WM_LBUTTONDOWN, MK_LBUTTON, format);
+    assert_eq!(state(), ControlState::Pressed);
+    send(&e, WM_CAPTURECHANGED, 0, Point::default());
+    send(&e, WM_MOUSEMOVE, 0, Point::default());
+    assert_eq!(state(), ControlState::Normal);
+    assert!(!picker_bar(&e).menu_open());
     click(&e, ControlId::ColorFormat);
     press_key(&e, VK_ESCAPE.0);
     assert!(!picker_bar(&e).menu_open(), "Esc closes the menu first");
@@ -1034,5 +1049,163 @@ fn an_opening_flyout_and_a_toast_come_to_rest_whole() {
         if !toast {
             press_key(&e, VK_ESCAPE.0);
         }
+    }
+}
+
+#[test]
+fn alt_space_passes_through_without_firing_focused_controls() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
+    let e = picker_editor(false, PickerCopyFormat::Last);
+    let alt_space = || {
+        hold_keys_for_tests(&[]);
+        let result = e.state.borrow_mut().handle(
+            WM_SYSKEYDOWN,
+            WPARAM(usize::from(VK_SPACE.0)),
+            LPARAM(1 | (1 << 29)),
+        );
+        assert_eq!(result, None);
+    };
+    e.mark_modified_for_tests();
+    let rev = e.state.borrow().markup.doc.revision();
+    e.state.borrow_mut().markup.refresh_toolbar();
+    e.state.borrow_mut().row_focus = Some(ControlId::Undo);
+    alt_space();
+    assert_eq!(e.state.borrow().markup.doc.revision(), rev);
+    press_key(&e, VK_SPACE.0);
+    assert_ne!(e.state.borrow().markup.doc.revision(), rev);
+
+    click(&e, ControlId::More);
+    e.state.borrow_mut().focus_flyout(None);
+    alt_space();
+    assert!(e.flyout().is_some());
+    press_key(&e, VK_ESCAPE.0);
+    click(&e, ControlId::ColorPick);
+    e.state.borrow_mut().picker.as_mut().unwrap().focus = Some(ControlId::Back);
+    alt_space();
+    assert!(e.picker_bar().is_some());
+}
+
+fn toast_test_editor(animations: bool, with_qr: bool) -> (Editor, snip_render::Target, HANDLE) {
+    let e = Editor::open_with(
+        pattern(800, if with_qr { 2000 } else { 600 }),
+        None,
+        EditorOptions {
+            show: false,
+            auto_copy: true,
+            text: with_qr,
+            animations: Some(animations),
+            ..EditorOptions::default()
+        },
+    )
+    .unwrap();
+    if with_qr {
+        {
+            let mut s = e.state.borrow_mut();
+            s.text = TextActions::with_submit(true, keep_job);
+            s.zoom.factor = 2.0;
+            s.pan = PointF::default();
+        }
+        click(&e, ControlId::ScanText);
+        let (job, reply) = JOBS
+            .with(|j| j.borrow_mut().pop())
+            .expect("Scan text started a scan");
+        reply(Done {
+            token: job.token,
+            text: Ok(snip_text::Recognised::default()),
+            qr: vec![snip_ocr::QrHit {
+                text: "https://example.com".into(),
+                rect: rect(150, 0, 250, 5),
+            }],
+        });
+        pump();
+    }
+    let settled = Instant::now() + Duration::from_secs(2);
+    {
+        let mut s = e.state.borrow_mut();
+        s.frame_clock = Some(settled);
+        s.schedule();
+        while s.deferred {
+            s.paint_now().unwrap();
+        }
+    }
+    let (screen, mine) = {
+        let mut s = e.state.borrow_mut();
+        let size = s.target.as_ref().unwrap().size();
+        let mut screen = s.renderer.offscreen(size).unwrap();
+        s.paint_into(&mut screen, None).unwrap();
+        s.presented = Some(Vec::new());
+        let mine = s.target.as_ref().and_then(Target::frame_waitable).unwrap();
+        (screen, mine)
+    };
+    assert!(e.frame_waits().is_none(), "settled editor should be idle");
+    (e, screen, mine)
+}
+
+fn assert_toast_frame_matches(
+    e: &Editor,
+    screen: &mut snip_render::Target,
+    mine: HANDLE,
+    label: &str,
+) {
+    let wait = e
+        .frame_waits()
+        .unwrap_or_else(|| panic!("{label}: toast must queue a frame"));
+    assert_eq!(wait, mine, "{label}");
+    e.on_frame(Some(mine));
+    let parts = {
+        let mut s = e.state.borrow_mut();
+        match s.presented.replace(Vec::new()) {
+            Some(p) if p.is_empty() => panic!("{label}: frame presented nothing"),
+            p => p,
+        }
+    };
+    let s = e.state.borrow();
+    s.paint_into(screen, parts.as_deref()).unwrap();
+    let mut whole = s.renderer.offscreen(screen.size()).unwrap();
+    s.paint_into(&mut whole, None).unwrap();
+    assert_eq!(
+        screen.read_back().unwrap(),
+        whole.read_back().unwrap(),
+        "{label}: presented region missed toast or moved chips"
+    );
+}
+
+#[test]
+fn external_and_timer_toasts_paint_without_animations_and_redraw_moved_chips() {
+    let (e, mut screen, mine) = toast_test_editor(false, false);
+    e.say_pinned();
+    assert_toast_frame_matches(&e, &mut screen, mine, "say_pinned");
+    assert!(e.frame_waits().is_none());
+    e.say_pin_failed();
+    assert_toast_frame_matches(&e, &mut screen, mine, "say_pin_failed");
+    assert!(e.frame_waits().is_none());
+    e.folder_failed();
+    assert_toast_frame_matches(&e, &mut screen, mine, "folder_failed");
+    assert!(e.frame_waits().is_none());
+
+    let (e, mut screen, mine) = toast_test_editor(false, false);
+    let start = Instant::now();
+    {
+        let mut s = e.state.borrow_mut();
+        s.frame_clock = Some(start);
+        s.copy_hold = AUTO_COPY_HOLD;
+        redact_step(&mut s, redaction(20.0));
+        s.schedule();
+        s.paint_into(&mut screen, None).unwrap();
+        s.presented = Some(Vec::new());
+        s.frame_clock = Some(start + AUTO_COPY_HOLD);
+        s.fail_flatten = true;
+    }
+    send(&e, WM_TIMER, AUTO_COPY_TIMER, Point { x: 0, y: 0 });
+    assert_eq!(e.toast().as_deref(), Some("Something went wrong"));
+    assert_toast_frame_matches(&e, &mut screen, mine, "auto_copy_timer_fail_flatten");
+
+    for animations in [false, true] {
+        let (e, mut screen, mine) = toast_test_editor(animations, true);
+        let before = e.state.borrow().shown_chips()[0].rect;
+        e.say_pinned();
+        let after = e.state.borrow().shown_chips()[0].rect;
+        assert_ne!(after, before, "animations={animations}: chip should move");
+        assert_toast_frame_matches(&e, &mut screen, mine, "displaced_qr_chip");
     }
 }

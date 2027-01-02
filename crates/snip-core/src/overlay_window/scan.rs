@@ -458,7 +458,7 @@ impl State {
         let text = &self.text;
         let (said, effect) = s.markup.edit_drawing(|doc| edit(text, doc, at));
         self.drawn(effect, true);
-        self.show_note(redaction_kind(&said), said);
+        self.show_note(redaction_kind(&said, Some(&self.uia)), said);
     }
 
     /// The text menu's "Redact text": a box over each line of the selected words, one undo
@@ -525,13 +525,40 @@ impl State {
 
     pub(super) fn poll_text_copy(&mut self) {
         let Some(s) = &mut self.session else { return };
-        let Some(feedback) = PendingText::take(&mut s.copying_text) else {
+        let Some((ended, feedback)) = PendingText::take(&mut s.copying_text) else {
             return;
+        };
+        if ended == crate::app::CopyEnd::Newer {
+            return;
+        }
+        let ok = ended == crate::app::CopyEnd::Copied;
+        // This copy takes the message away that an earlier one failed.
+        if ok
+            && let Some(t) = &mut s.toast
+            && t.text == crate::record_flow::COPY_FAILED_TITLE
+            && t.dismissed.is_none()
+        {
+            let now = Instant::now();
+            t.dismissed = Some(now);
+            self.arm_extract_timer(now);
+            self.redraw();
+        }
+        let Some(s) = &mut self.session else { return };
+        let failed = |this: &mut Self, on| {
+            this.show_toast(
+                ToastKind::Problem,
+                crate::record_flow::COPY_FAILED_TITLE.into(),
+                on,
+            );
         };
         let button = match feedback {
             Confirmation::Caption => {
-                let effect = s.markup.caption_copied();
-                self.drawn(effect, false);
+                if ok {
+                    let effect = s.markup.caption_copied();
+                    self.drawn(effect, false);
+                } else if s.markup.editing_label() {
+                    failed(self, ToastOn::Toolbar);
+                }
                 return;
             }
             Confirmation::Words { extractor } => {
@@ -539,15 +566,32 @@ impl State {
                     && !s.is_picker()
                     && (extractor || s.markup.scan_text_on())
                 {
-                    self.show_note(ToastKind::Done, snip_text::QR_TEXT_COPIED.into());
+                    if ok {
+                        self.show_note(ToastKind::Done, snip_text::QR_TEXT_COPIED.into());
+                    } else {
+                        failed(self, scan_toast_on(extractor));
+                    }
                 }
                 return;
             }
-            Confirmation::Code(id) if shown_chips(s).iter().any(|c| c.copy.id == id) => id,
+            Confirmation::Code(id) if shown_chips(s).iter().any(|c| c.copy.id == id) => {
+                if !ok {
+                    s.copied.clear();
+                    let on = scan_toast_on(s.is_extractor());
+                    failed(self, on);
+                    return;
+                }
+                id
+            }
             Confirmation::Colour { button, colour }
                 if s.picker()
                     .is_some_and(|p| p.color == colour && p.format.value_id() == button) =>
             {
+                if !ok {
+                    s.copied.clear();
+                    failed(self, ToastOn::Bar);
+                    return;
+                }
                 button
             }
             _ => return,

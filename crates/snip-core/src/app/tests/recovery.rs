@@ -158,17 +158,12 @@ impl SaveProbe {
         });
     }
 
-    fn hidden_pin(&mut self) -> PinId {
+    pub(super) fn hidden_pin(&mut self) -> PinId {
         self.enable_hidden_pins();
         self.app.settings.screenshots.notification = Notification::Card;
-        self.app
-            .pins
-            .pin_bitmap(
-                &self.renderer,
-                &filled(32, 24, [1, 20, 30, 255]),
-                Point { x: 0, y: 0 },
-            )
-            .unwrap()
+        let image = filled(32, 24, [1, 20, 30, 255]);
+        let (pins, renderer) = (&mut self.app.pins, &self.renderer);
+        pins.pin_bitmap(renderer, &image, Point::default()).unwrap()
     }
 
     fn pin_snapshot(&mut self) -> PinId {
@@ -190,7 +185,7 @@ impl SaveProbe {
         pin
     }
 
-    fn use_software_renderer(&mut self) {
+    pub(super) fn use_software_renderer(&mut self) {
         let renderer = Rc::new(Renderer::new(snip_render::Backend::Software).unwrap());
         self.app.device_generation = renderer.generation();
         self.app.renderer = Some(renderer);

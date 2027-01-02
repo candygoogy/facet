@@ -2,6 +2,7 @@
 //! elements use the same commands and slider ranges as keyboard and pointer.
 use super::*;
 use crate::uia::{self, Act, Group, Key};
+use std::mem::discriminant;
 
 impl State {
     pub(super) fn automation_object(&mut self, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -25,7 +26,31 @@ impl State {
         {
             return;
         }
+        let view = self.automation_view();
+        if let Some(a) = &mut self.automation {
+            a.update(view, now, false);
+        }
+    }
+
+    fn automation_view(&self) -> uia::View {
         let origin = self.to_screen(Point { x: 0, y: 0 });
+        let tree = self.automation_tree(origin);
+        uia::View {
+            tree,
+            windows: vec![(
+                self.hwnd.0 as isize,
+                self.client_rect().translate(origin.x, origin.y),
+            )],
+            size: None,
+            keyboard: false,
+            video: None,
+        }
+    }
+
+    fn automation_tree(&self, origin: Point) -> uia::Tree {
+        if let Some(q) = &self.question {
+            return uia::Tree::dialog(&q.bar, &unsaved::UNSAVED, q.group, q.focus, origin);
+        }
         let toolbar = self.markup.shown_toolbar();
         let mut tree = uia::tree(&uia::Inputs {
             bar: None,
@@ -37,28 +62,28 @@ impl State {
         if let Some(bar) = toolbar {
             tree.editor(bar, self.markup.flyout.as_ref(), self.flyout_focus, origin);
         }
-        let view = uia::View {
-            tree,
-            windows: vec![(
-                self.hwnd.0 as isize,
-                self.client_rect().translate(origin.x, origin.y),
-            )],
-            size: None,
-            keyboard: false,
-            video: None,
-        };
-        if let Some(a) = &mut self.automation {
-            a.update(view, now, false);
-        }
+        tree
+    }
+
+    #[cfg(test)]
+    pub(super) fn sync_uia_for_test(&mut self) -> uia::Tree {
+        let view = self.automation_view();
+        let tree = view.tree.clone();
+        self.automation
+            .get_or_insert_with(Default::default)
+            .update(view, Instant::now(), false);
+        tree
     }
 
     pub(super) fn automation_act(&mut self, action: usize, uid: i32) {
-        let Some(Key::Control(Group::Toolbar, id)) =
-            self.automation.as_ref().and_then(|a| a.key_of(uid))
-        else {
+        let key = self.automation.as_ref().and_then(|a| a.key_of(uid));
+        let act = Act::of(action);
+        if self.asking() {
+            return self.question_act(key, act);
+        }
+        let Some(Key::Control(Group::Toolbar, id)) = key else {
             return;
         };
-        let act = Act::of(action);
         if matches!(id, ControlId::FrameItem(_) | ControlId::SpotItem(_)) {
             let Some(f) = &self.markup.flyout else { return };
             let Some(c) = f
@@ -80,7 +105,7 @@ impl State {
                     self.panel_value(id, n as u8);
                 }
             } else if matches!(act, Some(Act::Press | Act::Toggle)) {
-                self.click_flyout(id, r.centre());
+                self.press_flyout(id, r);
             }
             return;
         }
@@ -113,12 +138,14 @@ impl State {
                 self.focus_flyout(None);
             } else if id == ControlId::Frame && act == Act::Toggle {
                 // Toggle switches the frame itself on and off without toggling options.
+                let before = self.markup.flyout.as_ref().map(|f| discriminant(&f.kind));
                 self.toggle_frame();
                 self.markup.refresh_toolbar();
+                if self.flyout_focus.is_some() {
+                    self.focus_flyout(before);
+                }
             } else {
-                self.click_toolbar(id, false);
-                self.markup.refresh_toolbar();
-                self.focus_flyout(None);
+                self.press_row(id);
             }
         }
     }
@@ -262,8 +289,9 @@ mod tests {
     #[test]
     fn frame_uia_toggle_switches_frame_on_and_off_without_affecting_press_or_expand() {
         use windows::Win32::UI::Accessibility::{
-            ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, ToggleState_Off,
-            ToggleState_On,
+            ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IExpandCollapseProvider,
+            IToggleProvider, ToggleState_Off, ToggleState_On, UIA_ExpandCollapsePatternId,
+            UIA_TogglePatternId,
         };
         use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
 
@@ -272,32 +300,6 @@ mod tests {
         s.client = Size { w: 1400, h: 800 };
         s.relayout();
         let hwnd = s.hwnd;
-        let sync = |s: &mut State| {
-            let origin = s.to_screen(Point { x: 0, y: 0 });
-            let toolbar = s.markup.shown_toolbar();
-            let mut tree = uia::tree(&uia::Inputs {
-                bar: None,
-                toolbar,
-                focus: s.row_focus,
-                video: false,
-                window: None,
-            });
-            if let Some(bar) = toolbar {
-                tree.editor(bar, s.markup.flyout.as_ref(), s.flyout_focus, origin);
-            }
-            let bounds = s.client_rect().translate(origin.x, origin.y);
-            s.automation.get_or_insert_with(Default::default).update(
-                uia::View {
-                    tree,
-                    windows: vec![(hwnd.0 as isize, bounds)],
-                    size: None,
-                    keyboard: false,
-                    video: None,
-                },
-                Instant::now(),
-                false,
-            );
-        };
         let drain_act = |s: &mut State| {
             let mut msg = MSG::default();
             // SAFETY: thread queue peek for our own hidden test window.
@@ -313,21 +315,15 @@ mod tests {
             .as_bool();
             assert!(got, "expected WM_UIA_ACT from provider call");
             s.automation_act(msg.wParam.0, msg.lParam.0 as i32);
-            sync(s);
+            s.sync_uia_for_test();
         };
 
-        sync(&mut s);
+        s.sync_uia_for_test();
         let frame_uid = Key::Control(Group::Toolbar, ControlId::Frame).uid();
-        let toggle = s
-            .automation
-            .as_ref()
-            .unwrap()
-            .toggle_provider(hwnd, frame_uid);
-        let expand = s
-            .automation
-            .as_ref()
-            .unwrap()
-            .expand_collapse_provider(hwnd, frame_uid);
+        let uia = s.automation.as_ref().unwrap();
+        let toggle: IToggleProvider = uia.pattern(hwnd, frame_uid, UIA_TogglePatternId);
+        let expand: IExpandCollapseProvider =
+            uia.pattern(hwnd, frame_uid, UIA_ExpandCollapsePatternId);
 
         // SAFETY: live provider for the test window's model.
         unsafe {
@@ -372,11 +368,11 @@ mod tests {
         // Toggle the switch inside the panel via UIA Toggle too.
         let panel_toggle_uid =
             Key::Control(Group::Toolbar, ControlId::FrameItem(FrameItem::Toggle)).uid();
-        let panel_toggle = s
-            .automation
-            .as_ref()
-            .unwrap()
-            .toggle_provider(hwnd, panel_toggle_uid);
+        let panel_toggle: IToggleProvider =
+            s.automation
+                .as_ref()
+                .unwrap()
+                .pattern(hwnd, panel_toggle_uid, UIA_TogglePatternId);
         // SAFETY: live provider for the test window's model.
         unsafe {
             assert_eq!(
@@ -401,5 +397,59 @@ mod tests {
         }
         drain_act(&mut s);
         assert!(s.markup.flyout.is_none());
+    }
+
+    #[test]
+    fn uia_activation_moves_focus_off_disappearing_or_disabled_controls() {
+        use ControlId::{Crop, CropApply, CropCancel, Frame, Redo, Undo};
+        let e = super::super::spotlight::tests::editor();
+        let mut s = e.state.borrow_mut();
+        s.client = Size { w: 1400, h: 800 };
+        s.relayout();
+        s.sync_uia_for_test();
+        let act = |s: &mut State, id, action: Act| {
+            s.automation_act(action.wparam(), Key::Control(Group::Toolbar, id).uid());
+            let tree = s.sync_uia_for_test();
+            let focused = &tree.elements[tree.focus.unwrap()];
+            assert!(
+                focused.enabled,
+                "disabled focus after {id:?}: {:?}",
+                focused.key
+            );
+            focused.key
+        };
+        assert_eq!(
+            act(&mut s, Crop, Act::Press),
+            Key::Control(Group::Toolbar, CropApply)
+        );
+        act(&mut s, CropCancel, Act::Press);
+        act(&mut s, Frame, Act::Toggle);
+        assert_eq!(
+            act(&mut s, Undo, Act::Press),
+            Key::Control(Group::Toolbar, Redo)
+        );
+        act(&mut s, Frame, Act::Toggle);
+        act(&mut s, Frame, Act::Expand);
+        let slider = ControlId::FrameItem(FrameItem::Slider(FrameSlider::Space));
+        assert_eq!(
+            act(&mut s, slider, Act::Focus),
+            Key::Control(Group::Toolbar, slider)
+        );
+        act(&mut s, Frame, Act::Toggle);
+
+        act(&mut s, ControlId::Spotlight, Act::Press);
+        let mut p = s.picture_area().centre();
+        assert!(s.spot_down(p, false));
+        p.x += 40;
+        p.y += 40;
+        s.spot_up(p, false);
+        assert!(s.markup.doc.spotlight().is_some());
+        s.sync_uia_for_test();
+        act(
+            &mut s,
+            ControlId::SpotItem(snip_render::SpotItem::Clear),
+            Act::Press,
+        );
+        assert!(s.markup.doc.spotlight().is_none());
     }
 }

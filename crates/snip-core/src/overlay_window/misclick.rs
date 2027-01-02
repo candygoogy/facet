@@ -88,30 +88,20 @@ impl State {
         shows: Duration,
         taker: super::Taker,
     ) -> bool {
-        if self.session.is_none() {
+        let Some(s) = &self.session else {
             return false;
-        }
+        };
         let now = Instant::now();
-        let (bounds, scale, zone_rect) = match anchor {
-            HintAnchor::Pointer(p) => {
-                let monitor = self.layout.nearest(p);
-                (monitor.bounds, monitor.scale_percent, None)
-            }
+        let scale = s.bar.scale_percent;
+        let (bounds, zone_rect) = match anchor {
+            HintAnchor::Pointer(p) => (self.layout.nearest(p).bounds, None),
             HintAnchor::Zone(zone) => {
-                let current = self
-                    .session
-                    .as_ref()
-                    .and_then(|s| s.marks_motion.zone_line(now))
-                    .map_or(zone, |z| z.rect);
+                let current = s.marks_motion.zone_line(now).map_or(zone, |z| z.rect);
                 let monitor = self.layout.nearest(Point {
                     x: current.left,
                     y: current.top,
                 });
-                let scale = self
-                    .session
-                    .as_ref()
-                    .map_or(monitor.scale_percent, |s| s.bar.scale_percent);
-                (monitor.bounds, scale, Some(current))
+                (monitor.bounds, Some(current))
             }
         };
         let text_px = self.hint_width(&text, crumb, scale);

@@ -550,6 +550,7 @@ impl App {
                     closed = closed.len(),
                     "pin: the graphics device was lost; pins without a picture yet closed"
                 );
+                self.recover_masked(&closed);
             }
         }
         for e in &self.editors {

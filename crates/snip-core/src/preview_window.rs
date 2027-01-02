@@ -70,6 +70,7 @@ const NAME: PCWSTR = w!("Captured screen area");
 /// The name of a recording's card.
 const CLIP_NAME: PCWSTR = w!("Screen recording");
 
+mod look;
 mod sharing;
 
 /// The state the window procedure changes.
@@ -96,6 +97,7 @@ struct Inner {
     dark: bool,
     accent: [u8; 4],
     surface: Surface,
+    contrast_seen: u32,
     /// Top-left of the window at rest, on the virtual desktop, and the scale there.
     origin: Point,
     scale: u32,
@@ -807,6 +809,7 @@ impl Fresh<'_> {
                 dark: self.dark,
                 accent: accent_color_for_theme(self.dark),
                 surface,
+                contrast_seen: snip_render::contrast::generation(),
                 origin: Point {
                     x: card.left,
                     y: card.top,
@@ -1180,8 +1183,8 @@ fn handle(
     }
     let handled = Some(LRESULT(0));
     match msg {
-        WM_SETTINGCHANGE => {
-            set_motion(&mut inner, animations_enabled());
+        m if crate::is_look_msg(m) => {
+            look::refresh(&mut inner, hwnd, m, lp.0);
             (None, None)
         }
         WM_TIMER if shared.stay_timer.matches(wp.0) => {
@@ -1360,22 +1363,6 @@ fn hide_tip(inner: &mut Inner, hwnd: HWND, timer: &CardTimer) {
     if inner.tip.shown.take().is_some() {
         inner.tip.motion.update(None, Instant::now());
         inner.tip.moving = inner.animate;
-        inner.stale = true;
-    }
-}
-
-fn set_motion(inner: &mut Inner, on: bool) {
-    if inner.animate == on {
-        return;
-    }
-    inner.animate = on;
-    inner.tip.motion.set_enabled(on);
-    if !on {
-        inner.picture_since = None;
-        inner.tip.moving = false;
-        inner.looks = PreviewLooks::default();
-        inner.looks_moving = false;
-        sync_looks(inner);
         inner.stale = true;
     }
 }

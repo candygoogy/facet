@@ -281,7 +281,7 @@ pub(crate) fn finish_cold_open(
     })
 }
 
-fn open_error_toast(error: OpenFailure) -> &'static str {
+pub(crate) fn open_error_toast(error: OpenFailure) -> &'static str {
     match error {
         OpenFailure::UnsupportedKind => "Facet can\u{2019}t open this kind of file",
         OpenFailure::MissingWebpCodec => "WebP pictures need Windows\u{2019} WebP Image Extension",

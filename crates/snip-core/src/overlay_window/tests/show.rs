@@ -4,6 +4,7 @@ use super::*;
 use snip_render::MarksSet;
 
 mod orders;
+mod shell_dismiss;
 
 /// Keep the graphics device across a table of cases. Each gets its own hidden windows,
 /// foreground jobs and session, even after a case that cancels a pending job.

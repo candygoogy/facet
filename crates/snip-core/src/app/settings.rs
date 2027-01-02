@@ -713,6 +713,12 @@ impl App {
             }
         }
         let (a, b) = (&old.screenshots, &self.settings.screenshots);
+        let format = saving::save_as_format(b);
+        if saving::save_as_format(a) != format {
+            for e in &self.editors {
+                e.set_save_as_format(format);
+            }
+        }
         let picker = (b.picker_copy_on_click, b.picker_copy_format);
         if (a.picker_copy_on_click, a.picker_copy_format) != picker {
             for e in &self.editors {

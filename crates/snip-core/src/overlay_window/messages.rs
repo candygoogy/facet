@@ -437,14 +437,16 @@ impl State {
                 let vk = wp.0 as u16;
                 // Bit 30 also covers a letter already down when the overlay opened.
                 let repeat = lp.0 & (1 << 30) != 0;
+                let ctrl = key_down(VK_CONTROL.0);
+                // Alt with Ctrl arrives as WM_KEYDOWN too.
+                let alt = msg == WM_SYSKEYDOWN || (ctrl && key_down(VK_MENU.0));
                 if is_ctrl(vk) {
                     if !repeat {
                         self.on_ctrl(true);
                     }
                 } else if self.image_key(vk)
-                    && (repeat || key_down(VK_MENU.0) || key_down(VK_LWIN.0) || key_down(VK_RWIN.0))
+                    && (repeat || alt || key_down(VK_LWIN.0) || key_down(VK_RWIN.0))
                 {
-                    // Alt with Ctrl can arrive as WM_KEYDOWN too.
                     self.cancel_zone_shortcut();
                 }
                 let typing = self
@@ -455,14 +457,15 @@ impl State {
                     self.on_alt_down(repeat);
                 }
                 // One press, one action: held on a menu row, Enter must not go on to copy
-                // what the row selected.
-                if repeat && !typing && (vk == VK_RETURN.0 || vk == VK_SPACE.0) {
+                // what the row selected. Let system Space cancel a fresh Alt tap.
+                let action = vk == VK_RETURN.0 || (vk == VK_SPACE.0 && (!alt || ctrl));
+                if repeat && !typing && action {
                     return Some(LRESULT(0));
                 }
                 let mods = Mods {
-                    ctrl: key_down(VK_CONTROL.0),
+                    ctrl,
                     shift: key_down(VK_SHIFT.0),
-                    alt: msg == WM_SYSKEYDOWN,
+                    alt,
                 };
                 self.on_key(vk, mods).then_some(LRESULT(0))
             }

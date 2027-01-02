@@ -693,16 +693,14 @@ impl State {
         let answers = std::mem::take(&mut *lock(&self.answers.list));
         for (manual, copied) in answers {
             if let Some(ticket) = manual {
-                match copied {
-                    CopyEnd::Copied => {
-                        if let Some((latest, message)) = self.picture_notice
-                            && ticket == latest
-                        {
-                            self.show_toast(ToastKind::Done, message.into());
-                        }
+                if let Some((latest, message)) = self.picture_notice
+                    && ticket == latest
+                {
+                    match copied {
+                        CopyEnd::Copied => self.show_toast(ToastKind::Done, message.into()),
+                        CopyEnd::Newer => {}
+                        CopyEnd::Failed => self.show_toast(ToastKind::Problem, COPY_FAILED.into()),
                     }
-                    CopyEnd::Newer => {}
-                    CopyEnd::Failed => self.show_toast(ToastKind::Problem, COPY_FAILED.into()),
                 }
             } else if self.auto.answered() {
                 if self.auto_copy {
@@ -773,23 +771,11 @@ impl State {
             .as_deref()
             .and_then(Path::parent)
             .map(Path::to_path_buf);
-        let suggested = self
-            .file
-            .as_deref()
-            .and_then(Path::file_name)
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| {
-                snip_output::file_name(Kind::Screenshot, crate::app::local_now(), "png")
-            });
-        let suggested = if self.markup.doc.frame().is_some() && !self.file_framed {
-            let stem = Path::new(&suggested)
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy();
-            format!("{stem} - framed.png")
-        } else {
-            suggested
-        };
+        let suggested = crate::app::save_as_name(
+            self.save_as_format,
+            self.file.as_deref(),
+            self.markup.doc.frame().is_some() && !self.file_framed,
+        );
         let Some((path, format)) =
             snip_output::save_as_dialog_in(self.hwnd.0 as isize, &suggested, folder.as_deref())
         else {

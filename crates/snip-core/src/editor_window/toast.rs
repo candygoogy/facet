@@ -1,6 +1,7 @@
 //! Toasts and tooltips.
 
 use super::*;
+use crate::record_flow::COPY_FAILED_TITLE;
 
 /// A message's toast while it shows ([`State::show_toast`]).
 pub(super) struct ShownToast {
@@ -11,8 +12,10 @@ pub(super) struct ShownToast {
     pub(super) text: Cow<'static, str>,
     /// Its text measured, and the scale it was measured at.
     measured: (ToastText, u32),
+    /// The bottom of the picker's bar when it appeared: it goes below that.
+    under: i32,
     /// When a flyout or a menu opened and took its place: it fades out from then.
-    dismissed: Option<Instant>,
+    pub(super) dismissed: Option<Instant>,
 }
 
 impl State {
@@ -34,6 +37,7 @@ impl State {
             kind,
             text,
             measured: (measured, self.scale),
+            under: self.picker.as_ref().map_or(0, |p| p.bar.rect.bottom),
             dismissed: None,
         });
         // Reserve the note's resting place before reading its backdrop. Keep the
@@ -51,6 +55,10 @@ impl State {
         }
         self.make_toast_scene();
         self.toast_frame();
+        // Callers outside the window procedure skip `after_message()`; queue a frame so
+        // the toast and any displaced QR chips paint even with animations off.
+        self.schedule_pending = true;
+        self.deferred = true;
     }
 
     /// A flyout or a menu opened: the toast showing gives way, the Windows way, fading out
@@ -62,6 +70,17 @@ impl State {
         {
             t.dismissed = Some(now);
             self.toast_frame();
+        }
+    }
+
+    /// A text was copied: the message that an earlier copy failed goes.
+    pub(super) fn text_copied(&mut self) {
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text == COPY_FAILED_TITLE)
+        {
+            self.dismiss_toast();
         }
     }
 
@@ -117,16 +136,18 @@ impl State {
         );
     }
 
-    /// The toast now: 8 DIPs under the command row, centred in the window, over the canvas.
+    /// The toast now: 8 DIPs under the command row or the picker's bar, centred in the
+    /// window, over the canvas.
     pub(super) fn toast_shown(&self) -> Option<BarToast<'_>> {
         let t = self.toast.as_ref()?;
         let canvas = self.canvas();
+        let (text, at) = t.measured;
         let anchor = ToastAnchor {
             bar: Rect {
                 left: canvas.left,
                 top: 0,
                 right: canvas.right,
-                bottom: canvas.top,
+                bottom: canvas.top.max(t.under * self.scale as i32 / at as i32),
             },
             side: ToastSide::Below,
         };
@@ -134,8 +155,9 @@ impl State {
             kind: t.kind,
             text: &t.text,
         };
-        let (text, at) = t.measured;
-        let text = text.rescaled(at, self.scale);
+        let text = text
+            .rescaled(at, self.scale)
+            .fit(&t.text, canvas, self.scale);
         let since = self.frame_now().saturating_duration_since(t.since);
         let dismissed = t.dismissed.map(|d| d.saturating_duration_since(t.since));
         bar_toast(
@@ -156,7 +178,7 @@ impl State {
     pub(super) fn toast_frame(&mut self) {
         let Some(t) = &self.toast else { return };
         let since = self.frame_now().saturating_duration_since(t.since);
-        let hold = t.kind.hold();
+        let hold = t.kind.hold_for(&t.text);
         let dismissed = t.dismissed.map(|d| d.saturating_duration_since(t.since));
         let Some(shown) = self.toast_shown() else {
             self.toast = None;

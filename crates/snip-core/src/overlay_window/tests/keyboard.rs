@@ -117,6 +117,13 @@ fn annotation_quick_markup_copies_the_active_draft_without_a_caret() {
                 Some(LRESULT(0))
             );
         }
+        // Alt+Space neither finishes the draft nor activates its menu's Undo.
+        assert!(state.on_key(VK_SPACE.0, ALT));
+        assert!(state.session.as_ref().unwrap().markup.editing_label());
+        assert!(state.on_key(0x5D, NO_MODS));
+        assert!(state.on_key(VK_SPACE.0, ALT));
+        assert!(state.session.as_ref().unwrap().markup.caption_menu_open());
+        assert!(state.on_key(VK_ESCAPE.0, NO_MODS));
         // Alt+0169 composes a single character when Alt is released.
         for digit in [0, 1, 6, 9] {
             state.on_key(0x60 + digit, ALT);
@@ -140,50 +147,64 @@ fn annotation_quick_markup_copies_the_active_draft_without_a_caret() {
     assert!(label.rect.right <= 801.0 && label.rect.bottom <= 601.0);
 }
 
-/// The first point of the overlay's last drawn shape.
-fn shape_corner(overlay: &Overlay) -> (f32, f32) {
+fn shape_state(overlay: &Overlay) -> ((f32, f32), f32) {
     let state = overlay.state.borrow();
     let s = state.session.as_ref().unwrap();
     match s.markup.doc.objects().last() {
-        Some((_, snip_draw::Object::Shape(shape))) => (shape.a.x, shape.a.y),
+        Some((_, Object::Shape(shape))) => ((shape.a.x, shape.a.y), shape.angle),
         _ => panic!("no shape drawn"),
     }
 }
 
-#[test]
-fn with_a_shape_selected_the_arrows_edit_it_before_anything_else() {
-    let (mut overlay, _layout) = overlay_with_the_pen();
+fn selected_shape() -> Overlay {
+    let (mut overlay, _) = overlay_with_the_pen();
     overlay.state.borrow_mut().pointer_now = || POINTER.get();
-    // A rectangle from 300,300 to 500,400 inside the selection; it stays selected.
     let shapes = toolbar_button(&overlay, ControlId::Shapes);
     overlay.state.borrow_mut().on_down(shapes);
     overlay.state.borrow_mut().on_up(shapes);
     pointer_drag(&overlay, at(300, 300), at(500, 400));
     settle_frames(&mut overlay);
     assert_eq!(objects(&overlay), 1);
-    let (x, y) = shape_corner(&overlay);
+    overlay
+}
+
+#[test]
+fn with_a_shape_selected_the_arrows_edit_it_before_anything_else() {
+    let mut overlay = selected_shape();
+    let ((x, y), _) = shape_state(&overlay);
     // An arrow moves the shape a pixel, Ctrl ten; the pointer stays where it is.
     assert!(press(&mut overlay, VK_RIGHT.0, NO_MODS));
     assert!(press(&mut overlay, VK_DOWN.0, CTRL));
     assert_eq!(CURSOR_MOVED.get(), None);
-    assert_eq!(shape_corner(&overlay), (x + 1.0, y + 10.0));
+    assert_eq!(shape_state(&overlay).0, (x + 1.0, y + 10.0));
     // Alt+Down stays the mode drop-down's: the shape does not turn.
     press(&mut overlay, VK_DOWN.0, ALT);
-    let angle = match overlay
-        .state
-        .borrow()
-        .session
-        .as_ref()
-        .unwrap()
-        .markup
-        .doc
-        .objects()
-        .last()
-    {
-        Some((_, snip_draw::Object::Shape(shape))) => shape.angle,
-        _ => panic!("no shape drawn"),
+    assert_eq!(shape_state(&overlay).1, 0.0);
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn ctrl_alt_arrows_via_wm_keydown_rotate_shape_without_moving_it() {
+    let mut overlay = selected_shape();
+    let send_keydown = |o: &Overlay, held: &[u16], vk: u16| {
+        crate::win_input::hold_keys_for_tests(held);
+        let mut state = o.state.borrow_mut();
+        let hwnd = state.windows[0].hwnd;
+        state.handle_message(hwnd, WM_KEYDOWN, WPARAM(vk.into()), LPARAM(0));
+        crate::win_input::hold_keys_for_tests(&[]);
     };
-    assert_eq!(angle, 0.0);
+
+    let (start, _) = shape_state(&overlay);
+    let ctrl_alt = &[VK_CONTROL.0, VK_MENU.0];
+    send_keydown(&overlay, ctrl_alt, VK_RIGHT.0);
+    assert_eq!(shape_state(&overlay), (start, 15.0_f32.to_radians()));
+    send_keydown(&overlay, ctrl_alt, VK_LEFT.0);
+    assert_eq!(shape_state(&overlay), (start, 0.0));
+    send_keydown(&overlay, &[VK_CONTROL.0], VK_RIGHT.0);
+    let moved = (start.0 + 10.0, start.1);
+    assert_eq!(shape_state(&overlay), (moved, 0.0));
+    send_keydown(&overlay, ctrl_alt, VK_DOWN.0);
+    assert_eq!(shape_state(&overlay), (moved, 0.0));
     settle_frames(&mut overlay);
 }
 

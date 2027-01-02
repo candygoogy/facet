@@ -49,13 +49,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_HIDE, SW_SHOWNA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
     SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_DWMCOLORIZATIONCOLORCHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_SETFOCUS, WM_SETTINGCHANGE,
-    WM_SYSCOMMAND, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-    WindowFromPoint,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -1227,21 +1226,17 @@ fn read_look() -> ChromeLook {
 
 /// A window of ours heard `msg`: after one that may change Windows' theme or accent the look
 /// is read again when next needed. (The overlay drops its own cache on the same messages.)
-fn forget_look(msg: u32) {
-    let contrast = CONTRAST_SEEN.with(|seen| {
+fn forget_look(msg: u32, lp: isize) -> bool {
+    let changed = CONTRAST_SEEN.with(|seen| {
         let mut g = seen.get();
-        let heard = snip_render::contrast::heard(msg, &mut g);
+        let (changed, _) = crate::look_changed(msg, lp, &mut g);
         seen.set(g);
-        heard
+        changed
     });
-    if contrast
-        || matches!(
-            msg,
-            WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED | WM_THEMECHANGED
-        )
-    {
+    if changed {
         LOOK.set(None);
     }
+    changed
 }
 
 /// Makes the chrome of the pin window `pin` (whose layer is `layer`): its window, owned by
@@ -1610,11 +1605,12 @@ pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point) {
         warn!("pin: cannot zoom: {e}");
     }
     {
+        let painter = s.painter.borrow();
         let chrome = s.chrome.borrow();
         if let Some(c) = chrome.as_ref() {
             // Laid out for the new size before the commit, so the ring moves with it.
             let _ = c.layer.layout(
-                None,
+                painter.as_deref(),
                 view.size(),
                 placed.around,
                 snip_render::window::frame_scale(hwnd.0 as isize),
@@ -2244,7 +2240,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     // SAFETY: GWLP_USERDATA holds the pointer `PinWindow::new` stored, alive until
     // WM_NCDESTROY takes it back; zero before.
     let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const PinState;
-    forget_look(msg);
+    let look_changed = forget_look(msg, lp.0);
     if msg == WM_NCDESTROY {
         if !raw.is_null() {
             // SAFETY: the pointer from `Rc::into_raw`, alive until taken back just below.
@@ -2271,6 +2267,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     };
     if msg == WM_SETTINGCHANGE {
         animations_changed(&s, snip_win::animations_enabled());
+    }
+    if look_changed {
+        let mut notes = s.notes.borrow_mut();
+        if !notes
+            .iter()
+            .any(|n| matches!(n, Note::Event(PinEvent::LookChanged)))
+        {
+            notes.push_back(Note::Event(PinEvent::LookChanged));
+            crate::wake_for_look(hwnd);
+        }
     }
     match handle(hwnd, &s, msg, wp, lp) {
         Some(r) => r,

@@ -8,7 +8,7 @@ use std::mem::{Discriminant, discriminant};
 
 use snip_draw::{Effect, bounds};
 use snip_geometry::{PointF, Rect};
-use snip_render::{ControlId, ControlState, FlyoutKind};
+use snip_render::{ControlId, FlyoutKind};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
@@ -89,31 +89,25 @@ impl State {
             }
             v if v == VK_UP.0 || v == VK_DOWN.0 => true,
             v if v == VK_RETURN.0 || v == VK_SPACE.0 => {
-                let before = self.markup.flyout.as_ref().map(|f| discriminant(&f.kind));
-                self.click_toolbar(id, false);
-                self.markup.refresh_toolbar();
-                // The row turned into the crop bar or back: the focus goes to its first
-                // button. A button the press disabled (Undo with nothing left to undo)
-                // hands it on to the next enabled one, as WinUI moves the focus off a
-                // control that becomes disabled.
-                if !self.row_has(id) {
-                    self.row_focus = self
-                        .markup
-                        .shown_toolbar()
-                        .map(|b| b.next_focus(None, false));
-                } else if let Some(bar) = self.markup.shown_toolbar()
-                    && bar
-                        .controls
-                        .iter()
-                        .any(|c| c.id == id && c.state == ControlState::Disabled)
-                {
-                    self.row_focus = Some(bar.next_focus(Some(id), false));
-                }
-                self.focus_flyout(before);
+                self.press_row(id);
                 true
             }
             _ => false,
         }
+    }
+
+    pub(super) fn press_row(&mut self, id: ControlId) {
+        let before = self.markup.flyout.as_ref().map(|f| discriminant(&f.kind));
+        self.click_toolbar(id, false);
+        self.markup.refresh_toolbar();
+        // A disabled button hands focus to its next neighbour. If the row
+        // changed and the button vanished, start at the first enabled one.
+        if let Some(bar) = self.markup.shown_toolbar()
+            && !enabled(&bar.controls).any(|c| c.id == id)
+        {
+            self.row_focus = Some(bar.next_focus(Some(id), false));
+        }
+        self.focus_flyout(before);
     }
 
     /// A key in the open flyout: Down, Right and Tab move the focus to the next enabled
@@ -153,11 +147,15 @@ impl State {
         let Some((id, r)) = at.map(|i| items[i]) else {
             return false;
         };
-        let before = Some(discriminant(&f.kind));
+        self.press_flyout(id, r);
+        true
+    }
+
+    pub(super) fn press_flyout(&mut self, id: ControlId, r: Rect) {
+        let before = self.markup.flyout.as_ref().map(|f| discriminant(&f.kind));
         self.click_flyout(id, r.centre());
         self.markup.refresh_toolbar();
         self.focus_flyout(before);
-        true
     }
 
     /// A key on the open flyout's focused slider: Left and Right step it, Home and End

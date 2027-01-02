@@ -70,6 +70,7 @@ impl App {
         };
         let window = Editor::open_while(picture, file, options, still_waiting)?;
         window.set_imported_name(imported_name);
+        window.set_save_as_format(saving::save_as_format(&self.settings.screenshots));
         window.set_png_copies(Rc::clone(&self.png_copies));
         let unsaved = window.needs_save_on_exit();
         self.editors.push(window);

@@ -57,16 +57,16 @@ use windows::Win32::UI::Accessibility::{
     UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_ComboBoxControlTypeId,
     UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_E_ELEMENTNOTAVAILABLE,
     UIA_E_ELEMENTNOTENABLED, UIA_ExpandCollapseExpandCollapseStatePropertyId,
-    UIA_ExpandCollapsePatternId, UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId,
-    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
-    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID,
-    UIA_RangeValuePatternId, UIA_SliderControlTypeId, UIA_TogglePatternId,
-    UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId, UIA_WindowControlTypeId,
-    UIA_WindowPatternId, UiaAppendRuntimeId, UiaClientsAreListening, UiaDisconnectProvider,
-    UiaHostProviderFromHwnd, UiaRaiseAutomationEvent, UiaRaiseAutomationPropertyChangedEvent,
-    UiaRaiseNotificationEvent, UiaRect, UiaReturnRawElementProvider, UiaRootObjectId,
-    WindowInteractionState, WindowInteractionState_Running, WindowVisualState,
-    WindowVisualState_Normal,
+    UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
+    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+    UIA_IsKeyboardFocusablePropertyId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
+    UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_RangeValuePatternId, UIA_SliderControlTypeId,
+    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId,
+    UIA_WindowControlTypeId, UIA_WindowPatternId, UiaAppendRuntimeId, UiaClientsAreListening,
+    UiaDisconnectProvider, UiaHostProviderFromHwnd, UiaRaiseAutomationEvent,
+    UiaRaiseAutomationPropertyChangedEvent, UiaRaiseNotificationEvent, UiaRect,
+    UiaReturnRawElementProvider, UiaRootObjectId, WindowInteractionState,
+    WindowInteractionState_Running, WindowVisualState, WindowVisualState_Normal,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_CLOSE};
 use windows::core::{BOOL, BSTR, Error, HRESULT, IUnknown, implement};
@@ -104,6 +104,8 @@ pub(crate) const ANNOUNCE_EVERY: Duration = Duration::from_millis(500);
 pub(crate) enum Role {
     /// A bar holding controls.
     ToolBar,
+    /// A question that owns focus until Tab moves to its buttons.
+    Dialog,
     /// A button that acts once.
     Button,
     /// A button that stays on or off: a tool, a switch.
@@ -125,6 +127,7 @@ impl Role {
         match self {
             Role::Slider(..) => UIA_SliderControlTypeId,
             Role::ToolBar => UIA_ToolBarControlTypeId,
+            Role::Dialog => UIA_GroupControlTypeId,
             Role::Button | Role::Toggle | Role::MenuButton => UIA_ButtonControlTypeId,
             Role::ComboBox => UIA_ComboBoxControlTypeId,
             Role::MenuItem => UIA_MenuItemControlTypeId,
@@ -142,6 +145,9 @@ impl Role {
 pub(crate) enum Group {
     /// The capture bar (or the colour picker's bar in its place).
     Bar,
+    /// The editor's unsaved-changes question, by its number: an answer meant for one never
+    /// reaches the next.
+    Question(u32),
     /// The open drop-down's menu.
     Menu,
     /// The Quick markup toolbar, or the Record side's Start bar.
@@ -207,6 +213,35 @@ pub(crate) struct Tree {
 }
 
 impl Tree {
+    pub(crate) fn dialog(
+        bar: &Bar,
+        content: &snip_render::DialogContent,
+        group: Group,
+        focus: Option<ControlId>,
+        origin: Point,
+    ) -> Self {
+        let at = |r: Rect| r.translate(origin.x, origin.y);
+        let key = Key::Bar(group);
+        let mut dialog = root_element(key, content.title.into(), Role::Dialog, at(bar.rect));
+        dialog.help = Some(content.message);
+        let mut tree = Self {
+            elements: vec![dialog],
+            focus: Some(0),
+            editor_window: true,
+            flyout_item: None,
+        };
+        for (c, &(id, label)) in bar.controls.iter().zip(content.buttons) {
+            let key = Key::Control(group, id);
+            let mut button = root_element(key, label.into(), Role::Button, at(c.rect));
+            button.parent = Some(0);
+            if focus == Some(id) {
+                tree.focus = Some(tree.elements.len());
+            }
+            tree.elements.push(button);
+        }
+        tree
+    }
+
     pub(crate) fn flyout(&mut self, f: &snip_render::Flyout, focus: Option<ControlId>) {
         use snip_draw::BlurToolLook;
         let owner = crate::markup::flyout_owner(f.kind);
@@ -223,6 +258,10 @@ impl Tree {
         let (name, _) = spoken(c, false);
         self.flyout_item = Some(if let Some(on) = f.switch(c.id) {
             format!("{name}, {}", if on { "on" } else { "off" }).into()
+        } else if c.id == ControlId::ZoomLevel
+            && let Some(percent) = f.zoom_percent
+        {
+            format!("{name}, {percent}%").into()
         } else if let Some(slider) = f.slider_for(c.id) {
             let value = slider.value.round() as i32;
             match c.id {
@@ -1313,47 +1352,22 @@ impl Uia {
     /// Announces the selection size during a pointer drag at most once per [`ANNOUNCE_EVERY`],
     /// without rebuilding the element tree or locking the shared model.
     pub(crate) fn update_size(&mut self, size: Option<SelSize>, now: Instant) {
-        let Some(s) = self.sizes.changed(size, now) else {
-            return;
-        };
-        let Some((_, r)) = self.roots.first() else {
-            return;
-        };
-        notify(
-            r,
-            &s.text(),
-            NotificationKind_Other,
-            NotificationProcessing_MostRecent,
-            "SelectionAreaChanged",
-        );
+        if let Some(s) = self.sizes.changed(size, now) {
+            self.announce(&s.text(), "SelectionAreaChanged");
+        }
+    }
+
+    pub(crate) fn announce(&self, text: &str, activity: &str) {
+        if let Some((_, r)) = self.roots.first() {
+            let processing = NotificationProcessing_MostRecent;
+            notify(r, text, NotificationKind_Other, processing, activity);
+        }
     }
 
     /// The key of the element `uid` names now, for a [`WM_UIA_ACT`].
     pub(crate) fn key_of(&self, uid: i32) -> Option<Key> {
         let m = self.shared.lock().ok()?;
         m.tree.by_uid(uid).map(|i| m.tree.elements[i].key)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn toggle_provider(&self, hwnd: HWND, uid: i32) -> IToggleProvider {
-        use windows::core::Interface;
-        let simple: IRawElementProviderSimple = node(&self.shared, hwnd.0 as isize, uid).into();
-        // SAFETY: Node_Impl::GetPatternProvider returns a live IToggleProvider when supported.
-        unsafe { simple.GetPatternProvider(UIA_TogglePatternId) }
-            .unwrap()
-            .cast()
-            .unwrap()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn expand_collapse_provider(&self, hwnd: HWND, uid: i32) -> IExpandCollapseProvider {
-        use windows::core::Interface;
-        let simple: IRawElementProviderSimple = node(&self.shared, hwnd.0 as isize, uid).into();
-        // SAFETY: Node_Impl::GetPatternProvider returns a live IExpandCollapseProvider when supported.
-        unsafe { simple.GetPatternProvider(UIA_ExpandCollapsePatternId) }
-            .unwrap()
-            .cast()
-            .unwrap()
     }
 
     /// The overlay as it is now (`settle`: a drag or a key just ended). The model takes

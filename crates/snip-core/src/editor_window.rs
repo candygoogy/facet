@@ -49,7 +49,7 @@ use snip_geometry::{
 };
 use snip_ocr::Done;
 use snip_output::save::Replacement;
-use snip_output::{ClipTicket, Kind, SaveOutcome};
+use snip_output::{ClipTicket, SaveOutcome};
 use snip_render::window::transient::{primary_work_area, work_area_for};
 use snip_render::window::{
     frame_client_size, frame_outer_for, frame_scale, mica_or_solid, register_frame_class,
@@ -80,7 +80,7 @@ use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient, ValidateRect};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT,
+    ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetForegroundWindow,
@@ -241,7 +241,7 @@ pub(crate) const SAVE_EXISTS: &str = "Couldn\u{2019}t save: another file already
 /// See [`SAVE_FAILED`]: `ErrorCopyToClipboard`.
 const COPY_FAILED: &str = "Couldn\u{2019}t copy that image.";
 /// As the two above, for "Pin to screen".
-const PIN_FAILED: &str = "Couldn\u{2019}t pin that image.";
+pub(crate) const PIN_FAILED: &str = "Couldn\u{2019}t pin that image.";
 /// See [`SAVE_FAILED`]: `ErrorSomethingWentWrong` (the automatic copy of an
 /// edit could not make its picture).
 const SOMETHING_WENT_WRONG: &str = "Something went wrong.";
@@ -444,6 +444,7 @@ struct State {
     imported_name: Option<Arc<str>>,
     /// Whether `file` was written with Frame on.
     file_framed: bool,
+    save_as_format: ImageFormat,
     source: EditorSource,
     capture: Option<u64>,
     markup: Markup,
@@ -1078,6 +1079,8 @@ impl State {
                 self.markup.label_char(wp.0 as u16);
                 Some(LRESULT(0))
             }
+            // Alt+Space belongs to the window menu, even with a control focused.
+            WM_SYSKEYDOWN if wp.0 == usize::from(VK_SPACE.0) && lp.0 & (1 << 29) != 0 => None,
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = (wp.0 & 0xffff) as u16;
                 let ctrl = key_down(VK_CONTROL.0);

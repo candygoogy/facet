@@ -78,7 +78,7 @@ use crate::tool_memory::ToolMemory;
 use crate::vblank_guard::{self, VblankClock};
 use crate::win_input::{
     CopyText, MK_LBUTTON, PendingText, copy_text_then, ctrl_held, is_arrow, key_down,
-    open_address_now,
+    open_address_now, release_looks,
 };
 
 mod cursor_trap;
@@ -130,9 +130,7 @@ mod shell_wait;
 mod show;
 mod window_setup;
 use access_keys::{AccessKeys, is_alt};
-use commands::{
-    capture_drawing, is_ctrl, is_shift, log_unfocused_button, press_look, release_looks,
-};
+use commands::{capture_drawing, is_ctrl, is_shift, log_unfocused_button, press_look};
 use cursor::{Shape, apply_system_cursor_win32, system_cursor};
 pub(crate) use frames::FrameTurn;
 use frames::{Deferral, Go, Latch, LatchKind, Taker, deferred_name, flush_trace};
@@ -1295,6 +1293,10 @@ struct State {
     clip: slow_pointer::Clip,
     /// Raw mouse input, read while a capture shows with the slow pointer allowed.
     raw_input: slow_pointer::RawInput,
+    #[cfg(test)]
+    raw_input_requested: slow_pointer::RawMode,
+    #[cfg(test)]
+    wheel_sink_requested: bool,
     /// The capture bar has the Snip and Record switch (`[recording] enabled`).
     video_available: bool,
     /// The next session opens on the Record side.

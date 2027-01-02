@@ -118,6 +118,10 @@ impl Overlay {
             slow: slow_pointer::SlowPointer::default(),
             clip: slow_pointer::Clip::default(),
             raw_input: slow_pointer::RawInput::default(),
+            #[cfg(test)]
+            raw_input_requested: slow_pointer::RawMode::Off,
+            #[cfg(test)]
+            wheel_sink_requested: false,
             video_available: false,
             video_next: false,
             record_fades: true,
@@ -670,6 +674,15 @@ impl Overlay {
                 .session
                 .as_ref()
                 .is_some_and(|s| s.selection.arrow_rect().is_some() && s.press.is_none())
+        })
+    }
+
+    pub(crate) fn text_selecting(&self) -> bool {
+        self.state.try_borrow().is_ok_and(|state| {
+            state
+                .session
+                .as_ref()
+                .is_some_and(|s| !s.is_picker() && s.markup.scan_text_on())
         })
     }
 

@@ -42,7 +42,10 @@ fn quick_redact_before_any_scan_starts_one_and_redacts_when_its_result_comes() {
             bottom: 232.0,
         }]
     );
-    assert_eq!(toast_says(&overlay), Some(as_toast("1 email redacted.")));
+    assert_eq!(
+        toast_says(&overlay).as_deref(),
+        Some("1 email redacted. Check the rest before you share.")
+    );
     // With the words in, at once: nothing new.
     click_button(&mut overlay, ControlId::QuickRedact);
     assert_eq!(toast_says(&overlay), Some(as_toast(NOTHING_TO_REDACT)));

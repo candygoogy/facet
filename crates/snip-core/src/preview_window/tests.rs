@@ -165,6 +165,7 @@ fn card_state(
             dark: false,
             accent: [0; 4],
             surface: snip_render::Surface::Solid,
+            contrast_seen: snip_render::contrast::generation(),
             origin: Point { x: 0, y: 0 },
             scale: 100,
             offset: 0.0,
@@ -501,4 +502,71 @@ fn a_late_picture_fades_in() {
     drop(shared);
     // SAFETY: our window, on this thread.
     unsafe { DestroyWindow(hwnd) }.unwrap();
+}
+
+#[test]
+fn open_card_refreshes_theme_accent_and_contrast_at_rest() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_DWMCOLORIZATIONCOLORCHANGED, WM_SYSCOLORCHANGE,
+    };
+    let _contrast = crate::fixtures::contrast_guard();
+    let real_dark = is_dark_mode();
+    let real_accent = accent_color_for_theme(real_dark);
+    let fake_accent = [real_accent[0] ^ 0x55, real_accent[1], real_accent[2], 0xff];
+    let renderer = Renderer::new(Backend::Software).unwrap();
+    let (shared, _) = hidden_card(false, Some(&renderer));
+    let hwnd = shared.hwnd.get().unwrap();
+    let send = |m, l| handle(&shared, hwnd, m, WPARAM(0), LPARAM(l));
+    {
+        let mut inner = shared.inner.borrow_mut();
+        inner.note = PreviewNote::SaveFailed {
+            reason: "disk full".into(),
+            kind: snip_win::SaveFailure::DiskFull,
+        };
+        (inner.dark, inner.accent, inner.stale) = (!real_dark, fake_accent, false);
+        let card = inner.layout.card;
+        inner.host.as_mut().unwrap().fit(card, !real_dark).unwrap();
+        inner.replacing = Some(Replaced {
+            layout: inner.layout.clone(),
+            note: PreviewNote::None,
+            auto_save: false,
+            thumb: None,
+            dark: !real_dark,
+            accent: fake_accent,
+            dy: 0.0,
+            since: None,
+        });
+    }
+    let area: Vec<u16> = "ImmersiveColorSet\0".encode_utf16().collect();
+    send(WM_SETTINGCHANGE, area.as_ptr() as isize);
+    assert!(crate::fixtures::take_look_wake(hwnd), "wake the idle card");
+    {
+        let mut inner = shared.inner.borrow_mut();
+        assert_eq!(
+            (inner.dark, inner.accent, inner.stale),
+            (real_dark, real_accent, true)
+        );
+        assert_eq!(inner.host.as_ref().unwrap().dark(), real_dark);
+        let old = inner.replacing.as_ref().unwrap();
+        assert_eq!((old.dark, old.accent), (real_dark, real_accent));
+        assert_eq!(
+            (shared.stay_timer.id.get(), inner.phase, inner.animate),
+            (0, Phase::Shown, animations_enabled())
+        );
+        (inner.accent, inner.stale) = (fake_accent, false);
+    }
+    send(WM_DWMCOLORIZATIONCOLORCHANGED, 0);
+    {
+        let mut inner = shared.inner.borrow_mut();
+        assert_eq!((inner.accent, inner.stale), (real_accent, true));
+        assert_eq!((shared.stay_timer.id.get(), inner.phase), (0, Phase::Shown));
+        inner.stale = false;
+    }
+    snip_render::contrast::set(Some(snip_render::contrast::NIGHT_SKY));
+    send(WM_SYSCOLORCHANGE, 0);
+    let inner = shared.inner.borrow();
+    assert!(inner.stale && shared.stay_timer.id.get() == 0 && inner.phase == Phase::Shown);
+    drop(inner);
+    detach(&shared);
+    shared.slot.borrow_mut().take();
 }

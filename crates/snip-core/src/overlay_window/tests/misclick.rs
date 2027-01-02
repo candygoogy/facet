@@ -292,3 +292,49 @@ fn a_shape_still_being_dragged_goes_out_with_ctrl_c() {
     assert!(doc.can_undo());
     settle_frames(&mut overlay);
 }
+
+#[test]
+fn pointer_hint_on_another_dpi_monitor_matches_paint_scale_live_and_leaving() {
+    let monitor = |id, bounds, scale_percent| Monitor {
+        id: MonitorId(id),
+        bounds,
+        scale_percent,
+        hdr: false,
+    };
+    let second = rect(1280, 0, 2560, 720);
+    for (bar_scale, pointer_scale) in [(200, 100), (100, 200)] {
+        let layout = Layout::new(vec![
+            monitor(1, rect(0, 0, 1280, 720), bar_scale),
+            monitor(2, second, pointer_scale),
+        ])
+        .unwrap();
+        let (mut overlay, layout) = hidden_overlay_on(layout, true);
+        overlay.state.borrow_mut().pointer_now = || Some(at(400, 300));
+        show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+        settle_frames(&mut overlay);
+
+        let target = at(1600, 300);
+        let mut state = overlay.state.borrow_mut();
+        let scale = state.session.as_ref().unwrap().bar.scale_percent;
+        assert_eq!(scale, bar_scale);
+        assert!(state.show_hint(START_OVER_HINT.into(), target, HINT_SHOWS));
+        let text_px = state.hint_width(START_OVER_HINT, None, scale);
+        let expected =
+            snip_render::hint_beside(START_OVER_HINT, text_px, target, second, scale).rect;
+        let s = state.session.as_ref().unwrap();
+        assert_eq!(
+            s.hint.as_ref().unwrap().0.rect,
+            expected,
+            "live scale {scale}"
+        );
+        state.expire_hint(Instant::now() + HINT_SHOWS);
+        let s = state.session.as_ref().unwrap();
+        assert_eq!(
+            s.hint_leaving.as_ref().unwrap().rect,
+            expected,
+            "leaving scale {scale}"
+        );
+        drop(state);
+        settle_frames(&mut overlay);
+    }
+}

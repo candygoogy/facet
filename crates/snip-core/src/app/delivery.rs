@@ -840,6 +840,10 @@ impl App {
             ),
             None => plain,
         };
+        if let Some(pin) = r.pin {
+            self.withhold_pin(r, pin, card, &error, black);
+            return;
+        }
         if let Some(d) = self.waiting.timing.as_mut().filter(|d| d.capture == id) {
             d.read_ms = Some(ms_since(d.confirmed));
         }
@@ -867,6 +871,30 @@ impl App {
         self.forget_finished_capture();
     }
 
+    /// A pin copies nothing, so only a missed automatic save is an error. Its picture with
+    /// what the drawing hid covered is offered then, or once the pin itself is gone.
+    fn withhold_pin(
+        &mut self,
+        r: &Reading,
+        pin: PinId,
+        masked: Bitmap,
+        error: &WinError,
+        black: bool,
+    ) {
+        self.stage = self.stage.read_failed(false);
+        self.waiting.timing = None;
+        self.pin_png_failed(pin);
+        let auto_save = self.settings.screenshots.auto_save;
+        let mut last = LastCapture::new(r.id, Arc::new(masked), black, auto_save, true);
+        last.warning_area = Some(r.bounds);
+        last.save_failed = Some((SaveFailure::Other, error.to_string()));
+        if auto_save || self.pins.hwnd(pin).is_none() {
+            self.recover(last);
+        } else {
+            self.waiting.recovery.masked.push((pin, last));
+        }
+    }
+
     /// Delivers the finished picture. For a clipboard copy, the toast and corner card
     /// wait for the clipboard's answer while the file can be saved independently.
     fn on_read(&mut self, mut r: Reading, picture: Picture) {
@@ -879,9 +907,6 @@ impl App {
                 DrawingOutcome::Deliver(b) => b,
                 DrawingOutcome::Withhold { plain, error } => {
                     self.withhold(&r, plain, error, black);
-                    if let Some(pin) = r.pin {
-                        self.pin_png_failed(pin);
-                    }
                     return;
                 }
             },
@@ -1007,11 +1032,8 @@ impl App {
         {
             last.hidden = hidden_from_capture(r.bounds);
         }
-        if ask_where {
-            let suggested = file_name(Kind::Screenshot, local_now(), extension(format));
-            if let Some((path, format)) = self.choose_save_path(&suggested) {
-                self.queue_save(id, SaveTarget::Exact(Replacement::checked(path)), format);
-            }
+        if ask_where && let Some((path, format)) = self.choose_save_path(0) {
+            self.queue_save(id, SaveTarget::Exact(Replacement::checked(path)), format);
         }
         self.show_preview();
         if answered.is_some() && self.closed.iter().any(|c| c.id == id) {

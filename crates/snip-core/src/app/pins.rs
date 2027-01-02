@@ -158,11 +158,11 @@ impl App {
                             ms = ms_since(started),
                             "pin: clipboard picture read"
                         );
-                        Some(fit_bitmap_side(b))
+                        Ok(fit_bitmap_side(b))
                     }
                     Err(PasteFailure::Empty) => {
                         info!(ms = ms_since(started), "pin: no picture on the clipboard");
-                        None
+                        Err(PasteFailure::Empty)
                     }
                     Err(result) => {
                         warn!(
@@ -170,7 +170,7 @@ impl App {
                             ms = ms_since(started),
                             "pin: clipboard read failed"
                         );
-                        None
+                        Err(result)
                     }
                 }
             },
@@ -186,7 +186,10 @@ impl App {
     /// area of the monitor under the pointer, at 100 % or zoomed out to fit 80 % of it, with
     /// a new pin's motion and the "Pinned to screen" toast; its PNG is made on a worker
     /// thread for its menu. No picture there: the toast says so, on that monitor.
-    fn on_clipboard_picture(&mut self, picture: Option<Bitmap>) {
+    fn on_clipboard_picture(
+        &mut self,
+        picture: Result<Bitmap, snip_output::clipboard::PasteFailure>,
+    ) {
         if !self.settings.screenshots.pins {
             info!("pin: disabled before paste completed");
             return;
@@ -195,15 +198,12 @@ impl App {
             .map(|c| Point { x: c.x, y: c.y })
             .unwrap_or(Point { x: 0, y: 0 });
         let (monitor, scale_percent) = pin_monitor(pointer);
-        let Some(bitmap) = picture else {
-            self.show_toast(
-                monitor,
-                ToastSays::Say(
-                    snip_render::ToastKind::Note,
-                    snip_render::TOAST_TEXT_NO_PICTURE,
-                ),
-            );
-            return;
+        let bitmap = match picture {
+            Ok(bitmap) => bitmap,
+            Err(failure) => {
+                self.show_toast(monitor, clipboard_paste_toast(failure));
+                return;
+            }
         };
         let Some(renderer) = self.renderer.clone() else {
             return;
@@ -415,6 +415,11 @@ impl App {
                     self.pins.show_chrome(r, id);
                 }
             }
+            PinEvent::LookChanged => {
+                if let Some(r) = &renderer {
+                    self.pins.refresh_look(r);
+                }
+            }
             PinEvent::Hint { id, at } => {
                 if self.pin_menu.is_none()
                     && let Some(r) = &renderer
@@ -471,7 +476,10 @@ impl App {
             | PinEvent::ClickThrough { .. } => {}
             // Pins can outlive an idle trim. Their surfaces have just
             // been released, so give the driver another idle period.
-            PinEvent::Closed(_) => self.idle_trim.mark_used(),
+            PinEvent::Closed(id) => {
+                self.waiting.recovery.masked.retain(|(pin, _)| *pin != id);
+                self.idle_trim.mark_used();
+            }
         }
     }
 
@@ -686,13 +694,8 @@ impl App {
 
     /// The pin owns its Save as dialog so the dialog stays above it.
     fn save_pin_as(&mut self, id: PinId, png: Arc<Vec<u8>>, area: Rect) {
-        let suggested = file_name(
-            Kind::Screenshot,
-            local_now(),
-            extension(self.settings.screenshots.format),
-        );
         let owner = self.pins.hwnd(id).unwrap_or(0);
-        let Some((path, format)) = snip_output::save_as_dialog_in(owner, &suggested, None) else {
+        let Some((path, format)) = self.choose_save_path(owner) else {
             return;
         };
         self.save_pin_to(id, png, path, format, area);
@@ -759,7 +762,19 @@ impl App {
                 ..
             } => {
                 warn!(capture, ?stage, "pin: not saved");
-                self.recover_source(source, PreviewNote::SaveFailed { reason, kind }, false);
+                let note = PreviewNote::SaveFailed { reason, kind };
+                if let Some(f) = self.waiting.recovery.get_mut(source.id) {
+                    let changed = f.note != note;
+                    f.note = note;
+                    f.source.warning_area = source.warning_area;
+                    if changed && matches!(f.offer, Offer::Card(_)) {
+                        self.show_failure(source.id);
+                    } else if !self.settings.screenshots.preview_errors {
+                        f.warning = Some(Warning::Ready);
+                    }
+                } else {
+                    self.recover_source(source, note, false);
+                }
             }
         }
     }
@@ -1324,6 +1339,48 @@ fn clipboard_pin_place(size: snip_geometry::Size, work: Rect, scale_percent: u32
 /// The bit that marks a pin's "Save as" job on the saving thread: no capture's number
 /// has it ([`App::save_pin_to`]).
 pub(super) const PIN_SAVE: u64 = 1 << 63;
+
+fn clipboard_paste_toast(failure: snip_output::clipboard::PasteFailure) -> ToastSays {
+    use snip_ipc::OpenFailure;
+    use snip_output::clipboard::PasteFailure;
+    use snip_render::{TOAST_TEXT_NO_PICTURE, ToastKind};
+    match failure {
+        PasteFailure::Empty => ToastSays::Say(ToastKind::Note, TOAST_TEXT_NO_PICTURE),
+        PasteFailure::Busy | PasteFailure::Read => ToastSays::Say(
+            ToastKind::Problem,
+            crate::open_picture::open_error_toast(OpenFailure::Unavailable),
+        ),
+        PasteFailure::Invalid => {
+            ToastSays::Say(ToastKind::Problem, crate::editor_window::PIN_FAILED)
+        }
+        PasteFailure::Changed => ToastSays::Say(
+            ToastKind::Problem,
+            crate::open_picture::open_error_toast(OpenFailure::ClipboardChanged),
+        ),
+    }
+}
+
+#[test]
+fn pin_from_clipboard_reports_read_failures_as_problems() {
+    use snip_output::clipboard::PasteFailure;
+    use snip_render::{TOAST_TEXT_NO_PICTURE, ToastKind};
+    for failure in [
+        PasteFailure::Empty,
+        PasteFailure::Busy,
+        PasteFailure::Read,
+        PasteFailure::Invalid,
+    ] {
+        let got = clipboard_paste_toast(failure);
+        if failure == PasteFailure::Empty {
+            assert_eq!(got, ToastSays::Say(ToastKind::Note, TOAST_TEXT_NO_PICTURE));
+        } else {
+            assert!(
+                matches!(got, ToastSays::Say(ToastKind::Problem, text) if text != TOAST_TEXT_NO_PICTURE),
+                "{failure:?}: got {got:?}"
+            );
+        }
+    }
+}
 
 /// What a pin's menu or keys ask of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

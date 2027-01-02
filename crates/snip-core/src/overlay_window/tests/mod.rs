@@ -768,9 +768,9 @@ thread_local! {
 }
 
 /// The tests' clipboard: never the real one.
-fn record_copy(text: &str) -> bool {
+fn record_copy(text: &str) -> crate::app::CopyEnd {
     COPIED.with(|c| c.borrow_mut().push(text.to_owned()));
-    true
+    crate::app::CopyEnd::Copied
 }
 
 /// What "Copy on click" copied since last asked.

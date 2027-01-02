@@ -678,6 +678,8 @@ fn only_a_painted_game_opt_in_can_be_copied_by_the_hook() {
     let (mut overlay, _) = game_overlay(true, ZonesLight::Always);
     let copy = hooked_key(b'C'.into(), CTRL);
     overlay.state.borrow_mut().on_move(ON_GAME, false);
+    overlay.on_hook_key(hooked_key(VK_SPACE.0, ALT));
+    settle_frames(&mut overlay);
     overlay.on_hook_key(copy);
     assert!(overlay.is_open() && overlay.take_result().is_none());
     overlay.on_hook_key(hooked_key(VK_SPACE.0, NO_MODS));

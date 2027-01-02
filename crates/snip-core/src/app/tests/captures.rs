@@ -103,6 +103,100 @@ fn a_capture_that_cannot_be_read_back_says_so() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A pin whose drawing could not be painted in is its picture's only copy and closes with
+/// its graphics device: the masked picture is offered then, and no copy is ever reported.
+#[test]
+fn a_pin_whose_drawing_fails_keeps_its_masked_picture_through_a_device_loss() {
+    for (style, auto_save, end, offered) in [
+        (Notification::Windows, false, "stays", false),
+        (Notification::Card, false, "lost before", true),
+        (Notification::Windows, false, "lost after", true),
+        (Notification::Card, false, "closed, lost after", false),
+        (Notification::Windows, true, "stays", true),
+        (Notification::Card, true, "lost after", true),
+    ] {
+        let mut p = SaveProbe::new();
+        let pin = p.hidden_pin();
+        p.use_software_renderer();
+        p.app.settings.screenshots.notification = style;
+        p.app.settings.screenshots.auto_save = auto_save;
+        (p.app.last, p.app.next_capture) = (Some(capture(false)), 2);
+        let lose_device = |app: &mut App, lost: bool| {
+            app.device_generation = app.device_generation.wrapping_sub(lost.into());
+            app.follow_device();
+        };
+        lose_device(&mut p.app, end == "lost before");
+        p.app.pin_delivery = Some(pin);
+        let blur = blur_doc(rf(2.0, 2.0, 10.0, 10.0));
+        p.start_drawn_copy(2, CaptureOutput::Image, Some(blur));
+        let last = p.app.last.as_ref().map(|l| l.id);
+        assert_eq!((last, p.app.stage), (Some(1), Stage::Idle));
+        if end.starts_with("closed") {
+            p.app.pins.close(pin);
+            p.app.serve_pins();
+        }
+        lose_device(&mut p.app, end.ends_with("lost after"));
+        p.app.show_waiting();
+        let notes = p.notices.try_iter().map(|n| (n.capture, n.note));
+        let said: Vec<_> = notes.chain(p.cards.try_iter()).collect();
+        let failed = matches!(said[..], [(2, PreviewNote::SaveFailed { .. })]);
+        assert!(failed == offered && p.app.toasts_said.is_empty());
+        assert!(offered || said.is_empty(), "{auto_save} {end}: {said:?}");
+        if let Some(f) = p.app.waiting.recovery.get(2) {
+            let bitmap = f.source.picture().get().unwrap();
+            assert_eq!(bitmap.bgra[4 * (32 * 5 + 5)..][..4], [128, 128, 128, 255]);
+            assert_eq!(bitmap.bgra[4 * 32 * 23..][..4], [2, 20, 30, 255]);
+        }
+    }
+}
+
+#[test]
+fn failed_pin_retries_refresh_the_warning_or_open_card() {
+    for preview in [true, false] {
+        let mut p = SaveProbe::new();
+        p.app.settings.screenshots.preview_errors = preview;
+        let pin = p.hidden_pin();
+        let id = p.app.pins.picture_id(pin);
+        let png = Arc::new(vec![1]);
+        let path = p.dir.join("a.png");
+        let fail = |p: &mut SaveProbe, a, outcome| {
+            p.app
+                .save_pin_to(pin, Arc::clone(&png), path.clone(), ImageFormat::Png, a);
+            p.app
+                .on_pin_saved(p.jobs.try_recv().unwrap().0.capture, outcome);
+        };
+        let area = crate::fixtures::rect(30, 40, 70, 80);
+        fail(&mut p, crate::fixtures::rect(10, 20, 50, 60), disk_full());
+        p.app.show_waiting();
+        let since = p.app.waiting.recovery.get(id).unwrap().since;
+        let exists = SaveOutcome::NeedsOtherFolder {
+            kind: SaveFailure::AlreadyExists,
+            reason: "exists".into(),
+            stage: snip_output::SaveStage::Write,
+            code: None,
+        };
+        fail(&mut p, area, exists);
+        if preview {
+            p.app.show_waiting();
+            assert_eq!(p.cards.try_recv().unwrap().0, id);
+            let note = PreviewNote::SaveFailed {
+                kind: SaveFailure::AlreadyExists,
+                reason: "exists".into(),
+            };
+            assert_eq!(p.cards.try_recv().unwrap(), (id, note));
+        } else {
+            p.app.toast_ended();
+            assert_eq!(p.app.next_recovery(), Some(Show::SaveWarning(id, area)));
+            p.app.show_waiting();
+            p.app.toast_ended();
+            fail(&mut p, area, disk_full());
+            assert_eq!(p.app.next_recovery(), Some(Show::SaveWarning(id, area)));
+        }
+        let rec = &p.app.waiting.recovery;
+        assert_eq!((rec.pending.len(), rec.get(id).unwrap().since), (1, since));
+    }
+}
+
 /// Something was copied after a capture, a clip or a pin asked for its own copy: that
 /// stays, and nothing says "couldn't copy" or "copied". The capture's card does not claim
 /// either, and a clip that is saved nowhere says where it is.
@@ -313,6 +407,51 @@ fn a_capture_with_a_drawing_is_read_back_once_and_never_uploaded() {
     let want = flatten(&r, &plain, &doc, Point { x: 40, y: 10 }, &region).unwrap();
     assert!(got.bitmap == want, "the pixels changed");
     assert!(!got.all_black);
+}
+
+/// An outline hides only what lies under itself: all that the painted shape does, and the
+/// middle it points at stays.
+#[test]
+fn a_withheld_capture_s_card_covers_an_outline_but_not_its_middle() {
+    use snip_draw::ShapeKind::{Oval, Rectangle};
+    let r = Renderer::new(snip_render::Backend::Software).unwrap();
+    let size = snip_geometry::Size { w: 160, h: 120 };
+    let region = Region::Rect(Rect {
+        left: 0,
+        top: 0,
+        right: 160,
+        bottom: 120,
+    });
+    for (kind, angle) in [(Rectangle, 0.), (Rectangle, 0.7), (Oval, 0.), (Oval, 0.7)] {
+        for (across, down, width) in [(90., 60., 12.), (100., 13., 12.), (100., 8., 12.)] {
+            let mut d = Document::new(size);
+            d.add(snip_draw::Object::Shape(snip_draw::Shape {
+                kind,
+                a: snip_geometry::PointF { x: 30., y: 30. },
+                b: snip_geometry::PointF {
+                    x: 30. + across,
+                    y: 30. + down,
+                },
+                outline: snip_draw::PALETTE[0].color,
+                width,
+                angle,
+                ..Default::default()
+            }));
+            let painted = [0, 255].map(|v| {
+                let plain = filled(160, 120, [v, v, v, 255]);
+                flatten(&r, &plain, &d, Point { x: 0, y: 0 }, &region).unwrap()
+            });
+            let plain = [10, 20, 30, 255];
+            let card = masked(filled(160, 120, plain), &d, Point { x: 0, y: 0 });
+            for (x, y) in (0..120).flat_map(|y| (0..160).map(move |x| (x, y))) {
+                let hidden = painted[0].pixel(x, y) == painted[1].pixel(x, y);
+                let open = card.pixel(x, y) == Some(plain);
+                assert!(!(hidden && open), "{kind:?} {angle} {down}: {x},{y}");
+            }
+            let middle = card.pixel(30 + across as u32 / 2, 30 + down as u32 / 2);
+            assert_eq!(middle == Some(plain), down == 60.);
+        }
+    }
 }
 
 #[test]

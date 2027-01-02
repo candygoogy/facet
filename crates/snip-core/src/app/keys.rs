@@ -218,8 +218,8 @@ impl App {
         if self.routing.sync(routing, wanted, escape_only) {
             warn!("overlay without the focus, but no keyboard hook: no keys");
         }
-        // Ctrl+arrows are the overlay's only while its keyboard selection runs (a store of
-        // one flag, read by the hook at its next key).
+        // Ctrl+arrows and Ctrl+A are the overlay's only while those modes run (each a store
+        // of one flag, read by the hook at its next key).
         if let Some(r) = &self.keys.routing {
             r.set_keyboard_selection(
                 wanted
@@ -227,6 +227,9 @@ impl App {
                         .overlay
                         .as_ref()
                         .is_some_and(Overlay::keyboard_selecting),
+            );
+            r.set_text_selection(
+                wanted && self.overlay.as_ref().is_some_and(Overlay::text_selecting),
             );
         }
     }

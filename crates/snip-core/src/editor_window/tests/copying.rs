@@ -56,6 +56,72 @@ fn editor_copy_says_copied_or_couldn_t_and_auto_copy_says_nothing() {
     assert_eq!(toast_kind(&e), Some(ToastKind::Problem));
 }
 
+#[test]
+fn a_late_failure_from_an_older_picture_copy_cannot_replace_a_newer_notice() {
+    thread_local! {
+        static REPLIES: RefCell<Vec<crate::app::CopyDone>> = const { RefCell::new(Vec::new()) };
+    }
+    let hold_picture = |_: SaveInput, _: ClipTicket, done: crate::app::CopyDone| {
+        REPLIES.with_borrow_mut(|list| list.push(done));
+    };
+    let take_reply = || REPLIES.with_borrow_mut(|list| list.remove(0));
+
+    // Superseded by a newer text copy.
+    let e = editor_with_text(pattern(400, 300));
+    {
+        let mut s = e.state.borrow_mut();
+        s.copy_image = hold_picture;
+        s.copy_by_hand(false);
+        s.markup.set_scan_text(true);
+        s.copy_words("newer");
+        assert_eq!(s.toast_shown().map(|t| t.message.text), Some("Text copied"));
+        take_reply()(Err(snip_output::ClipError::Busy));
+        s.read_answers(false);
+    }
+    assert_eq!(e.toast().as_deref(), Some("Text copied"));
+    assert_eq!(toast_kind(&e), Some(ToastKind::Done));
+
+    // Superseded by a newer manual picture copy.
+    let e = editor_with_text(pattern(400, 300));
+    {
+        let mut s = e.state.borrow_mut();
+        s.copy_image = hold_picture;
+        s.copy_by_hand(false);
+        s.copy_by_hand(false);
+        let first = take_reply();
+        let second = take_reply();
+        second(Ok(()));
+        s.read_answers(false);
+        assert_eq!(
+            s.toast_shown().map(|t| t.message.text),
+            Some("Copied to clipboard")
+        );
+        first(Err(snip_output::ClipError::Busy));
+        s.read_answers(false);
+    }
+    assert_eq!(e.toast().as_deref(), Some("Copied to clipboard"));
+    assert_eq!(toast_kind(&e), Some(ToastKind::Done));
+
+    // Current picture copy failing keeps its error message; Newer stays quiet.
+    let e = editor_with_text(pattern(400, 300));
+    {
+        let mut s = e.state.borrow_mut();
+        s.copy_image = hold_picture;
+        s.copy_by_hand(false);
+        take_reply()(Err(snip_output::ClipError::Newer));
+        s.read_answers(false);
+    }
+    assert_eq!(e.toast(), None);
+    {
+        let mut s = e.state.borrow_mut();
+        s.copy_by_hand(false);
+        take_reply()(Err(snip_output::ClipError::Busy));
+        s.read_answers(false);
+    }
+    assert_eq!(e.toast(), Some(as_toast(COPY_FAILED)));
+    assert_eq!(toast_kind(&e), Some(ToastKind::Problem));
+}
+
 /// `ErrorSomethingWentWrong`: the automatic copy of an edit whose picture
 /// cannot be made says "Something went wrong." in the toast, not only in the log.
 #[test]
@@ -324,7 +390,7 @@ fn only_a_plain_editor_picture_can_go_out_without_copying_pixels() {
 fn a_picture_on_its_way_gives_way_to_a_newer_copy_and_to_the_switch() {
     for off in [false, true] {
         let e = auto_copying();
-        e.state.borrow_mut().copy_text = |_, answer| answer(true);
+        e.state.borrow_mut().copy_text = |_, answer| answer(CopyEnd::Copied);
         redact_step(&mut e.state.borrow_mut(), redaction(20.0));
         assert!(e.state.borrow().copy_back.is_some());
         if off {
@@ -386,7 +452,7 @@ fn annotation_copy_supersedes_older_picture_work_only_on_success() {
         let point = over(&e, 120.0, 100.0);
         {
             let mut s = e.state.borrow_mut();
-            s.copy_text = |_, reply| reply(false);
+            s.copy_text = |_, reply| reply(CopyEnd::Failed);
             redact_step(&mut s, redaction(20.0));
         }
         click(&e, ControlId::AddText);

@@ -482,6 +482,39 @@ fn magnetic_replay_matches_both_axes_through_anchor_crossing() {
     let actual = replay(false);
     assert_eq!(actual, reference);
     assert!(actual.iter().any(|frame| frame.2.is_some()));
+
+    for animations in [true, false] {
+        let s = state.session.as_mut().unwrap();
+        s.animations = animations;
+        s.selection = Selection::new(Mode::Rectangle, layout.clone(), vec![], 6);
+        s.magnetic = MagneticState {
+            window_rects: vec![rect(300, 200, 500, 400)],
+            ..Default::default()
+        };
+        let _ = s.selection.on_pointer(Pointer::Down(at(300, 200)));
+        let mut t = Instant::now();
+        for (raw, snapped) in [(at(497, 397), true), (at(302, 397), false)] {
+            let (p, _) = state.magnetic_snap_point(raw, SnapTrigger::Recheck);
+            let s = state.session.as_mut().unwrap();
+            let _ = s.selection.on_pointer(Pointer::Move(p));
+            if !snapped {
+                assert_eq!(p, raw);
+                assert_eq!(
+                    s.magnetic.last_snapped,
+                    (None, None),
+                    "animations={animations}"
+                );
+            }
+            for _ in 0..10 {
+                t += Duration::from_millis(40);
+                s.magnetic.step_visuals(t, animations);
+            }
+            assert_eq!(
+                s.magnetic.view_guides(t, None, animations).is_some(),
+                snapped
+            );
+        }
+    }
 }
 
 #[test]

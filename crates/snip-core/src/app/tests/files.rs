@@ -407,6 +407,32 @@ fn a_pinned_png_save_gives_the_pin_its_bytes() {
 }
 
 #[test]
+fn save_as_suggests_jpg_only_while_auto_saving_jpg() {
+    use ImageFormat::{Jpg, Png};
+    for (auto_save, format, ext) in [
+        (true, Jpg, "jpg"),
+        (false, Jpg, "png"),
+        (true, Png, "png"),
+        (false, Png, "png"),
+    ] {
+        let settings = Screenshots {
+            auto_save,
+            format,
+            ..Default::default()
+        };
+        let preferred = saving::save_as_format(&settings);
+        assert!(save_as_name(preferred, None, false).ends_with(&format!(".{ext}")));
+        assert!(save_as_name(preferred, None, true).ends_with(&format!(" - framed.{ext}")));
+        let file = Some(Path::new(if ext == "jpg" { "a.b.png" } else { "a.b.JPEG" }));
+        assert_eq!(save_as_name(preferred, file, false), format!("a.b.{ext}"));
+        assert_eq!(
+            save_as_name(preferred, file, true),
+            format!("a.b - framed.{ext}")
+        );
+    }
+}
+
+#[test]
 fn save_as_callers_never_replace_a_late_arrival_at_a_free_name() {
     // 1. Quick markup Save as: refuses late arrival, enters recovery with a clear reason,
     // lets the user pick another name, and still replaces a file confirmed as existing.

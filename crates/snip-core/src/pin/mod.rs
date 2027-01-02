@@ -118,6 +118,8 @@ pub enum PinEvent {
         /// The pointer, in the pin's window.
         at: Point,
     },
+    /// Windows' theme, accent colour or contrast theme changed: refresh every live pin.
+    LookChanged,
     /// The pointer has rested on a click-through pin's badge: its tooltip
     /// ([`snip_render::PIN_THROUGH_TIP`]) may show at `at` (in the pin's window), with
     /// [`PinManager::show_through_tip`].
@@ -634,6 +636,18 @@ impl PinManager {
         }
     }
 
+    pub(crate) fn refresh_look(&self, renderer: &Rc<Renderer>) {
+        if self.pins.is_empty() {
+            return;
+        }
+        self.keep_painter(renderer);
+        for p in &self.pins {
+            if self.lay_out_chrome(renderer, p) {
+                p.window.state.commit("its chrome");
+            }
+        }
+    }
+
     /// Keeps `renderer` for the windows to paint a zoom's label with, in the zoom's commit.
     fn keep_painter(&self, renderer: &Rc<Renderer>) {
         let kept = self
@@ -692,7 +706,7 @@ impl PinManager {
             let margin = c.layer.margin();
             s.follower.set(Some((c.hwnd, margin)));
             s.placed.set(placed);
-            window::show_chrome_at(c.hwnd, placed.chrome, self.options.show);
+            window::show_chrome_at(c.hwnd, placed.chrome, self.options.show && !s.hidden.get());
         }
         window::sync_chrome(s);
         // A new scale may size the badge anew.

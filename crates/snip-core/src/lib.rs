@@ -64,10 +64,71 @@ pub use tool_memory::ToolMemory;
 pub use ui_helper::start_ui;
 pub use video_helper::{VideoChild, video_helper_path};
 
+const WM_LOOK_WAKE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x52;
+
+// A sent broadcast runs inside GetMessage. Post once to let the loop drain the change.
+fn wake_for_look(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        UI::WindowsAndMessaging::PostMessageW,
+    };
+    // SAFETY: a pointer-free wake to our own window.
+    let _ = unsafe { PostMessageW(Some(hwnd), WM_LOOK_WAKE, WPARAM(0), LPARAM(0)) };
+}
+
+/// Whether `msg` may announce a Windows theme, accent, animation or contrast-theme change.
+pub(crate) fn is_look_msg(msg: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_DWMCOLORIZATIONCOLORCHANGED, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
+    };
+    matches!(
+        msg,
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED | WM_THEMECHANGED
+    )
+}
+
+/// Whether `msg` with `lparam` announces a Windows theme, accent or contrast-theme change.
+/// Returns `(changed, contrast_changed)`.
+pub(crate) fn look_changed(msg: u32, lparam: isize, contrast_seen: &mut u32) -> (bool, bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_DWMCOLORIZATIONCOLORCHANGED, WM_THEMECHANGED,
+    };
+    let contrast = snip_render::contrast::heard(msg, contrast_seen);
+    let changed = contrast
+        || matches!(msg, WM_DWMCOLORIZATIONCOLORCHANGED | WM_THEMECHANGED)
+        || snip_win::is_theme_change(msg, lparam);
+    (changed, contrast)
+}
+
 #[cfg(test)]
 mod fixtures {
     use snip_geometry::Rect;
     use snip_render::SwapSample;
+
+    pub(crate) fn take_look_wake(hwnd: windows::Win32::Foundation::HWND) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
+        let msg = super::WM_LOOK_WAKE;
+        // SAFETY: only the test window's private wake message on this thread.
+        unsafe { PeekMessageW(&mut MSG::default(), Some(hwnd), msg, msg, PM_REMOVE) }.as_bool()
+    }
+
+    static CONTRAST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(crate) struct ContrastGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for ContrastGuard {
+        fn drop(&mut self) {
+            snip_render::contrast::set(None);
+        }
+    }
+
+    pub(crate) fn contrast_guard() -> ContrastGuard {
+        let guard = CONTRAST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        snip_render::contrast::set(None);
+        ContrastGuard { _lock: guard }
+    }
 
     /// Reserve a fresh directory without reusing files from an interrupted test.
     pub(super) fn test_dir(tag: &str) -> std::path::PathBuf {

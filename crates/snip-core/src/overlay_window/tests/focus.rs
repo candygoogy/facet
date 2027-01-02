@@ -480,8 +480,7 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
     ));
     settle_frames(&mut overlay);
 
-    // 2. Video overlay: final worker reply confirming game still owns foreground falls back to
-    //    instant full-monitor quiet recording (`quiet_game = true`, `countdown = false`).
+    // 2. Only an empty video selection falls back to instant full-monitor quiet recording.
     REFUSE_REQS.with(|q| q.borrow_mut().clear());
     let (mut overlay, layout) = hidden_overlay(monitor_bounds, false);
     {
@@ -498,8 +497,14 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
     overlay.set_video(true, true);
     show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     settle_frames(&mut overlay);
+    pointer_drag(&overlay, at(200, 200), at(800, 600));
+    let area = overlay.settled_record_selection().unwrap();
+    drive_refusals(&mut overlay);
+    let result = overlay.take_result();
+    assert!(result.is_none(), "already selected an area: {result:?}");
+    assert_eq!(overlay.settled_record_selection(), Some(area));
+    overlay.state.borrow_mut().on_right_down(at(100, 100));
     let video_changes = activation_log(&mut overlay);
-
     drive_refusals(&mut overlay);
     assert!(!overlay.is_open());
     assert!(video_changes.borrow().is_empty());

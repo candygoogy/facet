@@ -10,11 +10,13 @@ fn text_copy_can_cancel_only_the_picture_waiting_at_the_click() {
     thread_local! {
         static REPLY: RefCell<Option<crate::win_input::TextAnswer>> = const { RefCell::new(None) };
     }
-    for (ok, edited, left) in [
-        (true, false, false),
-        (false, false, false),
-        (true, true, false),
-        (true, false, true),
+    for (ended, edited, left) in [
+        (CopyEnd::Copied, false, false),
+        (CopyEnd::Failed, false, false),
+        (CopyEnd::Newer, false, false),
+        (CopyEnd::Copied, true, false),
+        (CopyEnd::Copied, false, true),
+        (CopyEnd::Failed, false, true),
     ] {
         let e = editor_with_text(pattern(300, 200));
         e.set_auto_copy(true);
@@ -35,11 +37,132 @@ fn text_copy_can_cancel_only_the_picture_waiting_at_the_click() {
             s.leave_scan_text();
             s.markup.set_scan_text(true);
         }
-        REPLY.take().unwrap()(ok);
+        REPLY.take().unwrap()(ended);
         s.read_answers(false);
-        assert_eq!(s.copy_due, !ok || edited);
-        assert_eq!(s.toast.is_some(), ok && !left);
+        assert_eq!(s.copy_due, ended != CopyEnd::Copied || edited);
+        // Spec §10: a failed clipboard copy while still in Scan text reports the problem,
+        // while superseded (`Newer`) and abandoned (`left`) replies stay quiet.
+        let expected = match (ended, left) {
+            (CopyEnd::Copied, false) => Some((ToastKind::Done, snip_text::QR_TEXT_COPIED)),
+            (CopyEnd::Failed, false) => {
+                Some((ToastKind::Problem, crate::record_flow::COPY_FAILED_TITLE))
+            }
+            _ => None,
+        };
+        assert_eq!(
+            s.toast_shown().map(|t| (t.message.kind, t.message.text)),
+            expected
+        );
         assert!(s.copying_text.is_none());
+    }
+}
+
+#[test]
+fn failed_qr_and_colour_copies_report_failure_without_confirming_or_cancelling() {
+    let e = editor_with_text(pattern(400, 300));
+    e.set_auto_copy(true);
+    let (job, reply) = scan(&e);
+    answer(
+        &job,
+        reply,
+        Recognised::default(),
+        vec![QrHit {
+            text: "https://example.com".into(),
+            rect: rect(100, 100, 200, 200),
+        }],
+    );
+    {
+        let mut s = e.state.borrow_mut();
+        redact_step(&mut s, redaction(20.0));
+        s.copy_text = |_, reply| reply(CopyEnd::Failed);
+    }
+    let copy = centre(e.state.borrow().shown_chips()[0].copy.rect);
+    click_at(&e, copy);
+    assert_eq!(
+        e.toast().as_deref(),
+        Some(crate::record_flow::COPY_FAILED_TITLE)
+    );
+    assert_eq!(toast_kind(&e), Some(ToastKind::Problem));
+    assert!(!e.state.borrow().scan.chips[0].copy.copied);
+    assert!(e.state.borrow().copy_due);
+
+    // Editor colour copy failing shows problem toast without a check or cancelling auto-copy.
+    let e = picker_editor(true, PickerCopyFormat::Last);
+    e.set_auto_copy(true);
+    {
+        let mut s = e.state.borrow_mut();
+        redact_step(&mut s, redaction(20.0));
+        s.copy_text = |_, reply| reply(CopyEnd::Failed);
+    }
+    click(&e, ControlId::ColorPick);
+    click_at(&e, over(&e, 30.5, 250.5));
+    assert_eq!(
+        e.toast().as_deref(),
+        Some(crate::record_flow::COPY_FAILED_TITLE)
+    );
+    assert_eq!(toast_kind(&e), Some(ToastKind::Problem));
+    assert!(picker_bar(&e).controls.iter().all(|c| !c.copied));
+    assert!(e.state.borrow().copy_due);
+    let notice = e.state.borrow().toast_shown().unwrap().rest;
+    assert!(notice.top > picker_bar(&e).rect.bottom, "behind the picker");
+    // A retry that works takes the failure away.
+    e.state.borrow_mut().copy_text = record_text;
+    click_at(&e, over(&e, 30.5, 250.5));
+    let going = |e: &Editor| {
+        let s = e.state.borrow();
+        s.toast.as_ref().is_none_or(|t| t.dismissed.is_some())
+    };
+    assert!(going(&e));
+    // Failing again right away takes the check back.
+    e.state.borrow_mut().copy_text = |_, reply| reply(CopyEnd::Failed);
+    click_at(&e, over(&e, 30.5, 250.5));
+    assert!(picker_bar(&e).controls.iter().all(|c| !c.copied));
+    // On a screen with another scale it still clears the picker's bar.
+    let (notice, scale) = {
+        let mut s = e.state.borrow_mut();
+        let now = s.scale;
+        s.scale = now * 2;
+        (s.toast_shown().unwrap().rest, now)
+    };
+    assert!(notice.top > picker_bar(&e).rect.bottom * 2);
+    e.state.borrow_mut().scale = scale;
+}
+
+/// A failed text copy and a picture copied by hand: the newer one's notice wins.
+#[test]
+fn the_newer_of_a_failed_text_and_a_picture_copy_has_the_notice() {
+    thread_local! {
+        static PIC: RefCell<Option<crate::app::CopyDone>> = const { RefCell::new(None) };
+        static TXT: RefCell<Option<crate::win_input::TextAnswer>> = const { RefCell::new(None) };
+    }
+    let e = editor_with_text(pattern(400, 300));
+    {
+        let mut s = e.state.borrow_mut();
+        s.copy_image = |_, _, done| PIC.set(Some(done));
+        s.copy_text = |_, reply| TXT.set(Some(reply));
+        // Older picture vs newer failed text: text failure wins.
+        s.copy_by_hand(false);
+        s.markup.set_scan_text(true);
+        s.copy_words("newer");
+        TXT.take().unwrap()(CopyEnd::Failed);
+        s.read_answers(false);
+        PIC.take().unwrap()(Ok(()));
+        s.read_answers(false);
+        assert_eq!(
+            s.toast_shown().map(|t| (t.message.kind, t.message.text)),
+            Some((ToastKind::Problem, crate::record_flow::COPY_FAILED_TITLE))
+        );
+        // Older failed text vs newer picture: picture wins and old text stays quiet.
+        s.copy_words("older");
+        s.copy_by_hand(false);
+        TXT.take().unwrap()(CopyEnd::Failed);
+        s.read_answers(false);
+        PIC.take().unwrap()(Ok(()));
+        s.read_answers(false);
+        assert_eq!(
+            s.toast_shown().map(|t| (t.message.kind, t.message.text)),
+            Some((ToastKind::Done, "Copied to clipboard"))
+        );
     }
 }
 
@@ -228,7 +351,10 @@ fn quick_redact_waits_for_the_scan_and_the_redactions_can_be_removed() {
         bottom: 32.0,
     };
     assert_eq!(redactions(&e), vec![boxed]);
-    assert_eq!(e.toast(), Some(as_toast("1 email redacted.")));
+    assert_eq!(
+        e.toast().as_deref(),
+        Some("1 email redacted. Check the rest before you share.")
+    );
     click(&e, ControlId::CopyAllText);
     assert_eq!(copied(), vec!["Mail [REDACTED]".to_owned()]);
     // A right-click on the box: Remove redaction.
@@ -372,7 +498,7 @@ fn a_scan_with_words_says_how_to_select_them_but_not_one_quick_redact_started() 
         .with(|j| j.borrow_mut().pop())
         .expect("Quick redact started a scan");
     answer(&job, reply, hello_world(), Vec::new());
-    assert_eq!(e.toast(), Some(as_toast(snip_text::NOTHING_TO_REDACT)));
+    assert_eq!(e.toast().as_deref(), Some(snip_text::NOTHING_TO_REDACT));
 }
 
 #[test]
@@ -565,10 +691,10 @@ fn caption_cut_waits_for_success_and_drops_the_reply_on_close() {
         if close {
             s.close_now();
             assert!(s.copying_text.is_none());
-            reply(true);
+            reply(CopyEnd::Copied);
             assert!(!s.answers.pending.load(Ordering::Acquire));
         } else {
-            reply(true);
+            reply(CopyEnd::Copied);
             s.read_answers(false);
             assert!(!s.markup.label_modified());
         }

@@ -291,3 +291,40 @@ fn covered_chips_follow_edits_to_a_kept_scan() {
         assert!(take_jobs().is_empty());
     }
 }
+
+#[test]
+fn failed_overlay_words_and_qr_copies_show_problem_toast_without_confirming() {
+    use crate::app::CopyEnd;
+    let mut overlay = overlay_with_a_rectangle();
+    overlay.state.borrow_mut().copy_text = |_, reply| reply(CopyEnd::Failed);
+    let job = scan(&mut overlay);
+    overlay.text_done(snip_ocr::Done {
+        token: job.token,
+        text: Ok(hello_world()),
+        qr: vec![snip_ocr::QrHit {
+            text: "https://example.com".into(),
+            rect: rect(100, 100, 200, 200),
+        }],
+    });
+    click_button(&mut overlay, ControlId::CopyAllText);
+    assert_eq!(
+        toast_says(&overlay).as_deref(),
+        Some(crate::record_flow::COPY_FAILED_TITLE)
+    );
+    assert_eq!(toast_kind(&overlay), Some(snip_render::ToastKind::Problem));
+    overlay.state.borrow_mut().session.as_mut().unwrap().toast = None;
+    let chip_copy = chips_of(&overlay)[0].copy.rect.centre();
+    click_at(&mut overlay, chip_copy);
+    assert_eq!(
+        toast_says(&overlay).as_deref(),
+        Some(crate::record_flow::COPY_FAILED_TITLE)
+    );
+    assert_eq!(toast_kind(&overlay), Some(snip_render::ToastKind::Problem));
+    assert!(!chips_of(&overlay)[0].copy.copied);
+    // Superseded (`Newer`) stays quiet.
+    overlay.state.borrow_mut().session.as_mut().unwrap().toast = None;
+    overlay.state.borrow_mut().copy_text = |_, reply| reply(CopyEnd::Newer);
+    click_button(&mut overlay, ControlId::CopyAllText);
+    assert_eq!(toast_says(&overlay), None);
+    settle_frames(&mut overlay);
+}

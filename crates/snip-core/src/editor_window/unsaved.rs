@@ -5,6 +5,7 @@
 //! mouse and the keys until it is answered. Esc is Cancel and Enter is Save (or the
 //! focused button). Only when the swap chain is lost does Windows' task dialog ask instead.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use snip_geometry::{Point, Rect};
@@ -26,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{SHADOW_REACH_DIP, Saving, State, note_kept};
+use crate::uia::{Act, Group, Key};
 use crate::win_input::key_down;
 
 /// The question, in Snipping Tool's words; Save is the accent button.
@@ -44,6 +46,8 @@ pub(super) const UNSAVED: DialogContent = DialogContent {
 pub(super) struct Question {
     /// Its buttons, placed.
     pub(super) bar: Bar,
+    /// Its own name for screen readers.
+    pub(super) group: Group,
     /// The button with the keyboard focus (Tab).
     pub(super) focus: Option<ControlId>,
     /// The button the mouse went down on: it answers on release over it.
@@ -85,8 +89,10 @@ impl State {
         self.markup.hover(None);
         self.row_focus = None;
         self.flyout_focus = None;
+        static ASKED: AtomicU32 = AtomicU32::new(0);
         self.question = Some(Question {
             bar: content_dialog(self.client_rect(), self.scale, &UNSAVED),
+            group: Group::Question(ASKED.fetch_add(1, Ordering::Relaxed)),
             focus: None,
             pressed: None,
         });
@@ -192,6 +198,21 @@ impl State {
             WM_CLOSE => taken,
             _ => None,
         }
+    }
+
+    pub(super) fn question_act(&mut self, key: Option<Key>, act: Option<Act>) {
+        let Some(q) = &mut self.question else {
+            return;
+        };
+        q.focus = match (key, act) {
+            (Some(Key::Control(group, id)), Some(Act::Press)) if group == q.group => {
+                return self.answer(choice_of(id));
+            }
+            (Some(Key::Control(group, id)), Some(Act::Focus)) if group == q.group => Some(id),
+            (Some(Key::Bar(group)), Some(Act::Focus)) if group == q.group => None,
+            _ => return,
+        };
+        self.push_question_area();
     }
 
     fn question_hover(&mut self, p: Option<Point>) {

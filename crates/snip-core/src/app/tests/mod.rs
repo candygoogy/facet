@@ -316,12 +316,16 @@ impl SaveProbe {
     }
 
     fn start_copy(&mut self, id: u64, output: CaptureOutput) {
+        self.start_drawn_copy(id, output, None);
+    }
+
+    fn start_drawn_copy(&mut self, id: u64, output: CaptureOutput, drawing: Option<Document>) {
         let layout = Layout::new(vec![monitor(1, 0, 32, 24)]).unwrap();
         let picture = filled(32, 24, [id as u8, 20, 30, 255]);
         let frozen = Frozen::from_pictures(&self.renderer.device(), &layout, &[picture]).unwrap();
         self.app.deliver(
             Region::Rect(layout.virtual_bounds()),
-            None,
+            drawing,
             output,
             CaptureSource {
                 parts: None,

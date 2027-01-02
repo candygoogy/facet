@@ -43,6 +43,11 @@ impl State {
         {
             return false;
         }
+        // The overlay has no window menu. It only hides the key tips, as any other key does.
+        if vk == VK_SPACE.0 && mods.alt && !mods.ctrl {
+            self.hide_key_tips();
+            return true;
+        }
         // A disabled shortcut must leave the caption and its local history intact.
         if mods.ctrl && vk == u16::from(b'T') && !self.pins {
             return false;
@@ -84,12 +89,7 @@ impl State {
                 self.focus_flyout(None);
                 return true;
             }
-            if let Some(effect) = s.markup.label_key(
-                vk,
-                mods.ctrl,
-                mods.shift,
-                mods.alt || (mods.ctrl && key_down(VK_MENU.0)),
-            ) {
+            if let Some(effect) = s.markup.label_key(vk, mods.ctrl, mods.shift, mods.alt) {
                 self.drawn(effect, false);
                 return true;
             }
@@ -471,7 +471,7 @@ impl State {
                 self.picker_bar();
                 self.redraw();
             }
-            ControlId::Close => self.cancel_by(Cancel::CloseButton),
+            ControlId::Close | ControlId::RecCancel => self.cancel_by(Cancel::CloseButton),
             ControlId::Discard => self.cancel_by(Cancel::DiscardButton),
             // A toggle: a second click ends Scan text mode.
             ControlId::ScanText if s.markup.scan_text_on() => self.leave_scan_text(),
@@ -687,14 +687,5 @@ pub(super) fn press_look(bar: &mut Bar, id: ControlId) {
         && c.state != ControlState::Checked
     {
         c.state = ControlState::Pressed;
-    }
-}
-
-/// The press on `bar` is over: no button looks pressed.
-pub(super) fn release_looks(bar: &mut Bar) {
-    for c in &mut bar.controls {
-        if c.state == ControlState::Pressed {
-            c.state = ControlState::Normal;
-        }
     }
 }

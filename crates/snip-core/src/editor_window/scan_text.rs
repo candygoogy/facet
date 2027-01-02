@@ -257,6 +257,8 @@ impl State {
     pub(super) fn ask_text_copy(&mut self, text: &str, feedback: CopyConfirmation) {
         let answers = Arc::clone(&self.answers);
         let hwnd = self.hwnd.0 as isize;
+        // A newer copy supersedes any earlier manual picture copy's notice.
+        self.picture_notice = None;
         self.text_feedback = Some(feedback);
         self.copying_text = Some(PendingText::ask(
             self.copy_text,
@@ -269,15 +271,37 @@ impl State {
     }
 
     pub(super) fn poll_text_copy(&mut self) {
-        let ticket = PendingText::take(&mut self.copying_text);
-        if self.copying_text.is_some() {
+        let Some((ended, ticket)) = PendingText::take(&mut self.copying_text) else {
+            return;
+        };
+        let feedback = self.text_feedback.take();
+        if ended == CopyEnd::Newer {
             return;
         }
-        let feedback = self.text_feedback.take();
-        let Some(ticket) = ticket else { return };
-        // A later manual picture would have discarded this text reply.
-        // This success supersedes any picture confirmation still on its way.
-        self.picture_notice = None;
+        if ended == CopyEnd::Failed {
+            let live = match feedback {
+                Some(CopyConfirmation::Caption) => self.markup.editing_label(),
+                Some(CopyConfirmation::Words) => self.markup.scan_text_on(),
+                Some(CopyConfirmation::Code(id)) => {
+                    self.shown_chips().iter().any(|c| c.copy.id == id)
+                }
+                Some(CopyConfirmation::Colour { button, colour }) => {
+                    self.picker.is_some()
+                        && self.picked == colour
+                        && self.picker_format.value_id() == button
+                }
+                None => false,
+            };
+            if live {
+                self.copied.clear();
+                self.show_toast(
+                    ToastKind::Problem,
+                    crate::record_flow::COPY_FAILED_TITLE.into(),
+                );
+            }
+            return;
+        }
+        self.text_copied();
         if ticket == self.auto_ticket {
             self.cancel_pending_picture();
             if matches!(feedback, Some(CopyConfirmation::Caption)) {
@@ -392,7 +416,7 @@ impl State {
         let text = &self.text;
         let (said, effect) = self.markup.edit_drawing(|doc| edit(text, doc, at));
         self.auto.note(effect);
-        self.show_toast(redaction_kind(&said), said);
+        self.show_toast(redaction_kind(&said, self.automation.as_deref()), said);
     }
 
     /// The text menu's "Redact text": a box over each line of the selected words, one undo

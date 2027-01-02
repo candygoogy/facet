@@ -163,7 +163,7 @@ use previews::editor_from_card;
 use previews::preview_wanted;
 use recordings::{offer_video, recording_stop_reason};
 use recovery::Offer;
-pub(crate) use saving::{CountedWork, PngCopies};
+pub(crate) use saving::{CountedWork, PngCopies, save_as_name};
 use saving::{SaveJob, SavePicture, SaveTarget, SaveWorker, UnderWay, drag_png, pinned_save_job};
 #[cfg(test)]
 use saving::{log_save, place_png, png_copy_bytes, save};

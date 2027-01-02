@@ -1016,7 +1016,9 @@ impl Markup {
     /// The press ended without a release (the capture was lost): a stroke ends where the
     /// pointer is, anything else is dropped.
     pub(crate) fn lost_release(&mut self, p: Point) -> Effect {
-        match self.held.take() {
+        let held = self.held.take();
+        self.show_held(None);
+        match held {
             Some(Held::Tool) => self.input(Input::Up(centre(p)), Mods::default()),
             Some(Held::Label) => self.end_label_drag(),
             _ => Effect::None,
@@ -1066,6 +1068,7 @@ impl Markup {
             self.input(Input::Cancel, Mods::default())
         };
         self.held = None;
+        self.show_held(None);
         effect
     }
 
@@ -1928,7 +1931,7 @@ impl Markup {
         if self.tools.in_progress().is_some() {
             return Effect::None;
         }
-        let Some(Object::Blur(b)) = self.doc.get(id) else {
+        let Some(old @ Object::Blur(b)) = self.doc.get(id) else {
             return Effect::None;
         };
         let Some((look, strength)) = self.tools.style().blur.blur() else {
@@ -1942,9 +1945,10 @@ impl Markup {
             strength,
             ..*b
         });
-        let area = covered_reach(&self.doc, id, b.rect)
-            .grow(self.frame_reach())
-            .whole_pixels();
+        // The old feather and the frame around the box; [`Markup::take_dirty_parts`] adds the
+        // blurs in front.
+        let frame = b.rect.grow(self.frame_reach());
+        let area = bounds(old).union(&frame).whole_pixels();
         let done = if again {
             self.doc.replace_again(id, new)
         } else {

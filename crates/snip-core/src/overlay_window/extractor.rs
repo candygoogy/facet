@@ -149,7 +149,7 @@ pub(super) struct ShownToast {
 impl ShownToast {
     /// How long it holds.
     pub(super) fn hold(&self) -> Duration {
-        self.kind.hold()
+        self.kind.hold_for(&self.text)
     }
 
     /// How long after it appeared it was dismissed, if it was.
@@ -266,7 +266,9 @@ fn message_view<'a>(
 ) -> Option<BarToast<'a>> {
     let monitor = layout.nearest(bar.centre());
     let scale = monitor.scale_percent;
-    let text = text.rescaled(at, scale);
+    let text = text
+        .rescaled(at, scale)
+        .fit(message.text, monitor.bounds, scale);
     let anchor = ToastAnchor {
         bar,
         side: toast_side(bar, away, monitor.bounds, scale, text),

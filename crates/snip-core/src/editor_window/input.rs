@@ -1,6 +1,7 @@
 //! Pointer, wheel and keys on the picture, toolbar and flyouts.
 
 use super::*;
+use crate::win_input::release_looks;
 
 impl State {
     pub(super) fn mods(wp: WPARAM) -> Mods {
@@ -107,6 +108,7 @@ impl State {
         self.pan_drag = None;
         if let Some(k) = &mut self.picker {
             k.pressed = false;
+            release_looks(&mut k.bar);
         }
         self.markup.refresh_toolbar();
         self.unpress_buttons(None);
@@ -430,11 +432,7 @@ impl State {
         if let Some(k) = &mut self.picker
             && std::mem::take(&mut k.pressed)
         {
-            for c in &mut k.bar.controls {
-                if c.state == ControlState::Pressed {
-                    c.state = ControlState::Normal;
-                }
-            }
+            release_looks(&mut k.bar);
             let response = if k.bar.hit(p) == k.pressed_on {
                 k.bar.click(p)
             } else {
@@ -527,11 +525,7 @@ impl State {
     /// Buttons left pressed go back to rest, or hovered under `p`.
     fn unpress_buttons(&mut self, p: Option<Point>) {
         if let Some(bar) = self.markup.shown_toolbar_mut() {
-            for c in &mut bar.controls {
-                if c.state == ControlState::Pressed {
-                    c.state = ControlState::Normal;
-                }
-            }
+            release_looks(bar);
         }
         self.markup.hover(p);
     }

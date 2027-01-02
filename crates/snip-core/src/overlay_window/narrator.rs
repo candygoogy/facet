@@ -216,7 +216,7 @@ impl State {
                     }
                 }
             }
-            Key::Bar(_) | Key::Window(_) => {}
+            Key::Control(Group::Question(_), _) | Key::Bar(_) | Key::Window(_) => {}
         }
     }
 }

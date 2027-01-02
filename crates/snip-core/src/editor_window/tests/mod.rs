@@ -60,7 +60,7 @@ fn keep_job(job: snip_ocr::Job, _: bool, _: std::sync::Weak<()>, done: Reply) ->
 
 fn record_text(text: &str, answer: crate::win_input::TextAnswer) {
     COPIED.with(|c| c.borrow_mut().push(text.to_owned()));
-    answer(true);
+    answer(CopyEnd::Copied);
 }
 
 fn record_open(address: &str) -> bool {

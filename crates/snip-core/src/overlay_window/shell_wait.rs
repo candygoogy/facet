@@ -106,7 +106,12 @@ impl State {
     /// Installs the wheel hook while [`State::wants_wheel_sink`], removes it once not (a
     /// test overlay never installs one). Installing never waits for the hook.
     pub(super) fn sync_wheel_sink(&mut self) {
-        let wants = self.wants_wheel_sink() && !self.test_mode;
+        let wants = self.wants_wheel_sink();
+        #[cfg(test)]
+        {
+            self.wheel_sink_requested = wants;
+        }
+        let wants = wants && !self.test_mode;
         let target = self.windows.first().map(|w| w.hwnd.0 as isize);
         let Some(s) = self.session.as_mut() else {
             return;
@@ -170,9 +175,6 @@ impl State {
     /// window so [`cursor_trap::CursorTrap::on_raw_delta`] observes real mouse motion even
     /// while a foreground game holds focus and pins the cursor.
     pub(super) fn start_cursor_trap_raw_input(&mut self) {
-        if self.test_mode {
-            return;
-        }
         let target = self
             .session
             .as_ref()
@@ -180,7 +182,13 @@ impl State {
             .or_else(|| self.windows.first())
             .map(|w| w.hwnd);
         if let Some(hwnd) = target {
-            self.raw_input.register_input_sink(hwnd);
+            #[cfg(test)]
+            {
+                self.raw_input_requested = slow_pointer::RawMode::InputSink(hwnd.0 as isize);
+            }
+            if !self.test_mode {
+                self.raw_input.register_input_sink(hwnd);
+            }
         }
     }
 
@@ -401,7 +409,7 @@ impl State {
                     (self.full_screen_check)().filter(|&h| h != 0 && !self.is_app_hwnd(h))
                 {
                     self.adopt_game_window(fs_hwnd);
-                    let start_entrance = self.session.as_mut().is_some_and(|s| {
+                    if let Some(s) = self.session.as_mut() {
                         // Start/shell closed back to a full-screen game: update `shown_over`
                         // and restore policy from the dismissed shell surface to the game,
                         // finish dismissal at once, stop the 10 ms timer, and start the
@@ -409,13 +417,10 @@ impl State {
                         s.shell = ShellCheck::Idle;
                         s.shell_anim = None;
                         s.handover = None;
-                        s.stage == Stage::Before || s.post_show_pending
-                    });
+                    }
                     stop();
                     self.fallback_to_unfocused();
-                    if start_entrance {
-                        self.begin_shell_entrance(now);
-                    }
+                    self.begin_shell_entrance(now);
                     info!(
                         surface = d.surface.name(),
                         at_ms = snip_capture::ms(now.saturating_duration_since(d.started)),
@@ -465,8 +470,6 @@ impl State {
             t.map(|t| snip_capture::ms(t.saturating_duration_since(d.started)))
         };
         let last = d.last_try;
-        let mut start_entrance = false;
-        let mut need_reveal = false;
         let shell_confirmed_focus =
             step == DismissStep::Done && self.confirm_foreground_ownership(None);
         let foreground_is_app = foreground != 0 && self.is_app_hwnd(foreground);
@@ -486,8 +489,6 @@ impl State {
                         target: d.target,
                         since: now,
                     });
-                    need_reveal = s.windows_hidden;
-                    start_entrance = s.stage == Stage::Before;
                     if let Some(hold) = s.shell_anim.as_mut() {
                         hold.settle_from(now);
                         let ms = hold.remaining_ms(now).unwrap_or(1);
@@ -515,8 +516,6 @@ impl State {
                     }
                     s.shell = ShellCheck::Idle;
                     s.shell_anim = None;
-                    need_reveal = s.windows_hidden;
-                    start_entrance = s.stage == Stage::Before;
                     stop();
                     info!(
                         surface = d.surface.name(),
@@ -547,10 +546,8 @@ impl State {
                 }
             }
         }
-        if need_reveal {
+        if matches!(step, DismissStep::Done | DismissStep::GiveUp) {
             self.reveal_deferred_windows();
-        }
-        if start_entrance {
             self.begin_shell_entrance(now);
         }
         if let Some(activation) = notify_activation {
@@ -645,7 +642,14 @@ impl State {
             let shape = self.set_cursor();
             self.shown_pointer = Some(shape);
             self.schedule_prepare_bars();
-            self.start_slow_pointer();
+            if let Some(s) = &self.session {
+                if s.activation == Activation::Focused {
+                    self.start_slow_pointer();
+                } else if s.cursor_trap.is_none() {
+                    // A game fallback already armed the trap. A deferred timeout hasn't.
+                    self.fallback_to_unfocused();
+                }
+            }
             self.scan_hidden();
             self.boost_clock();
         }

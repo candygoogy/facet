@@ -11,6 +11,49 @@ fn hides_part(o: &snip_draw::Object) -> bool {
     }
 }
 
+/// The areas that `o` hides. Of a rectangle or oval without a fill only the outline, so what
+/// it points at stays to be seen.
+fn hidden_areas(o: &snip_draw::Object) -> Vec<snip_geometry::RectF> {
+    match o {
+        _ if hides_part(o) => vec![snip_draw::bounds(o)],
+        snip_draw::Object::Shape(s) if s.outline.a == 255 => {
+            let corners = s.corners();
+            let centre = s.centre();
+            let (rx, ry) = ((s.a.x - s.b.x).abs() / 2.0, (s.a.y - s.b.y).abs() / 2.0);
+            // Squares a pixel apart or less, each wide enough for a turned sharp corner.
+            let steps = ((rx + ry) * 2.0).ceil().max(1.0) as usize;
+            let half = s.width * std::f32::consts::FRAC_1_SQRT_2 + 1.0;
+            (0..4 * steps)
+                .map(|i| {
+                    let part = (i % steps) as f32 / steps as f32;
+                    let p = if s.kind == snip_draw::ShapeKind::Oval {
+                        let (sin, cos) =
+                            (std::f32::consts::TAU * i as f32 / (4 * steps) as f32).sin_cos();
+                        let p = snip_geometry::PointF {
+                            x: centre.x + rx * cos,
+                            y: centre.y + ry * sin,
+                        };
+                        snip_draw::rotate_about(p, centre, s.angle)
+                    } else {
+                        let (a, b) = (corners[i / steps], corners[(i / steps + 1) % 4]);
+                        snip_geometry::PointF {
+                            x: a.x + (b.x - a.x) * part,
+                            y: a.y + (b.y - a.y) * part,
+                        }
+                    };
+                    snip_geometry::RectF {
+                        left: p.x - half,
+                        top: p.y - half,
+                        right: p.x + half,
+                        bottom: p.y + half,
+                    }
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// What a capture with a drawing delivers, once the drawing was painted in or not.
 #[derive(Debug)]
 pub(super) enum DrawingOutcome {
@@ -91,11 +134,7 @@ pub(super) fn flatten_frozen(
 pub(super) fn masked(mut plain: Bitmap, doc: &Document, origin: Point) -> Bitmap {
     const GREY: [u8; 4] = [0x80, 0x80, 0x80, 0xff];
     let (w, h) = (plain.size.w as i64, plain.size.h as i64);
-    for (_, o) in doc.objects() {
-        if !hides_part(o) {
-            continue;
-        }
-        let r = snip_draw::bounds(o);
+    for r in doc.objects().flat_map(|(_, o)| hidden_areas(o)) {
         let span = |from: f32, to: f32, at: i32, most: i64| {
             let a = ((f64::from(from) - f64::from(at)).floor() as i64).clamp(0, most);
             let b = ((f64::from(to) - f64::from(at)).ceil() as i64).clamp(0, most);

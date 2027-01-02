@@ -399,12 +399,7 @@ impl App {
         if let Some(overlay) = self.overlay.as_mut() {
             overlay.end_exit();
         }
-        let suggested = file_name(
-            Kind::Screenshot,
-            local_now(),
-            extension(self.settings.screenshots.format),
-        );
-        let Some((path, format)) = self.choose_save_path(&suggested) else {
+        let Some((path, format)) = self.choose_save_path(0) else {
             return;
         };
         self.queue_save(
@@ -414,7 +409,7 @@ impl App {
         );
     }
 
-    pub(super) fn choose_save_path(&self, suggested: &str) -> Option<(PathBuf, ImageFormat)> {
+    pub(super) fn choose_save_path(&self, owner: isize) -> Option<(PathBuf, ImageFormat)> {
         #[cfg(test)]
         if self.test_cards.is_some() || self.overlay.is_none() {
             return self
@@ -422,7 +417,8 @@ impl App {
                 .clone()
                 .map(|path| (path, ImageFormat::Png));
         }
-        snip_output::save_as_dialog_in(0, suggested, None)
+        let format = saving::save_as_format(&self.settings.screenshots);
+        snip_output::save_as_dialog_in(owner, &save_as_name(format, None, false), None)
     }
 }
 

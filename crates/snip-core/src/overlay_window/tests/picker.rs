@@ -964,3 +964,35 @@ fn picker_retries_desktop_focus_inline_but_never_takes_a_game_inline() {
     overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);
 }
+
+#[test]
+fn failed_overlay_picker_copy_shows_problem_toast_without_check() {
+    use crate::app::CopyEnd;
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    overlay.state.borrow_mut().copy_text = |_, reply| reply(CopyEnd::Failed);
+    overlay.state.borrow_mut().picker_copy_on_click = true;
+    let frozen = pattern_frozen(&mut overlay, &layout);
+    overlay.show_picker(frozen, Activation::Focused).unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().pick_at(at(300, 200), true);
+    assert!(overlay.is_open());
+    assert_eq!(
+        toast_says(&overlay).as_deref(),
+        Some(crate::record_flow::COPY_FAILED_TITLE)
+    );
+    assert_eq!(toast_kind(&overlay), Some(snip_render::ToastKind::Problem));
+    assert_eq!(checked(&overlay), None);
+    // A retry that works takes the failure away.
+    overlay.state.borrow_mut().copy_text = |_, reply| reply(CopyEnd::Copied);
+    overlay.state.borrow_mut().pick_at(at(300, 200), true);
+    let gone = |o: &Overlay| o.state.borrow().session.as_ref()?.toast.as_ref()?.dismissed;
+    assert!(gone(&overlay).is_some());
+    // Superseded (`Newer`) stays quiet.
+    overlay.state.borrow_mut().session.as_mut().unwrap().toast = None;
+    overlay.state.borrow_mut().copy_text = |_, reply| reply(CopyEnd::Newer);
+    overlay.state.borrow_mut().pick_at(at(300, 200), true);
+    assert_eq!(toast_says(&overlay), None);
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}

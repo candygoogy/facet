@@ -54,10 +54,12 @@ pub(crate) fn status_kind(status: &str) -> ToastKind {
     }
 }
 
-/// The kind of toast a redaction's message is: nothing to redact is a note; what was
-/// covered or uncovered is done.
-pub(crate) fn redaction_kind(said: &str) -> ToastKind {
-    if said.trim_end_matches('.') == NOTHING_TO_REDACT.trim_end_matches('.') {
+/// Announce Quick redact once per action, before its toast starts painting.
+pub(crate) fn redaction_kind(said: &str, uia: Option<&crate::uia::Uia>) -> ToastKind {
+    if let Some(uia) = uia.filter(|_| snip_text::is_quick_redact_summary(said)) {
+        uia.announce(said, "QuickRedact");
+    }
+    if matches!(said, NOTHING_TO_REDACT | snip_text::NOTHING_TO_REMOVE) {
         ToastKind::Note
     } else {
         ToastKind::Done
@@ -605,12 +607,12 @@ pub(crate) fn remove_redactions_under(doc: &mut Document, rect: RectF) -> &'stat
 }
 
 /// Remove all redactions: takes away every redaction of `doc`, the rest of the drawing
-/// staying, as one undo step. Says [`ALL_REDACTIONS_REMOVED`], or [`NOTHING_TO_REDACT`]
+/// staying, as one undo step. Says [`ALL_REDACTIONS_REMOVED`], or [`snip_text::NOTHING_TO_REMOVE`]
 /// when there was none (then no step is added).
 pub(crate) fn remove_all_redactions(doc: &mut Document) -> &'static str {
     let ids = redactions_where(doc, |_| true);
     if doc.remove_many(&ids) == 0 {
-        NOTHING_TO_REDACT
+        snip_text::NOTHING_TO_REMOVE
     } else {
         ALL_REDACTIONS_REMOVED
     }
@@ -890,7 +892,17 @@ mod tests {
         let t = ready(contacts());
         let mut d = doc();
         let said = t.quick_redact(&mut d, AT_ZERO, RedactOptions::default());
-        assert_eq!(said, "1 phone number and 2 emails redacted.");
+        assert_eq!(
+            said,
+            "1 phone number and 2 emails redacted. Check the rest before you share."
+        );
+        assert_eq!(redaction_kind(&said, None), ToastKind::Done);
+        let again = t.quick_redact(&mut d, AT_ZERO, RedactOptions::default());
+        assert_eq!(
+            again,
+            "Nothing found to redact. Check the picture before you share."
+        );
+        assert_eq!(redaction_kind(&again, None), ToastKind::Note);
         assert_eq!(redactions(&d).len(), 3);
         for left in [2, 1, 0] {
             assert!(d.undo());
@@ -936,7 +948,9 @@ mod tests {
         assert_eq!(redactions(&d).len(), 3);
         // With none, it says there is nothing, and adds no step.
         assert!(d.redo());
-        assert_eq!(remove_all_redactions(&mut d), NOTHING_TO_REDACT);
+        let said = remove_all_redactions(&mut d);
+        assert_eq!(said, "There was no text to quick redact");
+        assert_eq!(redaction_kind(said, None), ToastKind::Note);
         assert!(d.undo());
         assert_eq!(redactions(&d).len(), 3);
     }

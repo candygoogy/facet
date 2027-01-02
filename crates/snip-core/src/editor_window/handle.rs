@@ -45,6 +45,10 @@ impl Editor {
         self.state.borrow_mut().imported_name = name;
     }
 
+    pub(crate) fn set_save_as_format(&self, format: ImageFormat) {
+        self.state.borrow_mut().save_as_format = format;
+    }
+
     pub(crate) fn transfer_name(&self) -> Option<Arc<str>> {
         self.state.try_borrow().ok()?.transfer_name()
     }
@@ -264,10 +268,9 @@ impl Editor {
         };
         let image_ms = since(Instant::now());
         let full = Rect {
-            left: 0,
-            top: 0,
             right: picture.size.w as i32,
             bottom: picture.size.h as i32,
+            ..Rect::default()
         };
         let style = options.style.unwrap_or_else(default_style);
         let mut markup = Markup::for_editor(full, style, scale, client.w as i32);
@@ -302,6 +305,7 @@ impl Editor {
             picture,
             file,
             file_framed: false,
+            save_as_format: ImageFormat::Png,
             imported_name: None,
             source: options.source,
             capture: None,

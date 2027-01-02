@@ -593,3 +593,56 @@ fn a_save_can_finish_the_automatic_read_back_only_for_its_edit() {
         }
     }
 }
+
+#[test]
+fn unsaved_question_exposes_only_its_choices_to_uia_and_blocks_toolbar_actions() {
+    use crate::uia::{Act, Group, Key, WM_UIA_ACT};
+    use snip_win::{CANCEL_LABEL, DISCARD_LABEL, SAVE_LABEL, UNSAVED_TITLE};
+    use windows::Win32::UI::Accessibility::{IInvokeProvider, UIA_InvokePatternId};
+
+    let e = plain_editor(None, false);
+    e.mark_modified_for_tests();
+    let mut s = e.state.borrow_mut();
+    let undo = Key::Control(Group::Toolbar, ControlId::Undo);
+    s.markup.refresh_toolbar();
+    let before = s.sync_uia_for_test();
+    assert!(before.elements[before.find(undo).unwrap()].enabled);
+    let rev = s.markup.doc.revision();
+    s.handle(WM_CLOSE, WPARAM(0), LPARAM(0));
+    assert!(s.asking());
+    // An Invoke can be queued before the provider sees the question.
+    let act = |s: &mut State, action: Act, uid: i32| {
+        s.handle(WM_UIA_ACT, WPARAM(action.wparam()), LPARAM(uid as isize));
+        assert_eq!(s.markup.doc.revision(), rev);
+        s.sync_uia_for_test()
+    };
+    let tree = act(&mut s, Act::Press, undo.uid());
+    assert_eq!(tree.elements[tree.focus.unwrap()].name, UNSAVED_TITLE);
+    assert!(tree.find(undo).is_none());
+    let buttons = tree.children(Some(0), s.client_rect());
+    let names: Vec<_> = buttons
+        .iter()
+        .map(|&i| {
+            let el = &tree.elements[i];
+            assert!(el.enabled);
+            let _: IInvokeProvider =
+                s.automation
+                    .as_ref()
+                    .unwrap()
+                    .pattern(s.hwnd, el.uid, UIA_InvokePatternId);
+            el.name.as_ref()
+        })
+        .collect();
+    assert_eq!(names, [SAVE_LABEL, DISCARD_LABEL, CANCEL_LABEL]);
+    let cancel = tree.elements[buttons[2]].uid;
+    let focused = act(&mut s, Act::Focus, cancel);
+    assert_eq!(focused.elements[focused.focus.unwrap()].uid, cancel);
+    let discard = tree.elements[buttons[1]].uid;
+    assert!(act(&mut s, Act::Press, cancel).find(undo).is_some());
+    assert!(!s.asking());
+    // A Discard queued for that question must not answer the next one.
+    s.handle(WM_CLOSE, WPARAM(0), LPARAM(0));
+    let next = act(&mut s, Act::Press, discard);
+    assert!(s.asking());
+    assert!(next.elements.iter().all(|e| e.uid != discard));
+}

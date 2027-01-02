@@ -4,6 +4,23 @@ use snip_render::{RecordAction, TextTools, ToolbarKind, capture_bar, markup_tool
 
 use super::*;
 
+impl Uia {
+    pub(crate) fn pattern<T: windows::core::Interface>(
+        &self,
+        hwnd: HWND,
+        uid: i32,
+        pattern: UIA_PATTERN_ID,
+    ) -> T {
+        use windows::core::Interface;
+        let simple: IRawElementProviderSimple = node(&self.shared, hwnd.0 as isize, uid).into();
+        // SAFETY: the provider reads the hidden window's live model.
+        unsafe { simple.GetPatternProvider(pattern) }
+            .unwrap()
+            .cast()
+            .unwrap()
+    }
+}
+
 fn monitor() -> Monitor {
     Monitor {
         id: MonitorId(1),
@@ -85,6 +102,13 @@ fn flyout_focus_reports_the_current_value_and_switch_state() {
         t.flyout_item.as_deref(),
         Some("Redact email addresses, off")
     );
+    let mut zoom = make(FlyoutKind::Zoom);
+    zoom.set_zoom(100.0, 800);
+    t.flyout(&zoom, Some(ControlId::ZoomLevel));
+    assert_eq!(t.flyout_item.as_deref(), Some("Zoom, 800%"));
+    zoom.set_zoom(0.0, 50);
+    t.flyout(&zoom, Some(ControlId::ZoomLevel));
+    assert_eq!(t.flyout_item.as_deref(), Some("Zoom, 50%"));
 }
 
 #[test]

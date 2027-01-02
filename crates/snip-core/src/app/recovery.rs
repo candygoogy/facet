@@ -45,6 +45,9 @@ pub(super) struct Recoveries {
     #[cfg(test)]
     pub(super) card_action: Option<Box<dyn Fn(PreviewAction)>>,
     pub(super) pending: Vec<Failure>,
+    /// The masked picture of each open pin whose drawing could not be painted in. Without a
+    /// PNG the pin closes when its graphics device is lost, and this is the only copy.
+    pub(super) masked: Vec<(PinId, LastCapture)>,
     generation: u64,
     /// Sleep, disconnect and display power can overlap, in any order.
     away: Vec<CloseReason>,
@@ -152,6 +155,17 @@ impl App {
 
     pub(super) fn recover(&mut self, last: LastCapture) {
         self.recover_source(last.kept(), last.note(), last.auto_save);
+    }
+
+    /// The graphics device took these pins: what only they still showed is offered.
+    pub(super) fn recover_masked(&mut self, closed: &[PinId]) {
+        let masked = &mut self.waiting.recovery.masked;
+        let lost: Vec<_> = masked
+            .extract_if(.., |(pin, _)| closed.contains(pin))
+            .collect();
+        for (_, last) in lost {
+            self.recover(last);
+        }
     }
 
     pub(super) fn recover_source(&mut self, source: Kept, note: PreviewNote, auto_save: bool) {
