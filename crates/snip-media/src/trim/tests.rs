@@ -164,12 +164,15 @@ fn trim_opens_a_deep_source_and_temporary() -> Result<(), Box<dyn std::error::Er
                 \x80\x3e\0\0\x02\0\x10\0data\x04\0\0\0\0\0\0\0";
     std::fs::write(&source, wav)?;
     let output = reserve_media_path(&dir.join("result.mp4"))?;
-    let read = only_stream(&HSTRING::from(source.as_os_str()), AUDIO).map(drop);
+    let read = AudioIn::open(&HSTRING::from(source.as_os_str()), 0)
+        .map(|audio| audio.map(|a| (a.rate, a.block)));
     let write = Writer::open_passthrough(&output, &native, None).map(drop);
     std::fs::remove_file(output)?;
     std::fs::remove_file(source)?;
     std::fs::remove_dir(dir)?;
     assert!(read.is_ok() && write.is_ok(), "{read:?} {write:?}");
+    // The AAC encoder needs a higher rate, but the 8 kHz mono track stays mono.
+    assert_eq!(read?, Some((48_000, 2)));
     Ok(())
 }
 

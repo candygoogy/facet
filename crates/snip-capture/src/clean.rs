@@ -339,42 +339,53 @@ mod tests {
             .unwrap();
         // A private inbox stays blocked until both requests are queued.
         let (tx, rx) = mpsc::channel();
-        let send = || {
-            enqueue(
-                &tx,
-                Job {
-                    frozen: frozen.clone(),
-                    device: device.clone(),
-                    context: context.clone(),
-                    monitor: 0,
-                    monitor_name: [0; 32],
-                    bounds: Rect {
-                        right: 8,
-                        bottom: 8,
-                        ..Rect::default()
-                    },
-                    hdr: false,
-                    pointer: Err("test"),
-                    methods: vec![],
-                },
-            )
+        let screen = Screen {
+            handle: HMONITOR::default(),
+            device: [0; 32],
         };
-        drop(send().unwrap());
-        let wanted = send().unwrap();
+        let bounds = crate::fixtures::rect(0, 0, 8, 8);
+        let send = |monitor_hdr, shot_hdr| {
+            let job = crate::freeze::clean_job(
+                &gpu,
+                &screen,
+                bounds,
+                monitor_hdr,
+                (&frozen, shot_hdr),
+                Err("test"),
+                &[],
+            );
+            enqueue(&tx, job)
+        };
         let receive = || {
             let Work::Clean(weak) = rx.recv().unwrap() else {
                 panic!("unexpected work")
             };
             weak
         };
-        assert!(receive().upgrade().is_none());
-        let (slot, job) = begin(receive()).unwrap();
-        assert!(Arc::ptr_eq(&slot, &wanted));
-        drop(wanted);
-        // After the handoff the worker's input must live through the comparison.
-        assert_eq!(job.frozen, frozen);
+        use windows::Graphics::DirectX::DirectXPixelFormat as Format;
+        let fp16 = Format::R16G16B16A16Float;
+        let bgra = Format::B8G8R8A8UIntNormalized;
+        for (monitor_hdr, shot_hdr, format, reason) in [
+            (false, true, fp16, "HDR monitor"),
+            (false, false, bgra, "test"),
+            (true, false, fp16, "HDR monitor"),
+        ] {
+            drop(send(monitor_hdr, shot_hdr).unwrap());
+            let wanted = send(monitor_hdr, shot_hdr).unwrap();
+            assert!(receive().upgrade().is_none());
+            let (slot, job) = begin(receive()).unwrap();
+            assert!(Arc::ptr_eq(&slot, &wanted));
+            drop(wanted);
+            // After the handoff the worker keeps the picture and its observed format.
+            assert_eq!(job.frozen, frozen);
+            assert_eq!(
+                (job.hdr, crate::freeze::capture_pixel_format(job.hdr)),
+                (format == fp16, format)
+            );
+            assert_eq!(parts(&job, &gpu, &frozen), Err(CleanFit::Whole(reason)));
+        }
         drop(rx);
-        assert!(send().is_none());
+        assert!(send(false, false).is_none());
     }
 
     #[test]

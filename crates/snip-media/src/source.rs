@@ -531,6 +531,8 @@ impl Source {
         }
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .map_err(err("IGraphicsCaptureItemInterop"))?;
+        // The helper can outlive a brightness change between recordings.
+        snip_capture::forget_monitors();
         let (kind, item, video, colours) = match target {
             Target::Zone { monitor, rect } => {
                 let (monitor, rect): (Rect, Rect) = ((*monitor).into(), (*rect).into());

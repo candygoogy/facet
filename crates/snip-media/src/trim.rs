@@ -25,10 +25,10 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_TRANSCODE_CONTAINERTYPE,
-    MF2DBuffer_LockFlags_Read, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio, MFMediaType_Video,
-    MFSampleExtension_CleanPoint, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264,
-    MFVideoFormat_NV12, eAVEncH264VProfile_High,
+    MF2DBuffer_LockFlags_Read, MFAudioFormat_AAC, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Audio, MFMediaType_Video, MFSampleExtension_CleanPoint,
+    MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_NV12,
+    eAVEncH264VProfile_High,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, HSTRING, Interface};
@@ -46,6 +46,7 @@ use crate::timeline::{
     last_time_of, nearest_frame, time_of, valid_trim,
 };
 
+mod audio;
 mod smart;
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -1440,30 +1441,7 @@ impl AudioIn {
                 .ok()
                 .filter(|b| AAC_BYTES.contains(b))
                 .unwrap_or(24_000);
-            let t = MFCreateMediaType().map_err(mf("MFCreateMediaType"))?;
-            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
-                .map_err(mf("type"))?;
-            t.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)
-                .map_err(mf("type"))?;
-            t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)
-                .map_err(mf("type"))?;
-            reader
-                .SetCurrentMediaType(AUDIO, None, &t)
-                .map_err(mf("SetCurrentMediaType PCM"))?;
-            let pcm = reader
-                .GetCurrentMediaType(AUDIO)
-                .map_err(mf("GetCurrentMediaType"))?;
-            let rate = pcm
-                .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
-                .map_err(mf("sample rate"))?;
-            let channels = pcm
-                .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
-                .map_err(mf("channels"))?;
-            if rate == 0 || channels == 0 {
-                return Err(MediaError::Unsupported(
-                    "invalid sound rate or channel count",
-                ));
-            }
+            let (pcm, rate, channels) = audio::pcm_for_aac(&reader, native)?;
             seek(&reader, (t0 - AUDIO_LEAD).max(0))?;
             Ok(AudioIn {
                 reader,

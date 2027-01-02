@@ -1475,15 +1475,17 @@ fn place_png(pending: PendingPng, trigger: &'static str) {
 /// Before the owner window is destroyed: places every delayed format, if we still own the
 /// clipboard.
 fn render_all(hwnd: HWND) {
-    let Some(pending) = PENDING.take() else {
-        return;
-    };
+    // A reader may still request the PNG while we retry opening the clipboard.
     let Ok(_open) = open_clipboard(Some(hwnd)) else {
-        tracing::warn!(trigger = "shutdown", stage = "open", "png delivery failed");
+        if PENDING.take().is_some() {
+            tracing::warn!(trigger = "shutdown", stage = "open", "png delivery failed");
+        }
         return;
     };
     // SAFETY: the clipboard is open on this thread.
-    if unsafe { GetClipboardOwner() }.ok() == Some(hwnd) {
+    if unsafe { GetClipboardOwner() }.ok() == Some(hwnd)
+        && let Some(pending) = PENDING.take()
+    {
         place_png(pending, "shutdown");
     }
 }
@@ -1588,29 +1590,13 @@ impl Drop for Opened {
     }
 }
 
-fn open_failure(code: windows::core::HRESULT) -> ClipError {
-    use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_BUSY};
-    if code == E_ACCESSDENIED || code == ERROR_BUSY.to_hresult() {
-        ClipError::Busy
-    } else {
-        ClipError::Win(WinError::new("OpenClipboard", code.0))
-    }
-}
+mod retry;
 
 /// Opens the clipboard for `owner`, retrying a busy one after each of [`RETRY_GAPS`].
 fn open_clipboard(owner: Option<HWND>) -> Result<Opened, ClipError> {
-    let mut retries = 0;
-    loop {
-        // SAFETY: `owner` is our own window or none.
-        let Err(error) = (unsafe { OpenClipboard(owner) }) else {
-            return Ok(Opened { retries });
-        };
-        let Some(gap) = RETRY_GAPS.get(retries as usize) else {
-            return Err(open_failure(error.code()));
-        };
-        std::thread::sleep(*gap);
-        retries += 1;
-    }
+    // SAFETY: `owner` is our own window or none.
+    let retries = retry::open(owner.is_some(), || unsafe { OpenClipboard(owner) })?;
+    Ok(Opened { retries })
 }
 
 /// Every block is handed to Rust as a byte slice before its caller writes it.

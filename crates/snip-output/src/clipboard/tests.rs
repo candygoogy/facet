@@ -259,6 +259,63 @@ fn failed_preload_answers_queued_copies_unlocked_and_allows_retry() {
     assert!(lock(&service).begin());
 }
 
+#[test]
+fn a_reader_waiting_for_the_previous_png_can_release_the_clipboard_during_retry() {
+    use windows::Win32::Foundation::E_ACCESSDENIED;
+    use windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW, SendNotifyMessageW};
+
+    thread_local! {
+        static RENDERED: Cell<Option<Arc<Vec<u8>>>> = const { Cell::new(None) };
+    }
+    unsafe extern "system" fn reader(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if msg == WM_RENDERFORMAT {
+            RENDERED.set(PENDING.take().map(PendingPng::bytes));
+            return LRESULT(0);
+        }
+        // SAFETY: default handling of the original window arguments.
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    let class = snip_win::wide("snip_test_waiting_png");
+    // SAFETY: private message-only class with a static procedure.
+    let hwnd = unsafe { snip_win::create_window(&class, Some(reader), true) }.unwrap();
+    let raw = hwnd.0 as isize;
+    let previous = Arc::new(vec![42]);
+    let (_, source) = picture_channel();
+    PENDING.set(Some(PendingPng::start(
+        PngSource::Later(source),
+        ClipPng::made(previous.clone()),
+    )));
+    post(raw, WM_SNIP_REQUEST).unwrap();
+    post(raw, WM_CLOSE).unwrap();
+    // Queue a sent message before the first attempt without blocking the sender.
+    std::thread::spawn(move || {
+        // SAFETY: the test window outlives this thread and the message has no pointers.
+        unsafe { SendNotifyMessageW(hwnd_of(raw), WM_RENDERFORMAT, WPARAM(0), LPARAM(0)) }.unwrap();
+    })
+    .join()
+    .unwrap();
+    let mut received = None;
+    let result = retry::open(true, || {
+        received = RENDERED.take();
+        received
+            .as_ref()
+            .map(|_| ())
+            .ok_or_else(|| E_ACCESSDENIED.into())
+    });
+    assert_eq!(result, Ok(1), "the reader is still waiting for its PNG");
+    assert_eq!(received, Some(previous));
+    assert!(PENDING.take().is_none());
+    for posted in [WM_SNIP_REQUEST, WM_CLOSE] {
+        let mut msg = MSG::default();
+        // SAFETY: only the test window's queue and a live output buffer.
+        assert!(unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE) }.as_bool());
+        assert_eq!(msg.message, posted);
+    }
+    // SAFETY: the test created this window on this thread.
+    unsafe { DestroyWindow(hwnd) }.unwrap();
+}
+
 /// A copy that comes late gives way to anything copied after it was asked for, and to
 /// nothing else: this program's older copies and a paste of their PNG do not hold it up.
 #[test]

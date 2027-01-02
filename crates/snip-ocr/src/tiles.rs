@@ -4,6 +4,7 @@ use snip_geometry::{Rect, RectF, Size};
 use snip_text::{Line, Recognised, Word};
 
 use crate::OcrError;
+use crate::bands::same_place;
 
 /// A piece of the picture to recognise.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -156,7 +157,7 @@ const EDGE: f32 = 2.0;
 ///
 /// Where tiles overlap, each word is kept once:
 /// - a word that lies in the overlap and touches the tile's edge there is dropped, as the
-///   neighbouring tile sees it whole
+///   neighbouring tile sees it whole, unless that one drops it too ([`uncut_by_any`])
 /// - a word that an earlier tile already gave (the same text, the rectangles overlapping
 ///   by more than half of the smaller one) is dropped
 ///
@@ -189,6 +190,7 @@ pub(crate) fn merge_tiles(mut parts: Vec<(Tile, Recognised)>) -> Recognised {
         return Recognised { lines };
     }
     let sources: Vec<Rect> = parts.iter().map(|(t, _)| t.source).collect();
+    let uncut = uncut_by_any(&parts, &sources);
     let mut lines: Vec<Joined> = Vec::new();
     // Only words that overlap at least one later tile can ever duplicate a word from a later
     // tile, so `kept` holds the overlap strips instead of every word of every tile.
@@ -204,7 +206,10 @@ pub(crate) fn merge_tiles(mut parts: Vec<(Tile, Recognised)>) -> Recognised {
                 .words
                 .into_iter()
                 .map(|w| to_picture(w, &tile))
-                .filter(|w| !edges.cuts(w, &tile.source))
+                .filter(|w| {
+                    !edges.cuts(&w.rect, &tile.source).contains(&true)
+                        || uncut.contains(&(me, w.rect))
+                })
                 .filter(|w| {
                     !overlaps_any(&w.rect, earlier) || !kept.iter().any(|k| same_word(k, w))
                 })
@@ -339,72 +344,130 @@ impl InnerEdges {
         out
     }
 
-    /// True when `w`, found in the tile `me`, lies in the overlap with a neighbouring tile and
-    /// touches `me`'s edge there: it may be cut, and the neighbour sees it whole.
-    fn cuts(&self, w: &Word, me: &Rect) -> bool {
-        let r = &w.rect;
+    /// The edges of the tile `me` (right, left, bottom, top) that `r` touches from within the
+    /// overlap with the tile across: it may be cut there, and that tile sees it whole unless
+    /// it fills the overlap ([`uncut_by_any`]). An edge's opposite is its index `^ 1`.
+    fn cuts(&self, r: &RectF, me: &Rect) -> [bool; 4] {
         let f = |v: i32| v as f32;
-        if r.right >= f(me.right) - EDGE && !self.right.is_empty() {
-            let cy = (r.top + r.bottom) / 2.0;
-            if self
-                .right
-                .iter()
-                .any(|n| cy >= f(n.top) && cy < f(n.bottom) && r.left >= f(n.left))
-            {
-                return true;
-            }
-        }
-        if r.left <= f(me.left) + EDGE && !self.left.is_empty() {
-            let cy = (r.top + r.bottom) / 2.0;
-            if self
-                .left
-                .iter()
-                .any(|n| cy >= f(n.top) && cy < f(n.bottom) && r.right <= f(n.right))
-            {
-                return true;
-            }
-        }
-        if r.bottom >= f(me.bottom) - EDGE && !self.below.is_empty() {
-            let cx = (r.left + r.right) / 2.0;
-            if self
-                .below
-                .iter()
-                .any(|n| cx >= f(n.left) && cx < f(n.right) && r.top >= f(n.top))
-            {
-                return true;
-            }
-        }
-        if r.top <= f(me.top) + EDGE && !self.above.is_empty() {
-            let cx = (r.left + r.right) / 2.0;
-            if self
-                .above
-                .iter()
-                .any(|n| cx >= f(n.left) && cx < f(n.right) && r.bottom <= f(n.bottom))
-            {
-                return true;
-            }
-        }
-        false
+        let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+        let row = |n: &Rect| cy >= f(n.top) && cy < f(n.bottom);
+        let column = |n: &Rect| cx >= f(n.left) && cx < f(n.right);
+        [
+            r.right >= f(me.right) - EDGE
+                && self.right.iter().any(|n| row(n) && r.left >= f(n.left)),
+            r.left <= f(me.left) + EDGE
+                && self.left.iter().any(|n| row(n) && r.right <= f(n.right)),
+            r.bottom >= f(me.bottom) - EDGE
+                && self.below.iter().any(|n| column(n) && r.top >= f(n.top)),
+            r.top <= f(me.top) + EDGE
+                && self
+                    .above
+                    .iter()
+                    .any(|n| column(n) && r.bottom <= f(n.bottom)),
+        ]
     }
+}
+
+/// A reading that touches an edge of its tile.
+struct Cut {
+    tile: usize,
+    rect: RectF,
+    edges: [bool; 4],
+    letters: usize,
+    /// How many words its line has in this tile.
+    line: usize,
+}
+
+/// The readings to keep although they touch their tile's edge, by tile and place. A word as
+/// wide or tall as the overlap touches the edge in both tiles, so each would leave it to the
+/// other. One is kept if, across every edge it touches, another tile's reading that it covers
+/// touches the opposite edge, and no word clear of the edges holds part of its place. Of
+/// several, the one with the most letters, then the one with more of its line around it.
+fn uncut_by_any(parts: &[(Tile, Recognised)], sources: &[Rect]) -> Vec<(usize, RectF)> {
+    let mut cut = Vec::new();
+    let mut clear = Vec::new();
+    for (me, (tile, found)) in parts.iter().enumerate() {
+        let touching = InnerEdges::for_tile(&tile.source, sources);
+        let words = (found.lines.iter()).flat_map(|l| l.words.iter().map(|w| (w, l.words.len())));
+        for (w, line) in words {
+            let rect = place(&w.rect, tile);
+            let edges = touching.cuts(&rect, &tile.source);
+            if edges.contains(&true) {
+                cut.push(Cut {
+                    tile: me,
+                    rect,
+                    edges,
+                    letters: w.text.chars().count(),
+                    line,
+                });
+            } else {
+                clear.push(rect);
+            }
+        }
+    }
+    let answered = |c: &Cut, edge: usize| {
+        cut.iter().any(|o| {
+            o.tile != c.tile
+                && o.edges[edge ^ 1]
+                && same_place(&o.rect, &c.rect)
+                && covers(&c.rect, &o.rect)
+        })
+    };
+    let mut keep: Vec<&Cut> = cut
+        .iter()
+        .filter(|c| (0..4).all(|edge| !c.edges[edge] || answered(c, edge)))
+        .filter(|c| !clear.iter().any(|r| collides(r, &c.rect)))
+        .collect();
+    keep.sort_by_key(|c| std::cmp::Reverse((c.letters, c.line)));
+    let mut out: Vec<(usize, RectF)> = Vec::new();
+    for c in keep {
+        if !out.iter().any(|(_, r)| same_place(r, &c.rect)) {
+            out.push((c.tile, c.rect));
+        }
+    }
+    out
+}
+
+/// How far apart two readings can place the same side of a word, in the picture's pixels.
+const SLACK: f32 = 2.0 * EDGE;
+
+/// True when `a` and `b` overlap by more than two words side by side can.
+fn collides(a: &RectF, b: &RectF) -> bool {
+    same_place(a, b)
+        || (a.right.min(b.right) - a.left.max(b.left) > SLACK
+            && a.bottom.min(b.bottom) - a.top.max(b.top) > SLACK)
+}
+
+/// True when `b` lies in `a`, give or take [`SLACK`].
+fn covers(a: &RectF, b: &RectF) -> bool {
+    a.left <= b.left + SLACK
+        && a.top <= b.top + SLACK
+        && a.right >= b.right - SLACK
+        && a.bottom >= b.bottom - SLACK
 }
 
 /// `w`, found in `tile`, with its rectangle in the picture's pixels.
 pub(crate) fn to_picture(mut w: Word, tile: &Tile) -> Word {
+    w.rect = place(&w.rect, tile);
+    w.height = w.height.map(|h| h / tile.scale);
+    w
+}
+
+/// `r`, in `tile`'s own pixels, in the picture's.
+fn place(r: &RectF, tile: &Tile) -> RectF {
     let (dx, dy) = (tile.source.left as f32, tile.source.top as f32);
     let s = tile.scale;
-    w.rect = RectF {
-        left: dx + w.rect.left / s,
-        top: dy + w.rect.top / s,
-        right: dx + w.rect.right / s,
-        bottom: dy + w.rect.bottom / s,
-    };
-    w.height = w.height.map(|h| h / s);
-    w
+    RectF {
+        left: dx + r.left / s,
+        top: dy + r.top / s,
+        right: dx + r.right / s,
+        bottom: dy + r.bottom / s,
+    }
 }
 
 /// True when `a` and `b` are one word seen twice.
 fn same_word(a: &Word, b: &Word) -> bool {
-    a.text == b.text && crate::bands::same_place(&a.rect, &b.rect)
+    a.text == b.text && same_place(&a.rect, &b.rect)
 }
 
 #[cfg(test)]
@@ -535,6 +598,88 @@ mod tests {
         ];
         let merged = merge_tiles(parts);
         assert_eq!(texts(&merged).concat(), ["Hello", "there", "Other"]);
+    }
+
+    /// A word as wide or as tall as the overlap reaches both edges of it, so each tile took
+    /// its own reading for cut. Two tiles share 2528 to 2592, beside or below each other.
+    #[test]
+    fn a_word_that_fills_the_overlap_is_kept_once_and_fragments_stay_out() {
+        for (first, second, want) in [
+            ("Hello 2529 2591", "Hello 2529 2591", "Hello"),
+            ("Hello 2531 2592", "Hello 2528 2589", "Hello"),
+            (
+                "Say 2400 2460,Hell 2529 2592",
+                "Hello 2529 2592,you 2600 2650",
+                "Say Hello you",
+            ),
+            ("Hello 2529 2592", "ello 2530 2592", "Hello"),
+            // A fragment of a word the other tile has whole, however little they overlap.
+            ("l 2588 2592", "lamp 2590 2626", "lamp"),
+            ("taxi 2494 2530", "i 2528 2532", "taxi"),
+            (
+                "taxi 2494 2589,l 2588 2592",
+                "axi 2528 2591,lamp 2590 2626",
+                "taxi lamp",
+            ),
+            // One tile split the word: a part of it is there already.
+            ("He 2529 2550,llo 2553 2592", "Hello 2529 2592", "He"),
+            ("lanter 2529 2592", "lant 2529 2570,erns 2572 2620", "erns"),
+            (
+                "the 2500 2545,the 2550 2591",
+                "he 2528 2545,the 2550 2591",
+                "the the",
+            ),
+        ] {
+            for down in [false, true] {
+                let read = |row: &str, from: f32| {
+                    let words = row.split(',').map(|w| {
+                        let w: Vec<_> = w.split(' ').collect();
+                        let at = |i: usize| w[i].parse::<f32>().unwrap() - from;
+                        match down {
+                            false => word(w[0], at(1), 10., at(2), 40.),
+                            true => word(w[0], 10., at(1), 40., at(2)),
+                        }
+                    });
+                    lines(match down {
+                        false => vec![words.collect()],
+                        true => words.map(|w| vec![w]).collect(),
+                    })
+                };
+                let tiles = match down {
+                    false => [tile(0, 0, 2592, 99, 1.), tile(2528, 0, 5120, 99, 1.)],
+                    true => [tile(0, 0, 99, 2592, 1.), tile(0, 2528, 99, 5120, 1.)],
+                };
+                let parts = vec![(tiles[0], read(first, 0.)), (tiles[1], read(second, 2528.))];
+                assert_eq!(
+                    texts(&merge_tiles(parts)).concat().join(" "),
+                    want,
+                    "{down}"
+                );
+            }
+        }
+    }
+
+    /// It stays in the line read with it, so the lines keep their order.
+    #[test]
+    fn a_word_that_fills_the_overlap_stays_among_its_neighbours() {
+        let parts = vec![
+            (
+                tile(0, 0, 2592, 99, 1.),
+                lines(vec![vec![word("Total", 2529., 50., 2591., 80.)]]),
+            ),
+            (
+                tile(2528, 0, 5120, 99, 1.),
+                lines(vec![
+                    vec![word("Items", 200., 10., 260., 40.)],
+                    vec![
+                        word("Total", 1., 50., 63., 80.),
+                        word("$500", 70., 50., 130., 80.),
+                    ],
+                ]),
+            ),
+        ];
+        let want = vec![vec!["Items"], vec!["Total", "$500"]];
+        assert_eq!(texts(&merge_tiles(parts)), want);
     }
 
     #[test]

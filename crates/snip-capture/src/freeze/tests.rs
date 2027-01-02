@@ -465,3 +465,17 @@ fn a_late_hdr_query_cannot_restore_the_previous_displays_white_level() {
         160.0
     );
 }
+
+#[test]
+fn recording_resizes_reuse_white_until_the_next_recording() {
+    let device = [b'R' as u16; 32];
+    let read = |nits| cached_white_nits(&SDR_WHITE_CACHE, &device, || nits);
+    crate::forget_monitors();
+    let first = read(160.0);
+    let resized = read(200.0);
+    crate::forget_monitors();
+    let second = read(240.0);
+    crate::forget_monitors();
+    assert_eq!((first, resized, second), (160.0, 160.0, 240.0));
+    assert_ne!(crate::white_scale(first), crate::white_scale(second));
+}

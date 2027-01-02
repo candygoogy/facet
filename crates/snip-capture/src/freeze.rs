@@ -987,6 +987,44 @@ fn pointer_action(
     }
 }
 
+pub(crate) fn capture_pixel_format(hdr: bool) -> DirectXPixelFormat {
+    if hdr {
+        DirectXPixelFormat::R16G16B16A16Float
+    } else {
+        DirectXPixelFormat::B8G8R8A8UIntNormalized
+    }
+}
+
+pub(crate) fn clean_job(
+    gpu: &Gpu<'_>,
+    screen: &Screen,
+    bounds: Rect,
+    monitor_hdr: bool,
+    (texture, shot_hdr): (&ID3D11Texture2D, bool),
+    pointer: Result<PointerAt, &'static str>,
+    methods: &[Method],
+) -> Job {
+    Job {
+        frozen: texture.clone(),
+        device: gpu.device.clone(),
+        context: gpu.context.clone(),
+        monitor: screen.handle.0 as isize,
+        monitor_name: screen.device,
+        bounds,
+        hdr: monitor_hdr || shot_hdr,
+        pointer,
+        methods: methods.to_vec(),
+    }
+}
+
+fn queue_clean(job: Job) -> Option<Clean> {
+    clean::queue(job).map(|slot| Clean::Pending {
+        slot,
+        since: Instant::now(),
+        snapshot: None,
+    })
+}
+
 fn freeze_methods(
     device: &ID3D11Device,
     layout: &Layout,
@@ -1024,30 +1062,6 @@ fn freeze_methods(
     // A separate or hidden pointer needs no worker. Ask at most once per freeze.
     let multithread_ok = std::cell::LazyCell::new(|| defer_clean && multithread_protected(device));
     let hidden_bounds = std::cell::LazyCell::new(|| live.and_then(|c| c.image_bounds()));
-    let queue_clean = |screen: &Screen,
-                       bounds: Rect,
-                       hdr: bool,
-                       texture: &ID3D11Texture2D,
-                       duplication,
-                       rest: &[Method]| {
-        let pointer = drawn_pointer(live, duplication, bounds);
-        let job = Job {
-            frozen: texture.clone(),
-            device: device.clone(),
-            context: context.clone(),
-            monitor: screen.handle.0 as isize,
-            monitor_name: screen.device,
-            bounds,
-            hdr,
-            pointer,
-            methods: rest.to_vec(),
-        };
-        clean::queue(job).map(|slot| Clean::Pending {
-            slot,
-            since: Instant::now(),
-            snapshot: None,
-        })
-    };
     // Graphics Capture run here, when the worker does not take it.
     let mut cache = WgcCache::default();
     let mut monitors = Vec::with_capacity(layout.monitors().len());
@@ -1077,7 +1091,7 @@ fn freeze_methods(
         let mut duplication_pointer = None;
         // The first picture that holds the pointer: kept only when no later method delivers
         // one without it, as a capture with the pointer beats no capture.
-        let mut with_pointer = None;
+        let mut with_pointer: Option<(Method, Shot)> = None;
         let mut clean = Clean::NotNeeded;
         let order = methods_for(methods, on_device_adapter);
         for (index, &method) in order.as_slice().iter().enumerate() {
@@ -1136,7 +1150,8 @@ fn freeze_methods(
                     }
                 }
                 Method::GraphicsCapture => {
-                    let shot = graphics_capture(&gpu, &screen, m.bounds, m.hdr, &mut cache);
+                    let hdr = m.hdr || with_pointer.as_ref().is_some_and(|(_, s)| s.hdr);
+                    let shot = graphics_capture(&gpu, &screen, m.bounds, hdr, &mut cache);
                     add(&mut timing.graphics_capture, step.elapsed());
                     shot
                 }
@@ -1178,14 +1193,15 @@ fn freeze_methods(
                                 break;
                             }
                             PointerAction::DeferToWorker => {
-                                if let Some(pending) = queue_clean(
+                                if let Some(pending) = queue_clean(clean_job(
+                                    &gpu,
                                     &screen,
                                     m.bounds,
                                     m.hdr,
-                                    &shot.texture,
-                                    duplication_pointer,
+                                    (&shot.texture, shot.hdr),
+                                    drawn_pointer(live, duplication_pointer, m.bounds),
                                     rest,
-                                ) {
+                                )) {
                                     clean = pending;
                                     with_pointer = Some((method, shot));
                                     break;
@@ -1262,14 +1278,15 @@ fn freeze_methods(
                 continue;
             };
             if defers(m.method, rest, *multithread_ok)
-                && let Some(pending) = queue_clean(
+                && let Some(pending) = queue_clean(clean_job(
+                    &gpu,
                     &screen,
                     m.bounds,
                     m.hdr,
-                    &m.texture,
-                    m.duplication_pointer,
+                    (&m.texture, false),
+                    drawn_pointer(Some(live), m.duplication_pointer, m.bounds),
                     rest,
-                )
+                ))
             {
                 m.clean = pending;
             } else if let Ok((method, shot)) =
@@ -1792,11 +1809,7 @@ fn graphics_capture_with(
         return Err(CaptureError::Unsupported);
     }
     let device = cache.device(gpu.device)?;
-    let format = if hdr {
-        DirectXPixelFormat::R16G16B16A16Float
-    } else {
-        DirectXPixelFormat::B8G8R8A8UIntNormalized
-    };
+    let format = capture_pixel_format(hdr);
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, format, 1, size)
         .map_err(err("Direct3D11CaptureFramePool"))?;
     // A free-threaded pool raises FrameArrived on its own worker thread; the wait below

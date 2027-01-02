@@ -605,8 +605,24 @@ fn create_temporary(folder: &Path, name: &str) -> std::io::Result<(PathBuf, std:
     }
 }
 
+fn picture_type(suggested: &str) -> (u32, &'static str) {
+    match format_of(Path::new(suggested)) {
+        Some(ImageFormat::Jpg) => (2, "jpg"),
+        _ => (1, "png"),
+    }
+}
+
+fn chosen_format(path: &Path, index: u32) -> ImageFormat {
+    let by_type = if index == 2 {
+        ImageFormat::Jpg
+    } else {
+        ImageFormat::Png
+    };
+    format_of(path).unwrap_or(by_type)
+}
+
 /// Shows the Save as dialog over the window `owner` (0 for none) with `suggested` as the file
-/// name, offering PNG (first) and JPEG. Blocks until the user closes it.
+/// name, selecting PNG or JPEG by its extension. Blocks until the user closes it.
 ///
 /// Returns the chosen path and the format its extension names (the chosen file type if the
 /// extension names neither), or `None` if the user cancelled or the dialog could not open.
@@ -622,15 +638,10 @@ pub fn save_as_dialog_in(
         suggested,
         folder,
         [("PNG file", "*.png"), ("JPEG file", "*.jpg;*.jpeg")],
-        "png",
+        picture_type(suggested),
         None,
     )?;
-    let by_type = if index == 2 {
-        ImageFormat::Jpg
-    } else {
-        ImageFormat::Png
-    };
-    let format = format_of(&path).unwrap_or(by_type);
+    let format = chosen_format(&path, index);
     Some((path, format))
 }
 
@@ -639,7 +650,7 @@ fn save_dialog<const N: usize>(
     suggested: &str,
     folder: Option<&Path>,
     filters: [(&str, &str); N],
-    extension: &str,
+    (initial, extension): (u32, &str),
     trim_title: Option<&str>,
 ) -> Option<(PathBuf, u32)> {
     let report = |stage, error: &windows::core::Error| {
@@ -669,7 +680,7 @@ fn save_dialog<const N: usize>(
             .ok()?;
         dialog
             .SetFileTypes(&types)
-            .and_then(|()| dialog.SetFileTypeIndex(1))
+            .and_then(|()| dialog.SetFileTypeIndex(initial))
             .and_then(|()| dialog.SetDefaultExtension(PCWSTR(extension.as_ptr())))
             .and_then(|()| dialog.SetFileName(PCWSTR(file_name.as_ptr())))
             .inspect_err(|e| report("configure", e))
@@ -727,7 +738,7 @@ fn save_dialog<const N: usize>(
             .ok()?,
         );
         let index = if N > 1 {
-            dialog.GetFileTypeIndex().unwrap_or(1)
+            dialog.GetFileTypeIndex().unwrap_or(initial)
         } else {
             1
         };
@@ -749,7 +760,7 @@ const MP4: (&str, &str) = ("MP4 video", "*.mp4");
 /// Returns the chosen path, or `None` if the user cancelled or the dialog could not open.
 /// Call it on a UI thread, as [`save_as_dialog_in`].
 pub fn save_video_dialog(owner: isize, suggested: &str, folder: &Path) -> Option<PathBuf> {
-    save_dialog(owner, suggested, Some(folder), [MP4], "mp4", None).map(|(path, _)| path)
+    save_dialog(owner, suggested, Some(folder), [MP4], (1, "mp4"), None).map(|(path, _)| path)
 }
 
 /// A trim is a new copy. The caller asks again if the chosen name is taken.
@@ -759,7 +770,15 @@ pub fn save_trim_dialog(
     folder: &Path,
     title: &str,
 ) -> Option<PathBuf> {
-    save_dialog(owner, suggested, Some(folder), [MP4], "mp4", Some(title)).map(|(path, _)| path)
+    save_dialog(
+        owner,
+        suggested,
+        Some(folder),
+        [MP4],
+        (1, "mp4"),
+        Some(title),
+    )
+    .map(|(path, _)| path)
 }
 
 /// The Save as dialog for a GIF: one file type, "GIF" (`*.gif`), opened in `folder`.
@@ -770,7 +789,7 @@ pub fn save_gif_dialog(owner: isize, suggested: &str, folder: &Path) -> Option<P
         suggested,
         Some(folder),
         [("GIF", "*.gif")],
-        "gif",
+        (1, "gif"),
         None,
     )
     .map(|(path, _)| path)
@@ -1082,6 +1101,25 @@ mod tests {
         assert_eq!(format_of(Path::new("a.jPeG")), Some(ImageFormat::Jpg));
         assert_eq!(format_of(Path::new("a.bmp")), None);
         assert_eq!(format_of(Path::new("no_ext")), None);
+    }
+
+    #[test]
+    fn save_as_starts_on_the_suggested_type_and_a_typed_extension_wins() {
+        for (name, index, ext, format) in [
+            ("a.jpg", 2, "jpg", ImageFormat::Jpg),
+            ("a.png", 1, "png", ImageFormat::Png),
+        ] {
+            assert_eq!(picture_type(name), (index, ext));
+            assert_eq!(chosen_format(Path::new("receipt"), index), format);
+            assert_eq!(
+                chosen_format(Path::new("receipt.JPEG"), index),
+                ImageFormat::Jpg
+            );
+            assert_eq!(
+                chosen_format(Path::new("receipt.png"), index),
+                ImageFormat::Png
+            );
+        }
     }
 
     #[test]
