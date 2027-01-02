@@ -637,6 +637,12 @@ impl Host {
         self.hwnd
     }
 
+    /// Whether the host currently uses the dark frame/material, for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn dark(&self) -> bool {
+        self.dark
+    }
+
     /// Its swap chain, until [`Host::release_target`].
     pub fn target_mut(&mut self) -> Option<&mut Target> {
         self.target.as_mut()

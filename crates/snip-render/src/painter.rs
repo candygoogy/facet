@@ -188,9 +188,7 @@ struct DashBrushes {
 }
 
 thread_local! {
-    /// The formats and layouts [`measure_width`] measures with, on this thread.
-    static MEASURING: RefCell<Option<SharedFormats>> =
-        const { RefCell::new(None) };
+    static MEASURING: RefCell<Option<SharedFormats>> = const { RefCell::new(None) };
 }
 
 /// The width in pixels of `s` on one line in `style`, as [`Painter::text_width`] measures
@@ -204,7 +202,9 @@ pub(crate) fn measure_width(s: &str, style: &TextStyle) -> Option<f32> {
     })
 }
 
-fn with_measuring<T>(f: impl FnOnce(&mut SharedFormats) -> Result<T, WinError>) -> Option<T> {
+pub(crate) fn with_measuring<T>(
+    f: impl FnOnce(&mut SharedFormats) -> Result<T, WinError>,
+) -> Option<T> {
     MEASURING.with_borrow_mut(|cache| {
         if cache.is_none() {
             // SAFETY: factory creation with no options; nothing is borrowed.
@@ -2565,7 +2565,7 @@ impl<'a> Painter<'a> {
         self.target.res.preview.border = layer;
     }
 
-    fn clip_round_rect_on(
+    pub(crate) fn clip_round_rect_on(
         &mut self,
         r: RectF,
         radius: f32,

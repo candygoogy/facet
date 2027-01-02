@@ -91,7 +91,7 @@ pub fn start_flatten_image(
             Some(image),
             doc.into_snapshot(),
             origin,
-            bounds,
+            out,
             BANDS,
         )?;
         return Ok(Flattening {
@@ -101,7 +101,7 @@ pub fn start_flatten_image(
             out: out.clone(),
         });
     } else {
-        let target = paint_into(r, base.size, Some(image), doc.borrow(), origin, bounds)?;
+        let target = paint_into(r, base.size, Some(image), doc.borrow(), origin, out)?;
         (None, Some(target.start_read_back(keep)?))
     };
     Ok(Flattening {
@@ -236,7 +236,7 @@ pub fn start_flatten_parts(
     let (ready, reading) = if size.w == 0 || size.h == 0 {
         (Some(Bitmap::new(size)), None)
     } else {
-        let target = paint_parts_into(r, parts, doc, bounds)?;
+        let target = paint_parts_into(r, parts, doc, out)?;
         (None, Some(target.start_read_back(keep)?))
     };
     Ok(Flattening {
@@ -271,10 +271,11 @@ fn paint_parts_into(
     r: &Renderer,
     parts: &[(&Image, Point)],
     doc: &Document,
-    bounds: Rect,
+    out: &Region,
 ) -> Result<Target, WinError> {
+    let bounds = out.bounds();
     if let &[(image, origin)] = parts {
-        return paint_into(r, image.size(), Some(image), doc, origin, bounds);
+        return paint_into(r, image.size(), Some(image), doc, origin, out);
     }
     let has_blur = doc.objects().any(|(_, o)| matches!(o, Object::Blur(_)));
     let size = bounds.size();
@@ -301,7 +302,7 @@ fn paint_parts_into(
             },
         );
     }
-    if !has_blur {
+    if !has_blur && doc.spotlight().is_none_or(|s| s.blur == 0) {
         let view = ViewTransform {
             scale: 1.0,
             offset: PointF {
@@ -319,7 +320,7 @@ fn paint_parts_into(
         x: bounds.left,
         y: bounds.top,
     };
-    paint_into(r, size, Some(&picture), doc, origin, bounds)
+    paint_into(r, size, Some(&picture), doc, origin, out)
 }
 
 /// Copy the source while the graphics card finishes its painting. Read
@@ -383,13 +384,13 @@ fn flatten_with(
             && let [area] = areas.as_slice()
             && !area.is_empty()
         {
-            let target = paint_into(r, base.size, Some(image), doc, origin, bounds)?;
+            let target = paint_into(r, base.size, Some(image), doc, origin, out)?;
             match read_marked(&target, base, bounds, *area) {
                 Some(flat) => flat,
                 None => target.read_back()?,
             }
         } else {
-            paint(r, base.size, image, doc, origin, bounds)?
+            paint(r, base.size, image, doc, origin, out)?
         }
     };
     cut_to(out, &mut flat);
@@ -459,12 +460,12 @@ fn paint(
     image: Option<&Image>,
     doc: &Document,
     origin: Point,
-    bounds: Rect,
+    out: &Region,
 ) -> Result<Bitmap, WinError> {
-    if needs_tiles(bounds.size()) {
-        return paint_in_bands(r, base, image, doc, origin, bounds, BANDS);
+    if needs_tiles(out.bounds().size()) {
+        return paint_in_bands(r, base, image, doc, origin, out, BANDS);
     }
-    let target = paint_into(r, base, image, doc, origin, bounds)?;
+    let target = paint_into(r, base, image, doc, origin, out)?;
     target.read_back()
 }
 
@@ -475,10 +476,10 @@ fn paint_in_bands(
     image: Option<&Image>,
     doc: &Document,
     origin: Point,
-    bounds: Rect,
+    out: &Region,
     bands: (u32, u32),
 ) -> Result<Bitmap, WinError> {
-    let mut work = Bands::start(r, base, image, doc, origin, bounds, bands)?;
+    let mut work = Bands::start(r, base, image, doc, origin, out, bands)?;
     loop {
         if let Some(b) = work.step(true)? {
             return Ok(b);
@@ -512,7 +513,7 @@ struct Bands<D> {
     doc: D,
     base: Size,
     origin: Point,
-    bounds: Rect,
+    out: Region,
     /// Every band, in drawing coordinates, in the order they are painted.
     parts: Vec<Rect>,
     /// The next band to paint.
@@ -861,6 +862,7 @@ fn start_strip(
         ),
         None => (image, Point::default()),
     };
+    let out = Region::Rect(bounds);
     paint_region(
         target,
         source.size(),
@@ -869,9 +871,9 @@ fn start_strip(
         at,
         part,
         if needs_tiles(bounds.size()) {
-            Extent::Band(bounds)
+            Extent::Band(&out)
         } else {
-            Extent::Whole
+            Extent::Whole(&out)
         },
     )
     .ok()?;
@@ -888,9 +890,10 @@ impl<D: std::borrow::Borrow<Document>> Bands<D> {
         image: Option<&Image>,
         doc: D,
         origin: Point,
-        bounds: Rect,
+        out: &Region,
         bands: (u32, u32),
     ) -> Result<Self, WinError> {
+        let bounds = out.bounds();
         let size = bounds.size();
         let parts = band_parts(bounds, bands);
         let marks = image
@@ -916,7 +919,7 @@ impl<D: std::borrow::Borrow<Document>> Bands<D> {
             doc,
             base,
             origin,
-            bounds,
+            out: out.clone(),
             parts,
             next: 0,
             flying: VecDeque::new(),
@@ -953,7 +956,7 @@ impl<D: std::borrow::Borrow<Document>> Bands<D> {
             self.doc.borrow(),
             self.origin,
             part,
-            Extent::Band(self.bounds),
+            Extent::Band(&self.out),
         )?;
         let keep = self.spare.pop();
         let rb = if let Some((_, marked)) = &mut self.marks
@@ -996,7 +999,7 @@ impl<D: std::borrow::Borrow<Document>> Bands<D> {
                 }
             }
             if self.done == self.parts.len() {
-                let size = self.bounds.size();
+                let size = self.out.bounds().size();
                 let bgra = self.flat.take().unwrap_or_default();
                 return Ok(Some(Bitmap { size, bgra }));
             }
@@ -1082,7 +1085,7 @@ impl<D: std::borrow::Borrow<Document>> Bands<D> {
                 0,
             ));
         };
-        let bounds = self.bounds;
+        let bounds = self.out.bounds();
         let stride = bounds.width() as usize * 4;
         let job = copy_off_thread(
             move |stop: &std::sync::atomic::AtomicBool| {
@@ -1145,10 +1148,19 @@ fn paint_into(
     image: Option<&Image>,
     doc: &Document,
     origin: Point,
-    bounds: Rect,
+    out: &Region,
 ) -> Result<Target, WinError> {
+    let bounds = out.bounds();
     let mut target = r.offscreen(bounds.size())?;
-    paint_region(&mut target, base, image, doc, origin, bounds, Extent::Whole)?;
+    paint_region(
+        &mut target,
+        base,
+        image,
+        doc,
+        origin,
+        bounds,
+        Extent::Whole(out),
+    )?;
     Ok(target)
 }
 
@@ -1178,9 +1190,9 @@ pub fn sample_picture(
     target.read_back().ok()
 }
 
-enum Extent {
-    Whole,
-    Band(Rect),
+enum Extent<'a> {
+    Whole(&'a Region),
+    Band(&'a Region),
     Sample(Rect),
 }
 
@@ -1191,16 +1203,16 @@ fn paint_region(
     doc: &Document,
     origin: Point,
     bounds: Rect,
-    extent: Extent,
+    extent: Extent<'_>,
 ) -> Result<(), WinError> {
     let mut p = target.begin()?;
-    let crop = match extent {
-        Extent::Whole => bounds,
-        Extent::Band(whole) => {
-            p.set_band_of(whole);
-            whole
+    let (crop, region) = match extent {
+        Extent::Whole(out) => (bounds, Some(out)),
+        Extent::Band(out) => {
+            p.set_band_of(out.bounds());
+            (out.bounds(), Some(out))
         }
-        Extent::Sample(crop) => crop,
+        Extent::Sample(crop) => (crop, None),
     };
     p.clear([0, 0, 0, 0]);
     if let Some(image) = image {
@@ -1224,7 +1236,7 @@ fn paint_region(
             } else {
                 crop
             };
-            let mut layer = crate::SpotlightLayer::default();
+            let mut layer = crate::SpotlightLayer::for_output(region, origin, spot.blur);
             layer.prepare(&mut p, image, doc, crop, bounds, spot.dim, spot.blur, None);
             let holes: Vec<_> = spot
                 .lights
@@ -1265,7 +1277,7 @@ fn paint_region(
         },
     };
     let backing = image.map(|image| Backing { image, origin });
-    let mut list = crate::paint_list(doc, None, None);
+    let mut list = crate::paint_list(doc, None, None).selection(region);
     if crop.left > origin.x
         || crop.top > origin.y
         || crop.right < origin.x.saturating_add(base.w as i32)
@@ -1303,7 +1315,7 @@ pub fn paint_capture(
     // With a drawing, the flattening's own painting (blurs read what is under them), then
     // one copy of it; without, each part is copied straight in.
     let flat = match doc.filter(|d| d.picture_change() == PictureChange::Paint) {
-        Some(doc) => Some(paint_parts_into(r, parts, doc, bounds)?),
+        Some(doc) => Some(paint_parts_into(r, parts, doc, out)?),
         None => None,
     };
     let flat_image = flat.as_ref().map(Target::as_image);

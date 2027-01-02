@@ -6,18 +6,18 @@ use crate::common::{paint_offscreen, rect};
 use snip_geometry::{Bitmap, Size};
 use snip_render::{
     Backend, ColorFormat, Painter, Renderer, Surface, ToastColour, ToastKind, ToastLayout,
-    ToastMessage, ToastSays, ToastView, assert_picture, paint_toast, toast_layout,
+    ToastMessage, ToastSays, ToastText, ToastView, assert_picture, paint_toast, toast_layout,
     toast_message_width, toast_rect, toast_text_width,
 };
 
 #[test]
 fn toast_sits_top_centre_of_the_work_area() {
     // 100 %: 40 DIPs of padding and icon, the text, 16 more; 16 DIPs down, 40 high.
-    let r = toast_rect(rect(0, 0, 1920, 1032), 100, 191.4);
+    let r = toast_rect(rect(0, 0, 1920, 1032), 100, ToastText::line(191.4));
     assert_eq!(r, rect(836, 16, 1084, 56));
     // A second monitor left of the primary one, at 150 %, its taskbar at the top: the
     // toast goes under the work area's top, centred on that monitor.
-    let r = toast_rect(rect(-2560, 72, 0, 1440), 150, 288.0);
+    let r = toast_rect(rect(-2560, 72, 0, 1440), 150, ToastText::line(288.0));
     assert_eq!(r, rect(-1466, 96, -1094, 156));
 }
 
@@ -26,7 +26,7 @@ const MARGIN: i32 = 16;
 
 /// A 100% toast with room around all four corners.
 fn layout_for(width: f32) -> ToastLayout {
-    let placed = toast_rect(rect(0, 0, 600, 400), 100, width);
+    let placed = toast_rect(rect(0, 0, 600, 400), 100, ToastText::line(width));
     let toast = rect(
         MARGIN,
         MARGIN,

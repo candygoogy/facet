@@ -24,7 +24,7 @@ use snip_geometry::design::motion as table;
 use snip_geometry::video::{even_size, recording_zone};
 use snip_geometry::{Rect, RectF, Size, dip_to_px};
 
-use super::capture_bar::{CANCEL_RECORDING, PAUSE_GLYPH, START_LABEL, STRIP_GAP_DIP, control};
+use super::capture_bar::{PAUSE_GLYPH, START_LABEL, STRIP_GAP_DIP, control};
 use super::chip::paint_accent_button;
 use super::layout::{BUTTON_DIP, group, place_toolbar, row};
 use super::paint::{
@@ -429,8 +429,6 @@ pub fn start_bar_with_slot(
     state: &StartBarState,
     slot_px: i32,
 ) -> Bar {
-    let mut close = control(ControlId::Close, ControlState::Normal);
-    close.tooltip = CANCEL_RECORDING;
     recording_row(
         (
             control(ControlId::RecZoneSize(state.size), ControlState::Disabled),
@@ -444,7 +442,10 @@ pub fn start_bar_with_slot(
                 control(ControlId::RecPause, ControlState::Disabled),
                 BUTTON_DIP,
             ),
-            (close, BUTTON_DIP),
+            (
+                control(ControlId::RecCancel, ControlState::Normal),
+                BUTTON_DIP,
+            ),
             (
                 control(ControlId::RecStart, ControlState::Normal),
                 LABELLED_DIP,

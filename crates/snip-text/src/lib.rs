@@ -18,8 +18,9 @@ pub use qr_kind::{
     qr_label, qr_target,
 };
 pub use redact::{
-    ALL_REDACTIONS_REMOVED, NO_TEXT, NO_TEXT_OR_QR, NOTHING_TO_REDACT, REDACT_WARNING,
-    SELECTION_REDACTED, SELECTION_UNREDACTED, quick_redact_summary,
+    ALL_REDACTIONS_REMOVED, NO_TEXT, NO_TEXT_OR_QR, NOTHING_TO_REDACT, NOTHING_TO_REMOVE,
+    REDACT_WARNING, SELECTION_REDACTED, SELECTION_UNREDACTED, is_quick_redact_summary,
+    quick_redact_summary,
 };
 pub use select::{WordIndex, in_range, line_rects, select_all, select_range, text_of, word_at};
 pub use sensitive::{Found, Sensitive, find_sensitive};

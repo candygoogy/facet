@@ -191,3 +191,21 @@ fn the_pinned_ring_is_a_crisp_accent_border_with_round_outer_corners() {
         );
     }
 }
+
+#[test]
+fn close_button_active_states_follow_contrast_theme() {
+    let palette = crate::contrast::NIGHT_SKY;
+    let hc = crate::controls::paint::contrast_theme(palette);
+    for pressed in [false, true] {
+        assert_eq!(
+            close_active_colors(&hc, pressed),
+            (palette.highlight, palette.highlight_text)
+        );
+    }
+    let ordinary = crate::controls::paint::theme(true);
+    assert_eq!(close_active_colors(ordinary, false), (CLOSE_HOT, [0xff; 4]));
+    assert_eq!(
+        close_active_colors(ordinary, true),
+        (CLOSE_PRESSED, [0xb3; 4])
+    );
+}

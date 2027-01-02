@@ -20,6 +20,8 @@ pub type Aperture = (RectF, f32);
 /// Shared by the editor's canvas, its glass and the native output painter.
 #[derive(Default)]
 pub struct SpotlightLayer {
+    path: Option<snip_geometry::ClosedPath>,
+    origin: Point,
     input: Option<ID2D1Bitmap1>,
     crop: Rect,
     radius: f32,
@@ -108,6 +110,22 @@ fn set_dim(matrix: &ID2D1Effect, dim: f32) -> windows::core::Result<()> {
 }
 
 impl SpotlightLayer {
+    pub(crate) fn for_output(
+        region: Option<&snip_geometry::Region>,
+        origin: Point,
+        blur: u8,
+    ) -> Self {
+        let path = match region {
+            Some(snip_geometry::Region::Path(path)) if blur > 0 => Some(path.clone()),
+            _ => None,
+        };
+        Self {
+            path,
+            origin,
+            ..Self::default()
+        }
+    }
+
     /// Prepare before pushing a frame's corner mask. An output band needs
     /// only its own tiles plus a blur margin inside the visible crop.
     #[allow(
@@ -386,7 +404,11 @@ impl SpotlightLayer {
             }
             let raw = bitmap(p, source)?;
             if !p.offscreen(&raw, origin, |p| {
-                p.bitmap(image, source, source.into());
+                let backing = crate::Backing {
+                    image,
+                    origin: self.origin,
+                };
+                crate::draw::paint_backing(p, &backing, source, self.path.as_ref());
                 // Before the filter, replace every protected pixel, including
                 // the feather. The real privacy edits draw in order later.
                 for mask in masks {
@@ -547,7 +569,7 @@ impl SpotlightLayer {
             p.clip(map(cell), |p| {
                 let plain = self.tiles.first().is_none_or(|t| t.original.is_none());
                 if plain && self.needs_original(alpha) {
-                    p.bitmap(image, part, shown);
+                    p.bitmap(image, part.translate(-self.origin.x, -self.origin.y), shown);
                     if alpha <= 0. {
                         return;
                     }

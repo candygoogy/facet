@@ -1353,6 +1353,12 @@ pub struct PinChrome {
     /// How many pictures of its parts were painted.
     #[cfg(any(test, feature = "test-support"))]
     arts: Cell<usize>,
+    #[cfg(any(test, feature = "test-support"))]
+    presents: std::rc::Rc<crate::renderer::CommitTracker>,
+    #[cfg(any(test, feature = "test-support"))]
+    shows: Cell<usize>,
+    #[cfg(any(test, feature = "test-support"))]
+    button_at: Cell<Option<(f32, f32)>>,
     /// The pin's size, the margin and the scale the chrome is laid out for, and whether its
     /// badge and button are the small ones ([`pin_small`]).
     pin: Cell<Size>,
@@ -1362,8 +1368,8 @@ pub struct PinChrome {
     window: Cell<Option<Rect>>,
     scale: Cell<u32>,
     small: Cell<bool>,
-    /// The scale, look, contrast theme and button size the button was painted for.
-    painted: Cell<Option<(u32, ChromeLook, u32, bool)>>,
+    /// The label and button share a scale, theme and contrast generation. Only the button changes size.
+    painted: Cell<((u32, bool, u32), bool)>,
     look: Cell<ChromeLook>,
     /// The whole chrome while a capture's overlay comes over the pin ([`PinChrome::cover`]):
     /// made the first time, so a chrome never covered keeps no effect on its root.
@@ -1388,6 +1394,7 @@ impl Renderer {
         let device = layer.device.clone();
         let hwnd = HWND(hwnd as *mut c_void);
         let b = build(&device, hwnd).map_err(win("render: pin chrome setup"))?;
+        let key = (scale_percent, look.dark, crate::contrast::generation());
         let chrome = PinChrome {
             rest_fade: Fade::new(&device, b.rest_root)?,
             up_fade: Fade::new(&device, b.up_root)?,
@@ -1433,12 +1440,18 @@ impl Renderer {
             hint_metrics: Cell::new((0.0, 0)),
             #[cfg(any(test, feature = "test-support"))]
             arts: Cell::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            presents: std::rc::Rc::new(crate::renderer::CommitTracker::new()),
+            #[cfg(any(test, feature = "test-support"))]
+            shows: Cell::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            button_at: Cell::new(None),
             pin: Cell::new(Size::default()),
             margin: Cell::new(pin_chrome_margin(scale_percent)),
             window: Cell::new(None),
             scale: Cell::new(scale_percent),
             small: Cell::new(false),
-            painted: Cell::new(None),
+            painted: Cell::new((key, false)),
             look: Cell::new(look),
             cover: RefCell::new(None),
             targets: b.targets.clone(),
@@ -1447,12 +1460,6 @@ impl Renderer {
         unsafe { chrome.depth.SetEffect(&chrome.badge.effect) }
             .map_err(win("render: pin badge depth"))?;
         chrome.paint_button(self)?;
-        chrome.painted.set(Some((
-            scale_percent,
-            look,
-            crate::contrast::generation(),
-            chrome.small.get(),
-        )));
         chrome.paint_shadows(self)?;
         chrome.paint_rings(self)?;
         // At rest until a pin comes ([`PinChrome::pinned`]).
@@ -1516,6 +1523,22 @@ impl PinChrome {
         self.arts.get()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn work_for_tests(&self) -> (usize, usize) {
+        (self.presents.commits.borrow().len(), self.shows.get())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn button_state_for_tests(&self) -> (bool, f32, Option<(f32, f32)>) {
+        let small = self.painted.get().1;
+        (small, self.button.target.get(), self.button_at.get())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ring_painted_key(&self) -> Option<([u8; 4], [u8; 4], bool)> {
+        self.ring_painted.get().map(|k| k.1)
+    }
+
     /// Where the pin is in the chrome's window, as last laid out.
     fn around(&self) -> Around {
         match self.window.get() {
@@ -1555,6 +1578,9 @@ impl PinChrome {
     ) -> Result<(), WinError> {
         self.window.set(window);
         self.fresh.set(true);
+        // A reused window's last pin may have closed under the pointer.
+        self.hovered.set(false);
+        self.button.set_now(0.0)?;
         self.lay_out(Some(renderer), pin, scale_percent, look, false)
     }
 
@@ -1581,27 +1607,21 @@ impl PinChrome {
             if self.ring_painted.get() != Some((scale_percent, look.ring_key())) {
                 self.paint_rings(r)?;
             }
-        }
-        let key = (scale_percent, look, crate::contrast::generation(), small);
-        if hover
-            && self.painted.get() != Some(key)
-            && let Some(r) = renderer
-        {
-            self.paint_button(r)?;
-            let text = self.label_text.borrow().clone();
-            if !text.is_empty() {
-                self.paint_label(r, &text)?;
+            let key = (scale_percent, look.dark, crate::contrast::generation());
+            if hover && self.painted.get() != (key, small) {
+                self.paint_button(r)?;
+                let text = self.label_text.borrow();
+                if !text.is_empty() && self.painted.get().0 != key {
+                    self.paint_label(r, &text)?;
+                }
+                self.painted.set((key, small));
             }
-            self.painted.set(Some(key));
         }
         self.place()?;
-        if fresh {
-            self.morph(small, small)
-        } else if small != was {
-            self.morph(was, small)
-        } else {
-            Ok(())
+        if fresh || small != was {
+            self.morph(if fresh { small } else { was }, small)?;
         }
+        Ok(())
     }
 
     /// The badge and the button change size at the small-pin threshold (`was` to `small`):
@@ -1664,29 +1684,33 @@ impl PinChrome {
     /// button's hover and press looks fade out with it, as they are (they lie under its
     /// fade), and start dark when it comes back from nothing.
     pub fn show(&self, lit: bool, button: bool) -> Result<(), WinError> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.shows.set(self.shows.get() + 1);
         let look = self.look.get();
-        let fade = |f: &Fade, on: bool| {
-            let (ms, ease) = HOVER_FADE;
-            f.to(
-                &self.device,
-                if on { 1.0 } else { 0.0 },
-                ms,
-                ease,
-                look.animate,
-            )
-        };
-        fade(&self.glow_fade, lit && !look.high_contrast)?;
+        let lit = lit && !look.high_contrast;
+        let (ms, ease) = HOVER_FADE;
+        self.glow_fade
+            .to(&self.device, f32::from(lit), ms, ease, look.animate)?;
         if self.hovered.replace(button) != button {
             self.lift_shadow()?;
         }
-        let room = pin_close_button(self.pin.get(), self.scale.get(), self.small.get()).is_some();
-        let shown = button && room;
+        let button = pin_close_button(self.pin.get(), self.scale.get(), self.small.get());
+        self.show_button(button.is_some())
+    }
+
+    fn show_button(&self, room: bool) -> Result<(), WinError> {
+        let shown = self.hovered.get() && room;
+        let target = f32::from(shown);
+        if self.button.target.get() == target {
+            return Ok(());
+        }
         if shown && self.button.now() < 1e-3 {
-            // Unseen under the button's fade, which is at nothing.
             self.hot.set_now(0.0)?;
             self.pressed.set_now(0.0)?;
         }
-        fade(&self.button, shown)
+        let (ms, ease) = HOVER_FADE;
+        self.button
+            .to(&self.device, target, ms, ease, self.look.get().animate)
     }
 
     /// The pin is picked up (`up`: a drag has begun) or put down: the deeper shadow fades in
@@ -1732,7 +1756,6 @@ impl PinChrome {
         }
         self.glow_fade.set_now(0.0)?;
         self.up_fade.set_now(0.0)?;
-        self.hovered.set(false);
         self.lifted.set(false);
         self.hint.set_now(0.0)?;
         let scale_to = |curve: Option<&CubicCurve>| -> Result<(), WinError> {
@@ -2022,7 +2045,8 @@ impl PinChrome {
         let origin = self.around().origin;
         let (ox, oy) = (origin.x as f32, origin.y as f32);
         let small = self.small.get();
-        let button = pin_close_button(pin, scale, small).unwrap_or_default();
+        let button = pin_close_button(pin, scale, small);
+        self.show_button(button.is_some())?;
         // The badge scales about its circle's centre as it lands.
         let half = badge_centre_in_art(small, scale);
         let shift = self.badge_shift.get();
@@ -2085,14 +2109,15 @@ impl PinChrome {
                     Ok(())
                 })?;
             }
-            // Each look has room for the rest look's shadow round it ([`PinChrome::paint_button`]).
-            let pad = LABEL_SHADOW_PX as f32;
-            for v in &self.looks {
-                move_to(
-                    v,
-                    ox + button.left as f32 - pad,
-                    oy + button.top as f32 - pad,
-                )?;
+            if let Some(button) = button {
+                // Each look has room for the rest look's shadow round it ([`PinChrome::paint_button`]).
+                let pad = LABEL_SHADOW_PX as f32;
+                let pos = (ox + button.left as f32 - pad, oy + button.top as f32 - pad);
+                #[cfg(any(test, feature = "test-support"))]
+                self.button_at.set(Some(pos));
+                for v in &self.looks {
+                    move_to(v, pos.0, pos.1)?;
+                }
             }
             Ok(())
         };
@@ -2121,7 +2146,7 @@ impl PinChrome {
     ) -> Result<IDCompositionSurface, WinError> {
         let size = crate::renderer::at_least_one(size);
         let surface = self.new_surface(visual, size)?;
-        self.paint_into(renderer, &surface, size, true, paint)?;
+        self.paint_into(renderer, &surface, size, paint)?;
         Ok(surface)
     }
 
@@ -2154,7 +2179,6 @@ impl PinChrome {
         renderer: &Renderer,
         surface: &IDCompositionSurface,
         size: Size,
-        commit: bool,
         paint: impl FnOnce(&mut Painter<'_>),
     ) -> Result<(), WinError> {
         #[cfg(any(test, feature = "test-support"))]
@@ -2172,18 +2196,15 @@ impl PinChrome {
                 origin: None,
                 trim: None,
                 #[cfg(any(test, feature = "test-support"))]
-                commit_tracker: None,
+                commit_tracker: Some(self.presents.clone()),
                 _targets: self.targets.clone(),
             },
         )?;
         let mut p = target.begin()?;
         p.clear([0, 0, 0, 0]);
         paint(&mut p);
-        p.finish()?;
-        if commit {
-            target.present()?;
-        }
-        Ok(())
+        // Place every surface before the pin commits the whole frame.
+        p.finish()
     }
 
     /// `nine`'s picture, `art`'s, painted by `paint` into a new surface its eight parts
@@ -2214,7 +2235,7 @@ impl PinChrome {
                 }
             }
         }
-        self.paint_into(renderer, &surface, size, true, paint)?;
+        self.paint_into(renderer, &surface, size, paint)?;
         nine.art.set(Some(art));
         Ok(())
     }
@@ -2367,14 +2388,13 @@ impl PinChrome {
             paint_label_panel(p, r, dark, scale);
             glyph(p, cancel, r, &style, theme.icon);
         })?;
-        self.paint_surface(renderer, &self.looks[1], size, |p| {
-            p.fill_round_rect(r, radius, CLOSE_HOT);
-            glyph(p, cancel, r, &style, [0xff, 0xff, 0xff, 0xff]);
-        })?;
-        self.paint_surface(renderer, &self.looks[2], size, |p| {
-            p.fill_round_rect(r, radius, CLOSE_PRESSED);
-            glyph(p, cancel, r, &style, [0xb3, 0xb3, 0xb3, 0xb3]);
-        })?;
+        for (visual, pressed) in [(&self.looks[1], false), (&self.looks[2], true)] {
+            let (fill, ink) = close_active_colors(theme, pressed);
+            self.paint_surface(renderer, visual, size, |p| {
+                p.fill_round_rect(r, radius, fill);
+                glyph(p, cancel, r, &style, ink);
+            })?;
+        }
         Ok(())
     }
 
@@ -2389,19 +2409,24 @@ impl PinChrome {
             h: (r.bottom + shadow).ceil() as u32,
         };
         let paint = |p: &mut Painter<'_>| paint_passing_label(p, text, r, dark, scale);
-        let reuse = self.label_size.get() == size;
-        let surface = self.label_surface.borrow().clone();
-        // Not committed here: the label's text, place and fade show in the caller's commit,
-        // with the zoom that changed them ([`PinChrome::label`]).
-        if let Some(surface) = surface.filter(|_| reuse) {
-            return self.paint_into(renderer, &surface, size, false, paint);
+        if self.label_size.get() == size
+            && let Some(surface) = self.label_surface.borrow().as_ref()
+        {
+            return self.paint_into(renderer, surface, size, paint);
         }
-        self.label_size.set(size);
         self.label_surface.replace(None);
-        let surface = self.new_surface(&self.label.visual, size)?;
-        self.paint_into(renderer, &surface, size, false, paint)?;
+        let surface = self.paint_surface(renderer, &self.label.visual, size, paint)?;
+        self.label_size.set(size);
         self.label_surface.replace(Some(surface));
         Ok(())
+    }
+}
+
+fn close_active_colors(theme: &crate::controls::paint::Theme, pressed: bool) -> ([u8; 4], [u8; 4]) {
+    match theme.contrast {
+        Some(c) => (c.highlight, c.highlight_text),
+        None if pressed => (CLOSE_PRESSED, [0xb3, 0xb3, 0xb3, 0xb3]),
+        None => (CLOSE_HOT, [0xff, 0xff, 0xff, 0xff]),
     }
 }
 

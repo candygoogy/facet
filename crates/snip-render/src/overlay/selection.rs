@@ -1014,7 +1014,8 @@ pub fn selection_snap_template(
     let cy_frac = cy_f - cy_f.floor();
 
     let b_pad = (thick / 2.0).ceil() as i32 + 3;
-    let b_side = 2 * b_pad + max_arm.ceil() as i32 + 2;
+    // Joined arms reach half a stroke past the midpoint at sides up to 2 * (arm + thick).
+    let b_side = 2 * b_pad + (max_arm + 1.5 * thick).ceil() as i32 + 2;
     let h_y = max_strip_len + 2;
     let b_y = h_y + h_h + 2;
     let b_cell = Rect {

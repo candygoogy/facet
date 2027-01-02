@@ -16,7 +16,7 @@ use snip_draw::{
     BlurLook, Color, Document, Object, ObjectId, Shape, ShapeKind, TextBox, TextFeedback,
     arrow_head, blur_reach, rotation_handle,
 };
-use snip_geometry::{Point, PointF, Rect, RectF};
+use snip_geometry::{ClosedPath, Point, PointF, Rect, RectF, Region};
 use windows::Win32::Graphics::Direct2D::ID2D1Image;
 use windows::core::Interface;
 
@@ -111,6 +111,7 @@ impl ViewTransform {
 /// the object order vector for each dirty rectangle.
 pub struct PaintList<'a> {
     crop: Option<Rect>,
+    path: Option<&'a ClosedPath>,
     objects: Vec<Drawn<'a>>,
     editing: Option<(&'a TextBox, usize)>,
 }
@@ -127,12 +128,20 @@ pub fn paint_list<'a>(
     };
     PaintList {
         crop: doc.crop(),
+        path: None,
         objects: in_order(doc, in_progress, hidden),
         editing,
     }
 }
 
-impl PaintList<'_> {
+impl<'a> PaintList<'a> {
+    pub(crate) fn selection(mut self, region: Option<&'a Region>) -> Self {
+        if let Some(Region::Path(path)) = region {
+            self.path = Some(path);
+        }
+        self
+    }
+
     /// An output band or a dirty rectangle is never the sampling boundary.
     pub(crate) fn within(mut self, crop: Rect) -> Self {
         self.crop = Some(
@@ -147,6 +156,7 @@ impl PaintList<'_> {
     pub fn uncropped(&self) -> Self {
         PaintList {
             crop: None,
+            path: None,
             objects: self.objects.clone(),
             editing: self.editing,
         }
@@ -424,6 +434,7 @@ fn prepare_filters(
             && clip.intersect(&s.input) == Some(s.input));
     // With exclusions, build the input from the visible source first.
     if results.iter().any(|r| r.bitmap.is_none())
+        && list.path.is_none()
         && (list.crop.is_none() || full_selection)
         && list.boxes().next().is_none()
     {
@@ -556,7 +567,7 @@ fn moved_blurs(
             continue;
         };
         with_under(p, area, |p, image, at| {
-            paint_backing(p, b, area);
+            paint_backing(p, b, area, None);
             for &d in under {
                 if !matches!(d.object, Object::Blur(_))
                     && touches(bounds_of(p, d), RectF::from(area))
@@ -590,13 +601,39 @@ fn placed(b: &Backing<'_>) -> Rect {
 }
 
 /// Paints the part of the picture in `area`.
-fn paint_backing(p: &mut Painter<'_>, b: &Backing<'_>, area: Rect) {
-    if let Some(part) = placed(b).intersect(&area) {
+pub(crate) fn paint_backing(
+    p: &mut Painter<'_>,
+    b: &Backing<'_>,
+    area: Rect,
+    path: Option<&ClosedPath>,
+) {
+    let Some(part) = placed(b).intersect(&area) else {
+        return;
+    };
+    let mut copy = |part: Rect| {
         p.bitmap(
             b.image,
             part.translate(-b.origin.x, -b.origin.y),
             RectF::from(part),
         );
+    };
+    if let Some(path) = path {
+        // Use the very same pixel centres as the final CPU cut, even on a diagonal.
+        let bounds = path.bounds();
+        path.for_each_span(|row, from, to| {
+            let top = bounds.top + row as i32;
+            let run = Rect {
+                left: bounds.left + from as i32,
+                right: bounds.left + to as i32,
+                top,
+                bottom: top + 1,
+            };
+            if let Some(inside) = run.intersect(&part) {
+                copy(inside);
+            }
+        });
+    } else {
+        copy(part);
     }
 }
 
@@ -653,6 +690,9 @@ fn blur_results(
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let origin = backing.map(|b| (b.origin.x, b.origin.y));
     origin.hash(&mut h);
+    if let Some(path) = list.path {
+        path.points().hash(&mut h);
+    }
     let boxes = list.boxes().next().is_some();
     // Never share the unrestricted block-means path with a masked input.
     let masked = boxes || list.crop.is_some();
@@ -855,7 +895,7 @@ fn under_pass_of(
         if let Some(b) = backing
             && let Some(visible) = list.crop.map_or(Some(area), |crop| crop.intersect(&area))
         {
-            paint_backing(p, b, visible);
+            paint_backing(p, b, visible, list.path);
             for mask in list.boxes().filter_map(|r| r.intersect(&visible)) {
                 p.fill_rect(mask.into(), [0, 0, 0, 255]);
             }

@@ -219,6 +219,15 @@ pub enum ToastKind {
 }
 
 impl ToastKind {
+    /// Leave time to read both the count and the reminder before sharing.
+    pub fn hold_for(self, text: &str) -> Duration {
+        if snip_text::is_quick_redact_summary(text) {
+            Duration::from_secs(5)
+        } else {
+            self.hold()
+        }
+    }
+
     /// How long a toast of this kind holds, fully shown, between its entrance and its
     /// leave: the "copied" toast's 1.5 s for what was done; Snipping Tool's card's 3 s
     /// (3.19 s measured) for the rest.
@@ -238,7 +247,7 @@ impl ToastKind {
 pub struct ToastMessage<'a> {
     /// What it is.
     pub kind: ToastKind,
-    /// One line, sentence case, no final full stop.
+    /// Single sentences omit the final full stop.
     pub text: &'a str,
 }
 
@@ -363,6 +372,19 @@ impl ToastText {
             ..self
         }
     }
+
+    /// The window can shrink or move monitors while the toast is visible.
+    pub fn fit(self, text: &str, area: Rect, scale: u32) -> Self {
+        let width = (area.width() as i32 - toast_size(Self::line(0.0), scale).0).max(1) as f32;
+        if self.width <= width {
+            return self;
+        }
+        let lines = crate::painter::with_measuring(|cache| {
+            cache.wrapped_lines(text, &text_style(scale), width, MAX_LINES, false)
+        })
+        .unwrap_or(MAX_LINES);
+        Self { width, lines }
+    }
 }
 
 /// Measures `text` for a toast at `scale_percent` with `renderer`'s fonts: one line up to
@@ -402,11 +424,11 @@ fn toast_size(text: ToastText, scale_percent: u32) -> (i32, i32) {
     )
 }
 
-/// Where the toast goes: centred at the top of `work_area`, 16 DIPs down, 40 DIPs high,
-/// as wide as its padding, icon and `text_width` (pixels, from [`toast_text_width`]), in
+/// Where the toast goes: centred at the top of `work_area`, 16 DIPs down, 40 DIPs high
+/// for one line (20 DIPs more per extra line), as wide as its padding, icon and `text`, in
 /// physical pixels at `scale_percent`.
-pub fn toast_rect(work_area: Rect, scale_percent: u32, text_width: f32) -> Rect {
-    let (width, height) = toast_size(ToastText::line(text_width), scale_percent);
+pub fn toast_rect(work_area: Rect, scale_percent: u32, text: ToastText) -> Rect {
+    let (width, height) = toast_size(text, scale_percent);
     let left = work_area.left + (work_area.right - work_area.left - width) / 2;
     let top = work_area.top + dip_to_px(TOP_DIP, scale_percent);
     Rect {
@@ -656,7 +678,8 @@ pub fn bar_toast<'a>(
     dismissed: Option<Duration>,
     animations: bool,
 ) -> Option<BarToast<'a>> {
-    let (opacity, to_go) = toast_motion(since, message.kind.hold(), dismissed, animations)?;
+    let hold = message.kind.hold_for(message.text);
+    let (opacity, to_go) = toast_motion(since, hold, dismissed, animations)?;
     let travel = (dip_to_px(TOAST_ENTER_DIP, scale) as f32 * to_go).round() as i32;
     let offset = match anchor.side {
         ToastSide::Below => -travel,
@@ -927,7 +950,7 @@ pub fn paint_bar_toast_replacing(
         toast_layout(to.rest, to.scale),
     );
     // Each layer is made no larger than what it holds, as in `paint_bar_toast_in`.
-    let (from_area, to_area) = (from.rest_area(), to.rest_area());
+    let to_area = to.rest_area();
     let paint = |p: &mut Painter<'_>| {
         panel(
             p,
@@ -939,7 +962,8 @@ pub fn paint_bar_toast_replacing(
             None,
         );
         if t < 1.0 {
-            p.opacity_within(from_area, 1.0 - t, |p| {
+            let radius = dip_to_px(RADIUS_DIP, to.scale) as f32;
+            p.clip_round_rect_on(to.rest.into(), radius, 1.0 - t, None, |p| {
                 paint_insides(p, &old, &from.message, dark);
             });
         }
@@ -1039,11 +1063,91 @@ mod tests {
             150,
         );
         assert_eq!((w, h), (60 + 720 + 24, 90));
+        let top = toast_rect(
+            rect(0, 0, 1920, 1080),
+            150,
+            ToastText {
+                width: 720.0,
+                lines: 2,
+            },
+        );
+        assert_eq!((top.right - top.left, top.bottom - top.top), (w, h));
         let l = toast_layout(rect(0, 0, w, h), 150);
         assert_eq!((l.lines, l.text.top, l.text.bottom), (2, 15, 75));
         assert_eq!(l.icon.top, 18);
         let three = toast_layout(rect(0, 0, w, 120), 150);
         assert_eq!(three.lines, 3);
+    }
+
+    #[test]
+    fn quick_redact_stays_readable_in_the_narrowest_editor_and_beside_the_toolbar() {
+        use crate::{
+            RecordAction, TextTools, ToolbarKind, command_row, command_row_min_height,
+            command_row_min_width, markup_toolbar_with_pin,
+        };
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let both = snip_text::quick_redact_summary(1, 1);
+        let longest = snip_text::quick_redact_summary(usize::MAX, usize::MAX);
+        for scale in 100..=300 {
+            let toolbar = |kind, tools| {
+                markup_toolbar_with_pin(
+                    kind,
+                    scale,
+                    snip_draw::Tool::Select,
+                    &snip_draw::default_style(),
+                    false,
+                    false,
+                    tools,
+                    RecordAction::Hidden,
+                    false,
+                )
+            };
+            // The editor can already be at its minimum before Scan text adds buttons.
+            let row = toolbar(ToolbarKind::Editor, TextTools::Off);
+            let w =
+                command_row_min_width(&row).min(command_row_min_width(&crate::crop_toolbar(scale)));
+            let h = command_row_min_height(&row);
+            let editor = toolbar(ToolbarKind::Editor, TextTools::On);
+            let mut overlay = toolbar(ToolbarKind::Overlay, TextTools::On).rect;
+            // Quick markup shrinks its toolbar on a portrait screen, but the toast
+            // still uses the monitor's scale.
+            overlay.right = overlay.right.min(1080);
+            for (kind, text) in [
+                (ToastKind::Done, both.as_str()),
+                (ToastKind::Done, longest.as_str()),
+                (ToastKind::Note, snip_text::NOTHING_TO_REDACT),
+            ] {
+                let measured = measure_toast_text(&r, text, scale).unwrap();
+                for (bar, width) in [
+                    (command_row(&editor, w).rect, w),
+                    (command_row(&editor, 1080).rect, 1080),
+                    (overlay, 1080),
+                ] {
+                    let area = rect(0, 0, width, h);
+                    let fitted = measured.fit(text, area, scale);
+                    let side = toast_side(bar, None, area, scale, fitted);
+                    let anchor = ToastAnchor { bar, side };
+                    let message = ToastMessage { kind, text };
+                    let shown =
+                        bar_toast(anchor, message, fitted, area, scale, ms(4900), None, false)
+                            .expect("Quick redact needs time for both sentences");
+                    assert_eq!(
+                        area.intersect(&shown.rest),
+                        Some(shown.rest),
+                        "{scale}%: {text}"
+                    );
+                    if toast_size(measured, scale).0 <= width {
+                        assert_eq!(shown.rest, bar_toast_rect(anchor, area, scale, measured));
+                    }
+                    let l = toast_layout(shown.rest, scale);
+                    let width = l.text.width() as f32;
+                    let lines = r
+                        .wrapped_lines(text, &text_style(scale), width, MAX_LINES + 1)
+                        .unwrap();
+                    assert!(lines <= l.lines, "{scale}%: {text}");
+                }
+            }
+        }
     }
 
     /// The extractor's bar at 150 %: 192 by 48 DIPs.

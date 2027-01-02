@@ -186,6 +186,7 @@ fn face(id: ControlId) -> (&'static str, char) {
         // Combined capture mode: starts recording the standing selection. Record glyph
         // (matching `RecStart`), labelled "Record" ([`RECORD_LABEL`]).
         ControlId::RecordSelection => ("Start recording", '\u{E7C8}'),
+        ControlId::RecCancel => (CANCEL_RECORDING, '\u{E711}'),
         // Recording. `StartRecordingButtonToolTip`; Record. The
         // button's own label, "Start" (`StartLabel`), is [`START_LABEL`].
         ControlId::RecStart => ("Start recording", '\u{E7C8}'),

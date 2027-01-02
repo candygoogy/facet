@@ -318,6 +318,8 @@ pub enum ControlId {
     RecordSelection,
     /// "Start" on the Start bar under a recording zone: starts the recording.
     RecStart,
+    /// Cancel recording from the Start bar, beside Start.
+    RecCancel,
     /// The record bar's elapsed time: not a button (always disabled), painted by
     /// [`paint_record_bar`].
     RecTime,

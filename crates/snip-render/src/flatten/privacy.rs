@@ -52,6 +52,52 @@ fn a_monitor_selection_limits_filters_even_without_an_editor_crop() {
 }
 
 #[test]
+fn filters_cannot_sample_the_notch_of_a_freeform_selection() {
+    let r = Renderer::new(crate::Backend::Software).unwrap();
+    let size = Size { w: 256, h: 128 };
+    let mut path = snip_geometry::FreeformPath::new();
+    for (x, y) in [(0, 0), (255, 0), (255, 127), (96, 127), (96, 32), (0, 32)] {
+        path.push(Point { x, y });
+    }
+    let out = Region::Path(path.close().unwrap());
+    let at = Point::default();
+    for look in [Some(BlurLook::Blur), Some(BlurLook::Pixelate), None] {
+        let doc = if let Some(look) = look {
+            let mut doc = Document::new(size);
+            doc.add(filter(rect(89, 46, 160, 110), look));
+            doc
+        } else {
+            super::spotlight_tests::lit(size, 100)
+        };
+        let inputs = pair(size, rect(40, 32, 96, 128));
+        identical(
+            inputs
+                .each_ref()
+                .map(|base| flatten(&r, base, &doc, at, &out).unwrap()),
+        );
+        for split in [128, 256] {
+            identical(inputs.each_ref().map(|base| {
+                let left = r
+                    .image(&base.crop(rect(0, 0, split, 128)).unwrap())
+                    .unwrap();
+                let right = base
+                    .crop(rect(split, 0, 256, 128))
+                    .map(|b| r.image(&b).unwrap());
+                let mut parts = vec![(&left, at)];
+                if let Some(image) = &right {
+                    parts.push((image, Point { x: split, y: 0 }));
+                }
+                let flat = flatten_parts(&r, &parts, &doc, &out).unwrap();
+                let mut pin = r.offscreen(size).unwrap();
+                paint_capture(&r, &mut pin, &parts, Some(&doc), &out).unwrap();
+                assert!(flat == pin.read_back().unwrap());
+                flat
+            }));
+        }
+    }
+}
+
+#[test]
 fn filters_cannot_relay_a_secret_across_bands_or_history() {
     use snip_draw::{
         frame::{Background, Frame},
@@ -121,7 +167,7 @@ fn filters_cannot_relay_a_secret_across_bands_or_history() {
                     Some(&images[i]),
                     &doc,
                     Point::default(),
-                    crop,
+                    &Region::Rect(crop),
                     (256, 256),
                 )
                 .unwrap()

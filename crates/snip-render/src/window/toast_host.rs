@@ -42,9 +42,9 @@ use crate::controls::toast::paint_toast_surface;
 use crate::painter::Painter;
 use crate::renderer::Renderer;
 use crate::{
-    PREVIEW_BLEND, Surface, ToastKind, ToastLayout, ToastMessage, ToastSays, ToastView,
-    paint_toast, quick_leave, replace_progress, toast_layout, toast_message_width, toast_rect,
-    toast_text_width,
+    PREVIEW_BLEND, Surface, ToastKind, ToastLayout, ToastMessage, ToastSays, ToastText, ToastView,
+    measure_toast_text, paint_toast, quick_leave, replace_progress, toast_layout,
+    toast_message_width, toast_rect,
 };
 
 /// How long the toast of something done stays at rest between its entrance and its leave:
@@ -378,24 +378,24 @@ pub fn should_paint_frame(ready: bool, deferred: &mut u8) -> bool {
     }
 }
 
-/// Text widths already measured, by text and scale: measuring makes a Direct2D target.
+/// Text sizes already measured, by text and scale: measuring makes a Direct2D target.
 #[derive(Debug, Default)]
-pub(crate) struct TextWidths(Vec<((ToastSays, u32), f32)>);
+pub(crate) struct TextWidths(Vec<((ToastSays, u32), ToastText)>);
 
 impl TextWidths {
-    /// The width of the text `says` at `scale`, from `measure` the first time.
+    /// The size of the text `says` at `scale`, from `measure` the first time.
     pub(crate) fn get_or_measure(
         &mut self,
         says: ToastSays,
         scale: u32,
-        measure: impl FnOnce() -> Result<f32, WinError>,
-    ) -> Result<f32, WinError> {
-        if let Some(&(_, w)) = self.0.iter().find(|(k, _)| *k == (says, scale)) {
-            return Ok(w);
+        measure: impl FnOnce() -> Result<ToastText, WinError>,
+    ) -> Result<ToastText, WinError> {
+        if let Some(&(_, size)) = self.0.iter().find(|(k, _)| *k == (says, scale)) {
+            return Ok(size);
         }
-        let w = measure()?;
-        self.0.push(((says, scale), w));
-        Ok(w)
+        let size = measure()?;
+        self.0.push(((says, scale), size));
+        Ok(size)
     }
 }
 
@@ -403,31 +403,43 @@ thread_local! {
     static WIDTHS: RefCell<TextWidths> = RefCell::default();
 }
 
-/// The width of the toast's line `says` at `scale`, measured once per thread; a colour's
-/// value each time, so the kept widths never grow with the colours picked.
-fn text_width(renderer: &Renderer, says: ToastSays, scale: u32) -> Result<f32, WinError> {
+/// The measured size of the toast's line `says` at `scale`, once per thread; a colour's
+/// value each time, so the cache never grows with the colours picked.
+fn text_width(renderer: &Renderer, says: ToastSays, scale: u32) -> Result<ToastText, WinError> {
     let message = ToastMessage {
         kind: says.kind(),
         text: says.text(),
     };
     if let ToastSays::ColourCopied(_) = says {
-        return toast_message_width(renderer, &message, scale);
+        return toast_message_width(renderer, &message, scale).map(ToastText::line);
     }
     WIDTHS.with(|w| {
         w.borrow_mut().get_or_measure(says, scale, || {
-            toast_text_width(renderer, says.text(), scale)
+            measure_toast_text(renderer, says.text(), scale)
         })
     })
+}
+
+/// Where the toast goes for a capture on a monitor with work area `work` and `scale`, for
+/// the text `says`.
+fn toast_place_in(
+    renderer: &Renderer,
+    work: Rect,
+    scale: u32,
+    says: ToastSays,
+) -> Result<Rect, WinError> {
+    let mut text = text_width(renderer, says, scale)?;
+    if !matches!(says, ToastSays::ColourCopied(_)) {
+        text = text.fit(says.text(), work, scale);
+    }
+    Ok(toast_rect(work, scale, text))
 }
 
 /// Where the toast goes for a capture with bounds `area` on the virtual desktop, and the
 /// scale there, for the text `says`.
 fn toast_place(renderer: &Renderer, area: Rect, says: ToastSays) -> Result<(Rect, u32), WinError> {
     let (work, scale) = transient::work_area_for(area)?;
-    Ok((
-        toast_rect(work, scale, text_width(renderer, says, scale)?),
-        scale,
-    ))
+    Ok((toast_place_in(renderer, work, scale, says)?, scale))
 }
 
 impl Toast {
@@ -1234,5 +1246,57 @@ mod tests {
         assert!(!should_paint_frame(false, &mut deferred));
         assert!(should_paint_frame(true, &mut deferred));
         assert_eq!(deferred, 0);
+    }
+
+    #[test]
+    fn long_top_notices_wrap_while_short_and_colour_notices_keep_their_place() {
+        const LONG: &str = "\u{201C}WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW\u{201D} \
+                            hides itself from screenshots, so what\u{2019}s behind it shows instead";
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let work = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let local = |placed: Rect| Rect {
+            left: 0,
+            top: 0,
+            right: placed.right - placed.left,
+            bottom: placed.bottom - placed.top,
+        };
+        for scale in [100, 150] {
+            let measured = crate::measure_toast_text(&r, LONG, scale).unwrap();
+            assert!(measured.lines > 1, "{scale}%: expected multi-line notice");
+            let placed =
+                toast_place_in(&r, work, scale, ToastSays::Say(ToastKind::Problem, LONG)).unwrap();
+            let layout = toast_layout(local(placed), scale);
+            assert_eq!(layout.lines, measured.lines, "{scale}%");
+            // Short notices keep their single-line size and place.
+            let short = toast_place_in(&r, work, scale, ToastSays::Copied).unwrap();
+            assert_eq!(toast_layout(local(short), scale).lines, 1, "{scale}%");
+            // Colour notices stay on one line with swatch and value.
+            let colour = ToastSays::ColourCopied(crate::ToastColour {
+                color: [44, 200, 7, 255],
+                format: crate::ColorFormat::Hex,
+            });
+            let colour_placed = toast_place_in(&r, work, scale, colour).unwrap();
+            assert_eq!(
+                toast_layout(local(colour_placed), scale).lines,
+                1,
+                "{scale}%"
+            );
+        }
+        // Narrow work area wraps to stay inside the monitor.
+        let narrow = Rect {
+            left: 0,
+            top: 0,
+            right: 420,
+            bottom: 800,
+        };
+        let placed =
+            toast_place_in(&r, narrow, 100, ToastSays::Say(ToastKind::Problem, LONG)).unwrap();
+        assert_eq!(narrow.intersect(&placed), Some(placed));
+        assert!(toast_layout(local(placed), 100).lines > 1);
     }
 }

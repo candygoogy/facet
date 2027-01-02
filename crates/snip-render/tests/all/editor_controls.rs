@@ -5,7 +5,7 @@
 
 use crate::common::{control_rect, mica, on_grey, paint_offscreen, rect, window_accent};
 use snip_draw::{Tool, default_style};
-use snip_geometry::{Bitmap, Rect, Size};
+use snip_geometry::{Bitmap, Point, Rect, Size};
 use snip_render::{
     Backend, Bar, ControlId, ControlState, CropLook, FlyoutKind, Motion, Painter, RecordAction,
     Renderer, TextTools, ToolbarKind, assert_picture, command_row, command_row_min_width,
@@ -372,24 +372,47 @@ fn toast_picture(r: &Renderer, draw: impl FnOnce(&mut Painter<'_>)) -> Bitmap {
     })
 }
 
-/// The old words and their replacement cross-fade in one panel.
+/// The old words and their replacement cross-fade in one panel, without leaking outside
+/// the incoming rounded pill.
 #[test]
 fn a_bar_toast_replacing_another_cross_fades_its_content() {
     let r = Renderer::new(Backend::Software).unwrap();
-    let old = editor_toast_at(&r, 1000, "Copied to clipboard").unwrap();
-    let new = editor_toast_at(&r, 1000, "File saved").unwrap();
     let backdrop = snip_render::Backdrop::new(0.0);
-    let alone = toast_picture(&r, |p| {
-        snip_render::paint_bar_toast(p, &new, true, &backdrop, None)
-    });
-    let at = |k: f32| {
-        toast_picture(&r, |p| {
-            snip_render::paint_bar_toast_replacing(p, &old, &new, k, true, &backdrop)
-        })
-    };
-    assert!(at(1.0) == alone, "over, only the newer toast shows");
-    let start = at(0.0);
-    assert!(start != alone, "at the start, the old words show");
-    let mid = at(0.5);
-    assert!(mid != start && mid != alone, "midway, both fade");
+    for ms in [1000, 40] {
+        let old = editor_toast_at(&r, ms, "Copied to clipboard").unwrap();
+        let new = editor_toast_at(&r, ms, "File saved").unwrap();
+        assert!(old.rest.width() > new.rest.width());
+        let alone = toast_picture(&r, |p| {
+            snip_render::paint_bar_toast(p, &new, true, &backdrop, None)
+        });
+        let at = |k: f32| {
+            toast_picture(&r, |p| {
+                snip_render::paint_bar_toast_replacing(p, &old, &new, k, true, &backdrop)
+            })
+        };
+        assert!(
+            at(1.0) == alone,
+            "ms={ms}: over, only the newer toast shows"
+        );
+        let start = at(0.0);
+        assert!(start != alone, "ms={ms}: at the start, the old words show");
+        let mid = at(0.5);
+        assert!(mid != start && mid != alone, "ms={ms}: midway, both fade");
+
+        let panel = new.now();
+        let radius = snip_geometry::dip_to_px(8.0, new.scale);
+        let inner = panel.grow(-radius);
+        for y in 0..alone.size.h as i32 {
+            for x in 0..alone.size.w as i32 {
+                // Distance from the pixel's nearest edge to the inset rectangle.
+                let dx = (inner.left - x - 1).max(x - inner.right).max(0);
+                let dy = (inner.top - y - 1).max(y - inner.bottom).max(0);
+                if dx * dx + dy * dy > radius * radius || !panel.contains(Point { x, y }) {
+                    let pixel = |b: &Bitmap| b.pixel(x as u32, y as u32);
+                    assert_eq!(pixel(&start), pixel(&alone), "outside toast at {x},{y}");
+                    assert_eq!(pixel(&mid), pixel(&alone), "outside toast at {x},{y}");
+                }
+            }
+        }
+    }
 }

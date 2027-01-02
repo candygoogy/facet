@@ -884,6 +884,8 @@ fn moving_and_resizing_repaints_thin_bands_even_under_the_bar() {
     }
 }
 
+mod freeform;
+
 #[test]
 fn a_freeform_shape_selected_paints_its_dim_whole() {
     // Drawn, the compositor dims everything; selected, its dim is painted into the marks
@@ -1729,38 +1731,30 @@ fn snapped_resize_draws_no_handles_on_marks() {
             assert_composition(label, &composed, &direct);
         };
 
-    let r_big = rect(160, 140, 520, 420);
-    let r_tiny = rect(200, 200, 209, 209);
-    check_snap(
-        "snapped XY SE 150% lock pulse",
-        150,
-        r_big,
-        SnapGuides {
-            corner: at(519, 419),
-            anchor: at(160, 140),
-            x: Some(520),
-            y: Some(420),
-            pulse: 220,
-            fade: 255,
-            ..SnapGuides::default()
-        },
-        1.0,
-    );
-    check_snap(
-        "snapped tiny 9x9 SE 150%",
-        150,
-        r_tiny,
-        SnapGuides {
-            corner: at(208, 208),
-            anchor: at(200, 200),
-            x: Some(209),
-            y: Some(209),
-            pulse: 150,
-            fade: 255,
-            ..SnapGuides::default()
-        },
-        1.0,
-    );
+    for (label, scale, bounds, se, pulse) in [
+        ("SE lock pulse", 150, rect(160, 140, 520, 420), true, 220),
+        ("tiny SE", 150, rect(200, 200, 209, 209), true, 150),
+        ("joined NW", 150, rect(200, 200, 268, 268), false, 150),
+        ("joined SE", 200, rect(200, 200, 291, 291), true, 150),
+    ] {
+        let nw = at(bounds.left, bounds.top);
+        let last = at(bounds.right - 1, bounds.bottom - 1);
+        check_snap(
+            label,
+            scale,
+            bounds,
+            SnapGuides {
+                corner: if se { last } else { nw },
+                anchor: if se { nw } else { last },
+                x: Some(if se { bounds.right } else { bounds.left }),
+                y: Some(if se { bounds.bottom } else { bounds.top }),
+                pulse,
+                fade: 255,
+                ..SnapGuides::default()
+            },
+            1.0,
+        );
+    }
 }
 
 /// The line over a window has one drawer, the compositor's zone line: the marks draw

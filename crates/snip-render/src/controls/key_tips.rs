@@ -40,7 +40,7 @@ pub fn access_keys(id: ControlId) -> Option<&'static str> {
         // `MoreToolsButton/AccessKey`.
         ControlId::MoreTools => Some("M"),
         // `Close`.
-        ControlId::Close => Some("X"),
+        ControlId::Close | ControlId::RecCancel => Some("X"),
         // The Quick markup toolbar: the tools, the text tools, Undo, Redo and Copy.
         // Save as ("SA") has none here: its S would be the switch's, a letter apart; Ctrl+S
         // saves.

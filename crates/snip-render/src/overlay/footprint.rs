@@ -292,13 +292,35 @@ fn text_parts(a: Option<&TextPrint>, b: Option<&TextPrint>, parts: &mut Vec<Rect
 /// since the target's frame.
 #[derive(Debug, Clone, PartialEq)]
 struct DrawingPrint {
+    path: Option<snip_geometry::ClosedPath>,
     revision: u64,
     clip: Rect,
     dirty: Option<Vec<Rect>>,
-    /// True when `doc` has no committed objects and no object is selected (e.g. starting the
-    /// first stroke on a blank canvas), so `dirty` alone covers the entire non-transparent
-    /// drawing when painting onto a blank virtual surface.
-    only_in_progress: bool,
+}
+
+#[test]
+fn a_blank_surface_needs_the_first_stroke_even_before_its_dirty_tail() {
+    let clip = Rect::from_points(Point::default(), Point { x: 799, y: 399 });
+    let first = Point { x: 40, y: 200 };
+    let tail = Rect::pixel(Point { x: 600, y: 200 }).grow(4);
+    let stroke = Rect::pixel(first).grow(4).union(&tail);
+    let now = UnderlayFootprint {
+        monitor: clip,
+        accent: [0; 4],
+        exiting: false,
+        clip: Some(clip),
+        drawing: Some(DrawingPrint {
+            path: None,
+            revision: 300,
+            clip,
+            dirty: Some(vec![tail]),
+        }),
+        text: None,
+        text_ghost: None,
+    };
+    let parts = underlay_surface_parts(Some(&now.empty_like()), &now, Some(stroke));
+    assert!(parts.iter().any(|r| r.contains(first)), "{parts:?}");
+    assert!(!parts.iter().any(|r| r.contains(Point::default())));
 }
 
 /// What one frame of an overlay window's compositor underlay layer (`Layers::underlay`)
@@ -358,7 +380,9 @@ impl UnderlayFootprint {
             && self.text_ghost == other.text_ghost
             && match (&self.drawing, &other.drawing) {
                 (None, None) => true,
-                (Some(a), Some(b)) => a.revision == b.revision && a.clip == b.clip,
+                (Some(a), Some(b)) => {
+                    a.revision == b.revision && a.clip == b.clip && a.path == b.path
+                }
                 _ => false,
             }
     }
@@ -941,11 +965,15 @@ fn markup_prints(
         let d = view.markup.drawing.filter(|d| {
             d.doc.objects().next().is_some() || d.in_progress.is_some() || d.caption_frame.is_some()
         })?;
+        let path = match view.selection.region() {
+            Some(Region::Path(path)) => Some(path.clone()),
+            _ => None,
+        };
         Some(DrawingPrint {
+            path,
             revision: d.revision,
             clip,
             dirty: d.dirty.map(<[Rect]>::to_vec),
-            only_in_progress: d.doc.objects().next().is_none() && d.selected.is_none(),
         })
     });
     let m = &view.motion;

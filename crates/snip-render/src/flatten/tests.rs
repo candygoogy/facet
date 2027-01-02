@@ -292,7 +292,7 @@ fn small_edits_on_a_translucent_crop_keep_the_whole_paintings_pixels() {
         bottom: 699,
     };
     let origin = Point::default();
-    let target = paint_into(&r, size, Some(&image), &doc, origin, crop).unwrap();
+    let target = paint_into(&r, size, Some(&image), &doc, origin, &Region::Rect(crop)).unwrap();
     let expected = target.read_back().unwrap();
     let areas = painted_areas(&base, &doc, origin, crop, &[crop]).unwrap();
     assert_ne!(areas[0], crop);
@@ -495,14 +495,15 @@ fn painted_in_bands(look: snip_draw::BlurLook, strength: u8) -> (u8, usize) {
         right: 300,
         bottom: 700,
     };
-    let one = paint(&r, size, Some(&image), &doc, Point { x: 0, y: 0 }, bounds).unwrap();
+    let out = Region::Rect(bounds);
+    let one = paint(&r, size, Some(&image), &doc, Point::default(), &out).unwrap();
     let banded = paint_in_bands(
         &r,
         size,
         Some(&image),
         &doc,
         Point { x: 0, y: 0 },
-        bounds,
+        &out,
         (256, 256),
     )
     .unwrap();
@@ -547,7 +548,7 @@ fn bands_one_at_a_time(
             doc,
             origin,
             part,
-            Extent::Band(bounds),
+            Extent::Band(&Region::Rect(bounds)),
         )
         .unwrap();
         let got = target.read_back().unwrap();
@@ -599,7 +600,8 @@ fn bands_moved_on_turn_by_turn_give_exactly_the_pixels_of_bands_read_back_at_onc
     let short = Size { w: 300, h: 650 };
     let at_once = bands_one_at_a_time(&r, short, Some(&image), &doc, bounds, 128);
     let origin = Point { x: 0, y: 0 };
-    let mut work = Bands::start(&r, short, Some(&image), &doc, origin, bounds, (128, 300)).unwrap();
+    let out = Region::Rect(bounds);
+    let mut work = Bands::start(&r, short, Some(&image), &doc, origin, &out, (128, 300)).unwrap();
     let mut turns = 0;
     let turned = loop {
         if let Some(b) = work.step(false).unwrap() {
@@ -612,7 +614,7 @@ fn bands_moved_on_turn_by_turn_give_exactly_the_pixels_of_bands_read_back_at_onc
     // 6 bands, one painted a turn at most.
     assert!(turns >= 5, "came in {turns} turns");
     assert!(turned == at_once, "turn by turn");
-    let waited = paint_in_bands(&r, short, Some(&image), &doc, origin, bounds, (128, 300)).unwrap();
+    let waited = paint_in_bands(&r, short, Some(&image), &doc, origin, &out, (128, 300)).unwrap();
     assert!(waited == at_once, "waiting");
     // Cut both ways, with no blur (whose input a band changes): the pixels of one pass,
     // each band's rows placed a whole row of the picture apart.
@@ -620,9 +622,8 @@ fn bands_moved_on_turn_by_turn_give_exactly_the_pixels_of_bands_read_back_at_onc
     if let Some((_, arrow)) = doc.objects().nth(1) {
         plain.add(arrow.clone());
     }
-    let one = paint(&r, short, Some(&image), &plain, origin, bounds).unwrap();
-    let mut work =
-        Bands::start(&r, short, Some(&image), &plain, origin, bounds, (128, 128)).unwrap();
+    let one = paint(&r, short, Some(&image), &plain, origin, &out).unwrap();
+    let mut work = Bands::start(&r, short, Some(&image), &plain, origin, &out, (128, 128)).unwrap();
     let both = loop {
         if let Some(b) = work.step(false).unwrap() {
             break b;

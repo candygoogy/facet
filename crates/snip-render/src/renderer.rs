@@ -1541,12 +1541,12 @@ pub(crate) struct CommitTracker {
     highlight_set: Cell<MarksSet>,
     underlay_clip: Cell<Option<Rect>>,
     underlay_set: Cell<MarksSet>,
-    commits: RefCell<Vec<CommitSnapshot>>,
+    pub(crate) commits: RefCell<Vec<CommitSnapshot>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl CommitTracker {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             bands: Cell::new([None; 4]),
             selection_placed: Cell::new(None),

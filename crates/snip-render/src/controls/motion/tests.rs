@@ -104,7 +104,7 @@ fn quick_markup_s_toolbar_and_the_start_bar_take_each_other_s_place() {
         right: 400,
         bottom: 300,
     };
-    let start = super::super::start_bar(
+    let mut start = super::super::start_bar(
         selection,
         monitor().bounds,
         100,
@@ -117,7 +117,8 @@ fn quick_markup_s_toolbar_and_the_start_bar_take_each_other_s_place() {
     let now = Instant::now();
     let photo_bar =
         super::super::capture_bar(&monitor(), Mode::Rectangle, true, true, false, false);
-    let video_bar = super::super::capture_bar(&monitor(), Mode::Rectangle, true, true, true, false);
+    let mut video_bar =
+        super::super::capture_bar(&monitor(), Mode::Rectangle, true, true, true, false);
     let mut a = settled(&photo_bar, now);
     a.set_toolbar(Some(&toolbar), now - Duration::from_secs(1));
     a.set_toolbar(Some(&start), now);
@@ -152,6 +153,24 @@ fn quick_markup_s_toolbar_and_the_start_bar_take_each_other_s_place() {
         a.motion(mid_t + MORPH).toolbar_morph.is_none(),
         "morph finishes within MORPH (250 ms)"
     );
+
+    // Holding Close on the capture bar must leave the Start bar's cancel button alone.
+    let cancel = start.controls.len() - 2;
+    let close = video_bar
+        .controls
+        .iter()
+        .position(|c| c.id == ControlId::Close)
+        .unwrap();
+    video_bar.controls[close].state = ControlState::Pressed;
+    let held = mid_t + Duration::from_secs(1);
+    a.update(&video_bar, Some(&start), held);
+    a.update(&video_bar, Some(&start), held + STATE_BLEND);
+    let now = held + STATE_BLEND;
+    assert!(a.motion(now).blend(start.controls[cancel].id).is_none());
+    assert!(!a.running(now));
+    start.controls[cancel].state = ControlState::Hovered;
+    a.update(&video_bar, Some(&start), now);
+    assert!(a.motion(now).blend(ControlId::Close).is_none());
 }
 
 #[test]

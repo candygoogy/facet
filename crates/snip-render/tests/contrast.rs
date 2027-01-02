@@ -20,7 +20,7 @@ use snip_render::contrast::{self, Contrast, DESERT, NIGHT_SKY};
 use snip_render::{
     Backend, Bar, ChromeLook, ControlId, ControlState, FlyoutKind, Motion, PIN_HINT, PinChrome,
     PreviewNote, PreviewView, RecMic, RecordAction, RecordBarState, RecordBarView, Renderer,
-    Surface, TextTools, ToastKind, ToastMessage, ToastView, ToolbarKind, assert_picture,
+    Surface, TextTools, ToastKind, ToastMessage, ToastText, ToastView, ToolbarKind, assert_picture,
     capture_bar, command_row, flyout, markup_toolbar, paint_bar, paint_canvas_faded,
     paint_command_row, paint_flyout, paint_picture_edge_faded, paint_preview, paint_record_bar,
     paint_toast, preview_layout, preview_rect, record_bar, toast_layout, toast_message_width,
@@ -214,7 +214,7 @@ fn toasts_follow_the_contrast_theme() {
     let shown = picture(Some(NIGHT_SKY), size, [0x20, 0x20, 0x20, 0xff], |r, p| {
         for (i, message) in messages.into_iter().enumerate() {
             let width = toast_message_width(r, &message, 100).unwrap();
-            let placed = toast_rect(rect(0, 0, 440, 400), 100, width);
+            let placed = toast_rect(rect(0, 0, 440, 400), 100, ToastText::line(width));
             let top = 16 + 56 * i as i32;
             let toast = rect(
                 16,

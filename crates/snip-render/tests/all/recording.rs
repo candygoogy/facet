@@ -179,7 +179,7 @@ fn capture_bar_video_side_and_start() {
             RecSystemSound,
             RecMicrophone,
             RecPause,
-            Close,
+            RecCancel,
             RecStart
         ]
     );
@@ -254,7 +254,7 @@ fn the_start_bar_and_the_record_bar_coincide() {
                 slot.left - rec.rect.left,
                 cell(&start, RecZoneSize(size)).left - start.rect.left
             );
-            assert_eq!(cell(&start, Close), cell(&rec, RecDiscard), "{at}");
+            assert_eq!(cell(&start, RecCancel), cell(&rec, RecDiscard), "{at}");
             assert_eq!(cell(&start, RecStart), cell(&rec, RecStop), "{at}");
             for id in [RecSystemSound, RecMicrophone, RecPause] {
                 assert_eq!(cell(&start, id), cell(&rec, id), "{at}");

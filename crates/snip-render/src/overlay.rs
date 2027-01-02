@@ -414,7 +414,11 @@ impl<'a> UnderlayPrep<'a> {
             {
                 return None;
             }
-            Some(paint_list(d.doc, d.in_progress, d.hidden).within(clip))
+            Some(
+                paint_list(d.doc, d.in_progress, d.hidden)
+                    .within(clip)
+                    .selection(view.selection.region()),
+            )
         });
         UnderlayPrep { clip, drawing }
     }
@@ -454,7 +458,11 @@ impl<'a> FramePrep<'a> {
                 {
                     return None;
                 }
-                Some(paint_list(d.doc, d.in_progress, d.hidden).within(clip))
+                Some(
+                    paint_list(d.doc, d.in_progress, d.hidden)
+                        .within(clip)
+                        .selection(view.selection.region()),
+                )
             })
             .flatten();
         FramePrep {

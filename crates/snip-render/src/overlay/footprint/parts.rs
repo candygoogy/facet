@@ -320,17 +320,16 @@ pub(crate) fn underlay_surface_parts(
         return vec![clip_on_mon];
     }
     let mut parts = Vec::new();
+    // The visual clip hides retained pixels, even after the last stroke is undone.
+    if before.clip.is_some() && before.clip != now.clip {
+        push_bands(clip_on_mon.bands_around(before.clip), &mut parts);
+    }
     match (before.drawing.as_ref(), now.drawing.as_ref()) {
         (None, None) => {}
         (Some(a), Some(b)) => {
-            if a.clip != b.clip {
-                for r in rect_change_bands(a.clip, b.clip, 0, 0) {
-                    if let Some(exposed) = r.intersect(&b.clip) {
-                        parts.push(exposed);
-                    }
-                }
-            }
-            if a.revision != b.revision {
+            if a.path != b.path {
+                parts.push(b.clip);
+            } else if a.revision != b.revision {
                 match &b.dirty {
                     Some(dirty) => parts.extend(dirty_parts(dirty, b.clip)),
                     None => parts.push(b.clip),
@@ -338,11 +337,7 @@ pub(crate) fn underlay_surface_parts(
             }
         }
         (None, Some(b)) => {
-            if b.only_in_progress
-                && let Some(dirty) = &b.dirty
-            {
-                parts.extend(dirty_parts(dirty, b.clip));
-            } else if let Some(bounds) = initial_drawing_bounds {
+            if let Some(bounds) = initial_drawing_bounds {
                 if let Some(r) = grow_px(bounds, 2).intersect(&b.clip) {
                     parts.push(r);
                 }
@@ -367,20 +362,7 @@ pub(crate) fn underlay_surface_parts(
                     && a.lines == b.lines
                     && a.selected == b.selected
                     && a.hovered == b.hovered
-                    && a.opacity == b.opacity =>
-            {
-                for r in rect_change_bands(a.clip, b.clip, 0, 0) {
-                    if let Some(exposed) = r.intersect(&b.clip) {
-                        if let Some(wa) = words_area(b) {
-                            if let Some(hit) = exposed.intersect(&wa) {
-                                parts.push(hit);
-                            }
-                        } else {
-                            parts.push(exposed);
-                        }
-                    }
-                }
-            }
+                    && a.opacity == b.opacity => {}
             _ => text_parts(a, b, &mut parts),
         }
     }
@@ -391,6 +373,53 @@ pub(crate) fn underlay_surface_parts(
         })
     });
     merge(parts)
+}
+
+#[test]
+fn fading_words_clear_exposed_pixels_after_the_last_stroke_was_undone() {
+    let wide = Rect::from_points(Point::default(), Point { x: 799, y: 399 });
+    let small = Rect { right: 400, ..wide };
+    let words = Recognised {
+        lines: vec![snip_text::Line {
+            words: vec![snip_text::Word {
+                rect: RectF::from(Size { w: 40, h: 16 }),
+                ..Default::default()
+            }],
+        }],
+    };
+    let text = TextPrint {
+        revision: 1,
+        clip: small,
+        origin: Point::default(),
+        selected: None,
+        hovered: None,
+        lines: SameLines(Arc::new(WordLines::of(&words))),
+        opacity: 1.0_f32.to_bits(),
+    };
+    let before = UnderlayFootprint {
+        monitor: wide,
+        accent: [0; 4],
+        exiting: false,
+        clip: Some(small),
+        drawing: None,
+        text: Some(text.clone()),
+        text_ghost: None,
+    };
+    let now = UnderlayFootprint {
+        clip: Some(wide),
+        text: None,
+        text_ghost: Some(TextPrint { clip: wide, ..text }),
+        ..before.clone()
+    };
+    let parts = underlay_surface_parts(Some(&before), &now, None);
+    let exposed = Rect {
+        left: small.right,
+        ..wide
+    };
+    assert!(
+        parts.iter().any(|r| r.intersect(&exposed) == Some(exposed)),
+        "{parts:?}"
+    );
 }
 
 /// Bounding box of all drawn objects in `d` (virtual-desktop pixels), or `None` when a
@@ -432,7 +461,9 @@ fn drawing_parts(a: Option<&DrawingPrint>, b: Option<&DrawingPrint>, parts: &mut
             if a.clip != b.clip {
                 rect_change(a.clip, b.clip, 1, parts);
             }
-            if a.revision != b.revision {
+            if a.path != b.path {
+                parts.push(b.clip);
+            } else if a.revision != b.revision {
                 match &b.dirty {
                     Some(dirty) => parts.extend(dirty_parts(dirty, b.clip)),
                     None => parts.push(grow_px(b.clip, 1)),

@@ -11,7 +11,7 @@ fn rect(x: i32, w: i32) -> Rect {
         bottom: 76,
     }
 }
-fn lit(size: Size, blur: u8) -> Document {
+pub(super) fn lit(size: Size, blur: u8) -> Document {
     let mut doc = Document::new(size);
     doc.set_spotlight(
         Spotlight {
