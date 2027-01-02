@@ -1,7 +1,7 @@
 //! The rectangle selection line's one drawer on the selection layer of one overlay window
 //! ([`Layers`]), between the highlight layer and the marks swap chain.
 //!
-//! The fields of [`SelectionLine`] list the six visual groups under [`Layers::selection`]
+//! [`visual_order`] lists the six visual groups under [`Layers::selection`]
 //! in painting order, from the base to the snapped corner bracket.
 //!
 //! Moving, resizing or jumping a rectangle updates only piece clips and transforms in the
@@ -11,9 +11,9 @@
 use snip_geometry::{Rect, RectF, Size};
 use snip_win::WinError;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::DirectComposition::{IDCompositionSurface, IDCompositionVisual};
+use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
 
-use super::zone_line::set_piece;
+use super::zone_line::{Template, attach_pieces, pieces, set_pieces, square};
 use super::{Layers, Renderer, Target, Targets, win};
 use crate::overlay::{
     HandlesTemplate, LinePiece, LineTemplate, SelectionDashSpec, SelectionHandlePieces,
@@ -26,62 +26,27 @@ use crate::overlay::{
 
 /// The rectangle selection line of one overlay window ([`Renderer::selection_line`]).
 pub struct SelectionLine {
-    /// Base (cutout shadow + outline dark halo), in [`line_pieces`] order.
-    base_pieces: [IDCompositionVisual; 8],
-    /// Handle dark halos (4 corners + 4 pills/bridges), below the dashed white line.
-    handle_halo_pieces: [IDCompositionVisual; 8],
-    /// Dashed white outline (`[top, right, bottom, left]`).
-    dash_pieces: [IDCompositionVisual; 4],
-    /// Luminous magnetic snap edges (3 vertical + 3 horizontal), below white handles.
-    snap_edge_pieces: [IDCompositionVisual; 6],
-    /// Handle white strokes/fills (4 corners + 4 pills/bridges), above the snapped edges.
-    handle_white_pieces: [IDCompositionVisual; 8],
-    /// Active snapped corner's accent bracket arm(s), above the white handles.
-    snap_bracket_piece: IDCompositionVisual,
-    /// Base template surface for standard (non-tiny) rectangles and what it holds.
-    base: Option<BaseSurface>,
-    /// Separate base template surface for standing rectangles narrower than the outline width
-    /// (e.g. a 4×4 standing selection at >= 250% DPI), kept apart from `base` so it never evicts
-    /// the pre-warmed standard base surface.
-    base_tiny: Option<BaseSurface>,
-    /// Whether `base_pieces` are currently bound to `base_tiny` (`true`) or `base` (`false`).
-    base_bound_tiny: bool,
-    /// Horizontal and vertical dash strip surfaces and what they hold.
+    base_pieces: Group<8>,
+    dash_pieces: Group<4>,
+    handle_pieces: Group<16, SelectionHandlePieces>,
+    snap_pieces: Group<7, SelectionSnapPieces>,
+    // A tiny standing selection at high DPI must never evict the warmed standard base.
+    base: Option<Template<LineTemplate, BaseLook>>,
+    base_tiny: Option<Template<LineTemplate, BaseLook>>,
+    base_bound_tiny: Option<bool>,
     dashes: Option<DashSurfaces>,
-    /// Handles template surface and what it holds (allocated lazily on first `handles: true`).
-    handles: Option<HandlesSurface>,
-    /// Snap highlight template surface (allocated lazily on first snapped standing resize).
-    snap: Option<SnapSurface>,
-    /// Last placed rectangle (window pixels), cleared when surfaces repaint or hidden.
+    handles: Option<Template<HandlesTemplate, HandlesLook>>,
+    snap: Option<Template<SelectionSnapTemplate, ()>>,
     placed: Option<Rect>,
-    /// Last applied base piece clips/transforms, to skip unchanged COM calls.
-    placed_base: Option<[LinePiece; 8]>,
-    /// Last applied dash piece clips/transforms, to skip unchanged COM calls.
-    placed_dashes: Option<[LinePiece; 4]>,
-    /// Last applied handle piece clips/transforms (`None` when handles are hidden or reset).
-    placed_handles: Option<SelectionHandlePieces>,
-    /// Last applied snap piece clips/transforms (`None` when unsnapped or reset).
-    placed_snap: Option<SelectionSnapPieces>,
-    /// Whether any handle visual may currently carry a non-empty clip.
-    handles_shown: bool,
-    /// Whether any snap visual may currently carry a non-empty clip.
-    snap_shown: bool,
     /// How many paint passes repainted at least one template surface, for tests.
     paints: u32,
     /// The window's targets, last ([`Targets`]).
     _targets: Targets,
 }
 
-/// Look key for [`BaseSurface`]:
+/// Base look:
 /// `(scale, dim_bits, dark, thin, shadow, outline_opacity_bits, template_window_size)`.
 type BaseLook = (u32, u32, bool, bool, bool, u32, Size);
-
-struct BaseSurface {
-    target: Target,
-    surface: IDCompositionSurface,
-    at: LineTemplate,
-    look: Option<BaseLook>,
-}
 
 /// Look key for [`DashSurfaces`]: `(width, dash, gap, alpha, monitor_size)`.
 type DashLook = (u32, u32, u32, u8, Size);
@@ -89,66 +54,57 @@ type DashLook = (u32, u32, u32, u8, Size);
 struct DashSurfaces {
     horiz: Target,
     vert: Target,
-    horiz_size: Size,
-    vert_size: Size,
     look: Option<DashLook>,
 }
 
-/// Look key for [`HandlesSurface`]:
+/// Handle look:
 /// `(scale, thin, grow_bits, opacity_bits, template_window_size)`.
 type HandlesLook = (u32, bool, u32, u32, Size);
 
-struct HandlesSurface {
-    target: Target,
-    at: HandlesTemplate,
-    look: Option<HandlesLook>,
+struct Group<const N: usize, P = [LinePiece; N]> {
+    visuals: [IDCompositionVisual; N],
+    placed: Option<P>,
+    // Hiding the parent resets placement but a child can still have a nonempty clip.
+    shown: bool,
 }
 
-struct SnapSurface {
-    target: Target,
-    at: SelectionSnapTemplate,
-    painted: bool,
-}
-
-const EMPTY_PIECE: LinePiece = LinePiece {
-    clip: Rect {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    },
-    scale: (1, 1),
-    offset: (0, 0),
-};
-
-pub(super) fn pieces<const N: usize>(
-    layers: &Layers,
-) -> Result<[IDCompositionVisual; N], WinError> {
-    let mut visuals = [const { None }; N];
-    for slot in &mut visuals {
-        // SAFETY: A plain call on a live device.
-        *slot = Some(unsafe { layers.device.CreateVisual() }.map_err(win("render: CreateVisual"))?);
+impl<const N: usize, P: PartialEq> Group<N, P> {
+    fn new(layers: &Layers) -> Result<Self, WinError> {
+        Ok(Self {
+            visuals: pieces(layers)?,
+            placed: None,
+            shown: false,
+        })
     }
-    Ok(visuals.map(|slot| match slot {
-        Some(v) => v,
-        None => unreachable!(),
-    }))
-}
 
-pub(super) fn attach_pieces<'a>(
-    parent: &IDCompositionVisual,
-    visuals: impl IntoIterator<Item = &'a IDCompositionVisual>,
-    what: &'static str,
-) -> Result<(), WinError> {
-    for p in visuals {
-        // SAFETY: Each clipped child goes in front of its siblings on the same live device.
-        unsafe {
-            p.SetClip2(&D2D_RECT_F::default())
-                .and_then(|()| parent.AddVisual(p, false, None::<&IDCompositionVisual>))
+    fn place(
+        &mut self,
+        next: P,
+        get: impl Fn(&P, usize) -> (&LinePiece, &'static str),
+    ) -> Result<bool, WinError> {
+        if self.placed.as_ref() == Some(&next) {
+            return Ok(false);
         }
-        .map_err(win(what))?;
+        // After a partial update every property must be set on the next placement.
+        let previous = self.placed.take();
+        self.shown = true;
+        set_pieces(&self.visuals, &next, previous.as_ref(), get)?;
+        self.placed = Some(next);
+        Ok(true)
     }
-    Ok(())
+
+    fn clear(&mut self, what: &'static str) -> Result<bool, WinError> {
+        if !self.shown {
+            return Ok(false);
+        }
+        self.placed = None;
+        for v in &self.visuals {
+            // SAFETY: An empty clip hides a live child without discarding its binding.
+            unsafe { v.SetClip2(&D2D_RECT_F::default()) }.map_err(win(what))?;
+        }
+        self.shown = false;
+        Ok(true)
+    }
 }
 
 impl Renderer {
@@ -157,50 +113,40 @@ impl Renderer {
     /// ([`SelectionLine::place`]).
     pub fn selection_line(&self, layers: &Layers) -> Result<SelectionLine, WinError> {
         self.dev().check()?;
-        let base_pieces = pieces(layers)?;
-        let handle_halo_pieces = pieces(layers)?;
-        let dash_pieces = pieces(layers)?;
-        let snap_edge_pieces = pieces(layers)?;
-        let handle_white_pieces = pieces(layers)?;
-        let [snap_bracket_piece] = pieces::<1>(layers)?;
-        attach_pieces(
-            &layers.selection,
-            base_pieces
-                .iter()
-                .chain(&handle_halo_pieces)
-                .chain(&dash_pieces)
-                .chain(&snap_edge_pieces)
-                .chain(&handle_white_pieces)
-                .chain(std::iter::once(&snap_bracket_piece)),
-            "render: the selection line's pieces",
-        )?;
-        Ok(SelectionLine {
-            base_pieces,
-            handle_halo_pieces,
-            dash_pieces,
-            snap_edge_pieces,
-            handle_white_pieces,
-            snap_bracket_piece,
+        let line = SelectionLine {
+            base_pieces: Group::new(layers)?,
+            dash_pieces: Group::new(layers)?,
+            handle_pieces: Group::new(layers)?,
+            snap_pieces: Group::new(layers)?,
             base: None,
             base_tiny: None,
-            base_bound_tiny: false,
+            base_bound_tiny: None,
             dashes: None,
             handles: None,
             snap: None,
             placed: None,
-            placed_base: None,
-            placed_dashes: None,
-            placed_handles: None,
-            placed_snap: None,
-            handles_shown: false,
-            snap_shown: false,
             paints: 0,
             _targets: layers.targets.clone(),
-        })
+        };
+        attach_pieces(
+            &layers.selection,
+            line.visuals(),
+            "render: the selection line's pieces",
+        )?;
+        Ok(line)
     }
 }
 
 impl SelectionLine {
+    fn visuals(&self) -> impl Iterator<Item = &IDCompositionVisual> {
+        visual_order(
+            &self.base_pieces.visuals,
+            &self.handle_pieces.visuals,
+            &self.dash_pieces.visuals,
+            &self.snap_pieces.visuals,
+        )
+    }
+
     /// Paints any of the selection line's template surfaces whose look changed for `view` at
     /// `scale_percent`, `dim`, `dark` and `monitor_size`. Unchanged surfaces do nothing (so
     /// dragging, resizing or jumping paints zero pixels). Returns `true` if any surface was
@@ -260,7 +206,7 @@ impl SelectionLine {
             standard
         };
         let is_tiny = at.window != standard.window;
-        let look = Some((
+        let look = (
             scale_percent,
             dim.to_bits(),
             dark,
@@ -268,62 +214,56 @@ impl SelectionLine {
             view.shadow,
             view.outline_opacity.to_bits(),
             at.window.size(),
-        ));
+        );
         let slot = if is_tiny {
             &mut self.base_tiny
         } else {
             &mut self.base
         };
-        if slot.as_ref().is_none_or(|b| b.at.size != at.size) {
-            *slot = None;
-            self.placed = None;
-            self.placed_base = None;
-            let side = at.size.max(1) as u32;
-            let (target, surface) = renderer.virtual_surface_target(
-                layers,
-                Size { w: side, h: side },
-                &self.base_pieces,
-            )?;
-            *slot = Some(BaseSurface {
-                target,
-                surface,
-                at,
-                look: None,
-            });
-            self.base_bound_tiny = is_tiny;
-        }
-        let Some(b) = slot.as_mut() else {
-            return Ok(false);
-        };
-        if self.base_bound_tiny != is_tiny {
-            for vis in &self.base_pieces {
-                // SAFETY: plain call on live visual and surface of one device.
-                unsafe { vis.SetContent(&b.surface) }
+        let size = square(at);
+        let rebind = self.base_bound_tiny != Some(is_tiny)
+            && slot.as_ref().is_some_and(|s| s.target.size() == size);
+        let b = Template::bind(
+            slot,
+            renderer,
+            layers,
+            &self.base_pieces.visuals,
+            size,
+            at,
+            || {
+                self.placed = None;
+                self.base_pieces.placed = None;
+                self.base_bound_tiny = None;
+            },
+        )?;
+        if rebind {
+            // A cached surface can be ready but no longer bound. A partial rebind leaves
+            // neither base trustworthy, even if the next frame switches back.
+            self.base_bound_tiny = None;
+            self.base_pieces.placed = None;
+            let Some(layer) = &b.target.surface else {
+                unreachable!()
+            };
+            let surface = &layer.surface;
+            for vis in &self.base_pieces.visuals {
+                // SAFETY: Live visual and cached virtual surface of the same device.
+                unsafe { vis.SetContent(surface) }
                     .map_err(win("render: SelectionLine rebind base"))?;
             }
-            self.base_bound_tiny = is_tiny;
-            self.placed_base = None;
         }
-        if b.look == look {
-            return Ok(false);
-        }
-        b.look = None;
-        b.at = at;
-        let mut p = b.target.begin()?;
-        p.clear([0, 0, 0, 0]);
-        paint_selection_base(
-            &mut p,
-            at.window,
-            scale_percent,
-            dim,
-            dark,
-            view.thin,
-            view.shadow,
-            view.outline_opacity,
-        );
-        p.finish()?;
-        b.look = look;
-        Ok(true)
+        self.base_bound_tiny = Some(is_tiny);
+        b.paint(at, look, |p| {
+            paint_selection_base(
+                p,
+                at.window,
+                scale_percent,
+                dim,
+                dark,
+                view.thin,
+                view.shadow,
+                view.outline_opacity,
+            )
+        })
     }
 
     fn paint_dashes(
@@ -341,60 +281,53 @@ impl SelectionLine {
             w: spec.width.max(1),
             h: monitor_size.h.saturating_add(spec.period).max(1),
         };
-        let look = Some((spec.width, spec.dash, spec.gap, spec.alpha, monitor_size));
-        if self.dashes.as_ref().is_some_and(|d| {
-            d.horiz_size == horiz_size && d.vert_size == vert_size && d.look == look
-        }) {
-            return Ok(false);
-        }
-        if self
-            .dashes
-            .as_ref()
-            .is_none_or(|d| d.horiz_size != horiz_size || d.vert_size != vert_size)
-        {
-            self.dashes = None;
-            self.placed = None;
-            self.placed_dashes = None;
-            let (horiz, _) = renderer.virtual_surface_target(
-                layers,
-                horiz_size,
-                &[self.dash_pieces[0].clone(), self.dash_pieces[2].clone()],
-            )?;
-            let (vert, _) = renderer.virtual_surface_target(
-                layers,
-                vert_size,
-                &[self.dash_pieces[1].clone(), self.dash_pieces[3].clone()],
-            )?;
-            self.dashes = Some(DashSurfaces {
-                horiz,
-                vert,
-                horiz_size,
-                vert_size,
-                look: None,
-            });
-        }
-        let Some(d) = self.dashes.as_mut() else {
-            return Ok(false);
+        let look = (spec.width, spec.dash, spec.gap, spec.alpha, monitor_size);
+        let d = match &mut self.dashes {
+            Some(d) if d.horiz.size() == horiz_size && d.vert.size() == vert_size => d,
+            slot => {
+                *slot = None;
+                self.placed = None;
+                self.dash_pieces.placed = None;
+                let [top, right, bottom, left] = &self.dash_pieces.visuals;
+                let (horiz, _) = renderer.virtual_surface_target(
+                    layers,
+                    horiz_size,
+                    &[top.clone(), bottom.clone()],
+                )?;
+                let (vert, _) = renderer.virtual_surface_target(
+                    layers,
+                    vert_size,
+                    &[right.clone(), left.clone()],
+                )?;
+                slot.insert(DashSurfaces {
+                    horiz,
+                    vert,
+                    look: None,
+                })
+            }
         };
-        d.look = None;
-        let upload = |target: &mut Target, horizontal: bool, size: Size| -> Result<(), WinError> {
+        if d.look == Some(look) {
+            return Ok(false);
+        }
+        upload_dashes(&mut d.look, look, |horizontal| {
+            let target = if horizontal {
+                &mut d.horiz
+            } else {
+                &mut d.vert
+            };
+            let size = target.size();
             let len = if horizontal { size.w } else { size.h };
-            let bmp = paint_dash_strip(horizontal, spec, len);
-            let img = renderer.image(&bmp)?;
+            let img = renderer.image(&paint_dash_strip(horizontal, spec, len))?;
             let full = Rect {
-                left: 0,
-                top: 0,
                 right: size.w as i32,
                 bottom: size.h as i32,
+                ..Rect::default()
             };
             let mut p = target.begin()?;
             p.clear([0, 0, 0, 0]);
             p.bitmap_nearest(&img, full, RectF::from(full));
             p.finish()
-        };
-        upload(&mut d.horiz, true, horiz_size)?;
-        upload(&mut d.vert, false, vert_size)?;
-        d.look = look;
+        })?;
         Ok(true)
     }
 
@@ -406,45 +339,28 @@ impl SelectionLine {
         scale_percent: u32,
     ) -> Result<bool, WinError> {
         let at = handles_template_for(scale_percent, view.thin, view.handle_grow, view.rect.size());
-        let look = Some((
+        let look = (
             scale_percent,
             view.thin,
             view.handle_grow.to_bits(),
             view.handle_opacity.to_bits(),
             at.window.size(),
-        ));
-        if self
-            .handles
-            .as_ref()
-            .is_some_and(|h| h.at.size == at.size && h.look == look)
-        {
-            return Ok(false);
-        }
-        if self.handles.as_ref().is_none_or(|h| h.at.size != at.size) {
-            self.handles = None;
-            self.placed = None;
-            self.placed_handles = None;
-            let mut visuals = Vec::with_capacity(16);
-            visuals.extend(self.handle_halo_pieces.iter().cloned());
-            visuals.extend(self.handle_white_pieces.iter().cloned());
-            let (target, _) = renderer.virtual_surface_target(layers, at.size, &visuals)?;
-            self.handles = Some(HandlesSurface {
-                target,
-                at,
-                look: None,
-            });
-        }
-        let Some(h) = self.handles.as_mut() else {
-            return Ok(false);
-        };
-        h.look = None;
-        h.at = at;
-        let mut p = h.target.begin()?;
-        p.clear([0, 0, 0, 0]);
-        paint_selection_handles(&mut p, &at, view.handle_opacity);
-        p.finish()?;
-        h.look = look;
-        Ok(true)
+        );
+        let h = Template::bind(
+            &mut self.handles,
+            renderer,
+            layers,
+            &self.handle_pieces.visuals,
+            at.size,
+            at,
+            || {
+                self.placed = None;
+                self.handle_pieces.placed = None;
+            },
+        )?;
+        h.paint(at, look, |p| {
+            paint_selection_handles(p, &at, view.handle_opacity)
+        })
     }
 
     fn paint_snap(
@@ -457,38 +373,22 @@ impl SelectionLine {
         let Some(at) = selection_snap_template(scale_percent, view) else {
             return Ok(false);
         };
-        if self
-            .snap
-            .as_ref()
-            .is_some_and(|s| s.painted && s.at.size == at.size && s.at.look_key() == at.look_key())
-        {
-            return Ok(false);
+        let s = Template::bind(
+            &mut self.snap,
+            renderer,
+            layers,
+            &self.snap_pieces.visuals,
+            at.size,
+            at,
+            || {
+                self.placed = None;
+                self.snap_pieces.placed = None;
+            },
+        )?;
+        if s.at.look_key() != at.look_key() {
+            s.look = None;
         }
-        if self.snap.as_ref().is_none_or(|s| s.at.size != at.size) {
-            self.snap = None;
-            self.placed = None;
-            self.placed_snap = None;
-            let mut visuals = Vec::with_capacity(7);
-            visuals.extend(self.snap_edge_pieces.iter().cloned());
-            visuals.push(self.snap_bracket_piece.clone());
-            let (target, _) = renderer.virtual_surface_target(layers, at.size, &visuals)?;
-            self.snap = Some(SnapSurface {
-                target,
-                at,
-                painted: false,
-            });
-        }
-        let Some(s) = self.snap.as_mut() else {
-            return Ok(false);
-        };
-        s.painted = false;
-        s.at = at;
-        let mut p = s.target.begin()?;
-        p.clear([0, 0, 0, 0]);
-        paint_selection_snap(&mut p, &at);
-        p.finish()?;
-        s.painted = true;
-        Ok(true)
+        s.paint(at, (), |p| paint_selection_snap(p, &at))
     }
 
     /// Places the selection line round `local_rect` (window pixels) for `view` from the next
@@ -502,31 +402,21 @@ impl SelectionLine {
         scale_percent: u32,
         monitor_size: Size,
     ) -> Result<bool, WinError> {
-        let active_base = if self.base_bound_tiny {
-            self.base_tiny.as_ref()
-        } else {
-            self.base.as_ref()
+        let base = match self.base_bound_tiny {
+            Some(true) => &self.base_tiny,
+            Some(false) => &self.base,
+            None => return Ok(false),
         };
-        let Some(base) = active_base else {
-            return Ok(false);
-        };
-        let mut changed = false;
-
-        let base_pieces = if local_rect.is_empty() {
-            [EMPTY_PIECE; 8]
-        } else {
+        let Some(base) = base else { return Ok(false) };
+        let visible = !local_rect.is_empty();
+        let base = if visible {
             line_pieces(&base.at, local_rect)
+        } else {
+            [LinePiece::empty(); 8]
         };
-        if self.placed_base.as_ref() != Some(&base_pieces) {
-            let prev = self.placed_base.take();
-            for (i, (visual, piece)) in self.base_pieces.iter().zip(&base_pieces).enumerate() {
-                set_piece(visual, piece, prev.as_ref().map(|old| &old[i]))
-                    .map_err(win("render: SelectionLine::place (base)"))?;
-            }
-            self.placed_base = Some(base_pieces);
-            changed = true;
-        }
-
+        let mut changed = self
+            .base_pieces
+            .place(base, |p, i| (&p[i], "render: SelectionLine::place (base)"))?;
         let spec = selection_dash_spec(
             scale_percent,
             view.thin,
@@ -534,103 +424,51 @@ impl SelectionLine {
             view.step,
             view.outline_opacity,
         );
-        let dash_pieces = selection_dash_pieces(&spec, local_rect, monitor_size);
-        if self.placed_dashes.as_ref() != Some(&dash_pieces) {
-            let prev = self.placed_dashes.take();
-            for (i, (visual, piece)) in self.dash_pieces.iter().zip(&dash_pieces).enumerate() {
-                set_piece(visual, piece, prev.as_ref().map(|old| &old[i]))
-                    .map_err(win("render: SelectionLine::place (dashes)"))?;
-            }
-            self.placed_dashes = Some(dash_pieces);
-            changed = true;
-        }
-
-        if view.handles && view.handle_opacity > 0.0 && !local_rect.is_empty() {
+        changed |= self.dash_pieces.place(
+            selection_dash_pieces(&spec, local_rect, monitor_size),
+            |p, i| (&p[i], "render: SelectionLine::place (dashes)"),
+        )?;
+        if visible && view.handles && view.handle_opacity > 0.0 {
             if let Some(h) = &self.handles {
-                let handle_pieces = selection_handle_pieces(&h.at, local_rect);
-                if self.placed_handles.as_ref() != Some(&handle_pieces) {
-                    let prev = self.placed_handles.take();
-                    self.handles_shown = true;
-                    for (i, (visual, piece)) in self
-                        .handle_halo_pieces
-                        .iter()
-                        .zip(&handle_pieces.halo)
-                        .enumerate()
-                    {
-                        set_piece(visual, piece, prev.as_ref().map(|old| &old.halo[i]))
-                            .map_err(win("render: SelectionLine::place (handle halo)"))?;
-                    }
-                    for (i, (visual, piece)) in self
-                        .handle_white_pieces
-                        .iter()
-                        .zip(&handle_pieces.white)
-                        .enumerate()
-                    {
-                        set_piece(visual, piece, prev.as_ref().map(|old| &old.white[i]))
-                            .map_err(win("render: SelectionLine::place (handle white)"))?;
-                    }
-                    self.placed_handles = Some(handle_pieces);
-                    changed = true;
-                }
+                changed |= self.handle_pieces.place(
+                    selection_handle_pieces(&h.at, local_rect),
+                    |p, i| {
+                        if i < 8 {
+                            (&p.halo[i], "render: SelectionLine::place (handle halo)")
+                        } else {
+                            (
+                                &p.white[i - 8],
+                                "render: SelectionLine::place (handle white)",
+                            )
+                        }
+                    },
+                )?;
             }
-        } else if self.handles_shown {
-            self.placed_handles = None;
-            for visual in self
-                .handle_halo_pieces
-                .iter()
-                .chain(&self.handle_white_pieces)
-            {
-                // SAFETY: plain call on a live visual; empty clip hides the handle piece.
-                unsafe { visual.SetClip2(&D2D_RECT_F::default()) }
-                    .map_err(win("render: SelectionLine::place (clear handles)"))?;
-            }
-            self.handles_shown = false;
-            changed = true;
+        } else {
+            changed |= self
+                .handle_pieces
+                .clear("render: SelectionLine::place (clear handles)")?;
         }
-
-        if view.handles
+        if visible
+            && view.handles
             && view.snap.is_some()
-            && !local_rect.is_empty()
-            && let Some(s) = self.snap.as_ref().filter(|s| s.painted)
+            && let Some(s) = self.snap.as_ref().filter(|s| s.look.is_some())
         {
-            let snap_pieces = selection_snap_pieces(&s.at, local_rect);
-            if self.placed_snap.as_ref() != Some(&snap_pieces) {
-                let prev = self.placed_snap.take();
-                self.snap_shown = true;
-                for (i, (visual, piece)) in self
-                    .snap_edge_pieces
-                    .iter()
-                    .zip(&snap_pieces.edges)
-                    .enumerate()
-                {
-                    set_piece(visual, piece, prev.as_ref().map(|old| &old.edges[i]))
-                        .map_err(win("render: SelectionLine::place (snap edges)"))?;
-                }
-                set_piece(
-                    &self.snap_bracket_piece,
-                    &snap_pieces.bracket,
-                    prev.as_ref().map(|old| &old.bracket),
-                )
-                .map_err(win("render: SelectionLine::place (snap bracket)"))?;
-                self.placed_snap = Some(snap_pieces);
-                changed = true;
-            }
-        } else if self.snap_shown {
-            self.placed_snap = None;
-            for visual in self
-                .snap_edge_pieces
-                .iter()
-                .chain(std::iter::once(&self.snap_bracket_piece))
-            {
-                // SAFETY: plain call on a live visual; empty clip hides the snap piece.
-                unsafe { visual.SetClip2(&D2D_RECT_F::default()) }
-                    .map_err(win("render: SelectionLine::place (clear snap)"))?;
-            }
-            self.snap_shown = false;
-            changed = true;
+            changed |=
+                self.snap_pieces
+                    .place(selection_snap_pieces(&s.at, local_rect), |p, i| {
+                        if i < 6 {
+                            (&p.edges[i], "render: SelectionLine::place (snap edges)")
+                        } else {
+                            (&p.bracket, "render: SelectionLine::place (snap bracket)")
+                        }
+                    })?;
+        } else {
+            changed |= self
+                .snap_pieces
+                .clear("render: SelectionLine::place (clear snap)")?;
         }
-
-        self.placed = (!local_rect.is_empty()).then_some(local_rect);
+        self.placed = visible.then_some(local_rect);
         #[cfg(any(test, feature = "test-support"))]
         layers.note_selection_placed(self.placed);
         #[cfg(not(any(test, feature = "test-support")))]
@@ -659,10 +497,10 @@ impl SelectionLine {
     /// until [`SelectionLine::release`] drops them on idle.
     pub fn hide(&mut self) {
         self.placed = None;
-        self.placed_base = None;
-        self.placed_dashes = None;
-        self.placed_handles = None;
-        self.placed_snap = None;
+        self.base_pieces.placed = None;
+        self.dash_pieces.placed = None;
+        self.handle_pieces.placed = None;
+        self.snap_pieces.placed = None;
     }
 
     /// Marks every template surface as unknown (e.g. theme or DPI change) so it repaints
@@ -681,7 +519,7 @@ impl SelectionLine {
             h.look = None;
         }
         if let Some(s) = &mut self.snap {
-            s.painted = false;
+            s.look = None;
         }
         self.hide();
     }
@@ -690,7 +528,7 @@ impl SelectionLine {
     /// visual binding on idle. Returns `Ok(true)` so callers commit the visual tree update.
     pub fn release(&mut self, layers: &Layers) -> Result<bool, WinError> {
         self.hide();
-        self.base_bound_tiny = false;
+        self.base_bound_tiny = None;
         let dashes = self.dashes.take();
         for target in [
             self.base.take().as_ref().map(|b| &b.target),
@@ -705,17 +543,9 @@ impl SelectionLine {
         {
             let _ = target.trim_surface(&[]);
         }
-        self.handles_shown = false;
-        self.snap_shown = false;
-        for visual in self
-            .base_pieces
-            .iter()
-            .chain(&self.handle_halo_pieces)
-            .chain(&self.dash_pieces)
-            .chain(&self.snap_edge_pieces)
-            .chain(&self.handle_white_pieces)
-            .chain(std::iter::once(&self.snap_bracket_piece))
-        {
+        self.handle_pieces.shown = false;
+        self.snap_pieces.shown = false;
+        for visual in self.visuals() {
             // SAFETY: plain calls on live visuals of this device.
             unsafe {
                 let _ = visual.SetContent(None::<&windows::core::IUnknown>);
@@ -729,5 +559,68 @@ impl SelectionLine {
         }
         layers.hide_selection()?;
         Ok(true)
+    }
+}
+
+// The handle halos sit below the dashes. White handles cover the luminous edges,
+// but the accent bracket must still be visible on top of them.
+fn visual_order<'a, V>(
+    base: &'a [V; 8],
+    handles: &'a [V; 16],
+    dashes: &'a [V; 4],
+    snap: &'a [V; 7],
+) -> impl Iterator<Item = &'a V> {
+    let (halo, white) = handles.split_at(8);
+    let (edges, bracket) = snap.split_at(6);
+    base.iter()
+        .chain(halo)
+        .chain(dashes)
+        .chain(edges)
+        .chain(white)
+        .chain(bracket)
+}
+
+fn upload_dashes<K, E>(
+    look: &mut Option<K>,
+    next: K,
+    mut upload: impl FnMut(bool) -> Result<(), E>,
+) -> Result<(), E> {
+    *look = None;
+    upload(true)?;
+    upload(false)?;
+    *look = Some(next);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn second_dash_failure_leaves_neither_strip_ready() {
+        let mut look = Some(1);
+        let mut calls = Vec::new();
+        let result = upload_dashes(&mut look, 2, |horizontal| {
+            calls.push(horizontal);
+            horizontal.then_some(()).ok_or("vertical failed")
+        });
+        assert_eq!(result, Err("vertical failed"));
+        assert_eq!(calls, [true, false]);
+        assert_eq!(look, None);
+        let retry = upload_dashes(&mut look, 2, |horizontal| {
+            calls.push(horizontal);
+            Ok::<_, ()>(())
+        });
+        assert_eq!(retry, Ok(()));
+        assert_eq!(calls, [true, false, true, false]);
+        assert_eq!(look, Some(2));
+    }
+
+    #[test]
+    fn snap_edges_go_under_white_handles_and_bracket_above() {
+        let order: Vec<_> = visual_order(b"bbbbbbbb", b"hhhhhhhhwwwwwwww", b"dddd", b"eeeeeea")
+            .copied()
+            .collect();
+        assert_eq!(order, b"bbbbbbbbhhhhhhhhddddeeeeeewwwwwwwwa".as_slice());
     }
 }

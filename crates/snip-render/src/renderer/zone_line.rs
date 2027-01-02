@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::D2D1_BRUSH_PROPERTIES;
 use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
 
-use super::{Layers, Renderer, Target, Targets, win};
+use super::{Layers, Painter, Renderer, Target, Targets, win};
 use crate::overlay::{LinePiece, LineTemplate, line_pieces, line_template, paint_highlight};
 
 /// The zone line of one overlay window ([`Renderer::zone_line`]).
@@ -23,7 +23,7 @@ pub struct ZoneLine {
     /// Its pieces, children of the layers' highlight layer, in [`line_pieces`]' order.
     pieces: [IDCompositionVisual; 8],
     /// The surface the pieces show, once made, and what it holds.
-    template: Option<Template>,
+    template: Option<Template<LineTemplate, ZoneLook>>,
     /// Where the pieces show the line now (window pixels); `None`: not placed since the
     /// template was painted.
     placed: Option<Rect>,
@@ -31,12 +31,93 @@ pub struct ZoneLine {
     _targets: Targets,
 }
 
-struct Template {
-    target: Target,
-    at: LineTemplate,
-    /// The look painted (scale, dim's bits, dark theme); `None`: nothing painted, or
-    /// forgotten.
-    look: Option<(u32, u32, bool)>,
+/// Scale, dim bits and dark theme. The whole zone template must match too.
+type ZoneLook = (u32, u32, bool);
+
+pub(super) fn pieces<const N: usize>(
+    layers: &Layers,
+) -> Result<[IDCompositionVisual; N], WinError> {
+    let mut visuals = [const { None }; N];
+    for slot in &mut visuals {
+        // SAFETY: A plain call on a live device.
+        *slot = Some(unsafe { layers.device.CreateVisual() }.map_err(win("render: CreateVisual"))?);
+    }
+    Ok(visuals.map(|slot| match slot {
+        Some(v) => v,
+        None => unreachable!(),
+    }))
+}
+
+pub(super) fn attach_pieces<'a>(
+    parent: &IDCompositionVisual,
+    visuals: impl IntoIterator<Item = &'a IDCompositionVisual>,
+    what: &'static str,
+) -> Result<(), WinError> {
+    for p in visuals {
+        // SAFETY: Each clipped child goes in front of its siblings on the same live device.
+        unsafe {
+            p.SetClip2(&D2D_RECT_F::default())
+                .and_then(|()| parent.AddVisual(p, false, None::<&IDCompositionVisual>))
+        }
+        .map_err(win(what))?;
+    }
+    Ok(())
+}
+
+pub(super) struct Template<A, K> {
+    pub(super) target: Target,
+    pub(super) at: A,
+    pub(super) look: Option<K>,
+}
+
+impl<A, K: PartialEq> Template<A, K> {
+    pub(super) fn bind<'a>(
+        slot: &'a mut Option<Self>,
+        renderer: &Renderer,
+        layers: &Layers,
+        visuals: &[IDCompositionVisual],
+        size: Size,
+        at: A,
+        invalidate: impl FnOnce(),
+    ) -> Result<&'a mut Self, WinError> {
+        if slot.as_ref().is_none_or(|s| s.target.size() != size) {
+            *slot = None;
+            invalidate();
+            let (target, _) = renderer.virtual_surface_target(layers, size, visuals)?;
+            *slot = Some(Self {
+                target,
+                at,
+                look: None,
+            });
+        }
+        let Some(template) = slot else { unreachable!() };
+        Ok(template)
+    }
+
+    pub(super) fn paint(
+        &mut self,
+        at: A,
+        key: K,
+        draw: impl FnOnce(&mut Painter<'_>),
+    ) -> Result<bool, WinError> {
+        if self.look.as_ref() == Some(&key) {
+            return Ok(false);
+        }
+        // A failed begin or finish makes even the previous contents unknown.
+        self.look = None;
+        self.at = at;
+        let mut p = self.target.begin()?;
+        p.clear([0, 0, 0, 0]);
+        draw(&mut p);
+        p.finish()?;
+        self.look = Some(key);
+        Ok(true)
+    }
+}
+
+pub(super) fn square(at: LineTemplate) -> Size {
+    let side = at.size.max(1) as u32;
+    Size { w: side, h: side }
 }
 
 impl Renderer {
@@ -44,12 +125,8 @@ impl Renderer {
     /// with nothing to show until it is painted ([`ZoneLine::paint`]) and placed.
     pub fn zone_line(&self, layers: &Layers) -> Result<ZoneLine, WinError> {
         self.dev().check()?;
-        let pieces = super::selection_line::pieces(layers)?;
-        super::selection_line::attach_pieces(
-            &layers.highlight,
-            &pieces,
-            "render: the zone line's pieces",
-        )?;
+        let pieces = pieces(layers)?;
+        attach_pieces(&layers.highlight, &pieces, "render: the zone line's pieces")?;
         Ok(ZoneLine {
             pieces,
             template: None,
@@ -72,38 +149,26 @@ impl ZoneLine {
         dark: bool,
     ) -> Result<bool, WinError> {
         let at = line_template(scale_percent);
-        let look = Some((scale_percent, dim.to_bits(), dark));
-        if self
-            .template
-            .as_ref()
-            .is_some_and(|t| t.at == at && t.look == look)
-        {
-            return Ok(false);
-        }
-        if self.template.as_ref().is_none_or(|t| t.at != at) {
+        // A new zone template needs fresh bindings even if its outer size is unchanged.
+        if self.template.as_ref().is_some_and(|t| t.at != at) {
             self.template = None;
-            self.placed = None;
-            let side = at.size.max(1) as u32;
-            let (target, _) =
-                renderer.virtual_surface_target(layers, Size { w: side, h: side }, &self.pieces)?;
-            self.template = Some(Template {
-                target,
-                at,
-                look: None,
-            });
         }
-        let Some(t) = self.template.as_mut() else {
-            return Ok(false);
-        };
-        // Whatever fails from here, what it holds is unknown.
-        t.look = None;
-        let mut p = t.target.begin()?;
-        p.clear([0, 0, 0, 0]);
-        paint_highlight(&mut p, at.window, scale_percent, dim, dark);
-        p.finish()?;
-        t.look = look;
-        self.placed = None;
-        Ok(true)
+        let t = Template::bind(
+            &mut self.template,
+            renderer,
+            layers,
+            &self.pieces,
+            square(at),
+            at,
+            || self.placed = None,
+        )?;
+        let painted = t.paint(at, (scale_percent, dim.to_bits(), dark), |p| {
+            paint_highlight(p, at.window, scale_percent, dim, dark)
+        })?;
+        if painted {
+            self.placed = None;
+        }
+        Ok(painted)
     }
 
     /// Shows the line round `rect` (window pixels) from the next commit: its pieces moved
@@ -121,10 +186,9 @@ impl ZoneLine {
         // old pieces from the last successful placement. If a call fails
         // midway, the next placement must set every property again.
         let previous = self.placed.take().map(|r| line_pieces(&t.at, r));
-        for (i, (visual, piece)) in self.pieces.iter().zip(&pieces).enumerate() {
-            set_piece(visual, piece, previous.as_ref().map(|old| &old[i]))
-                .map_err(win("render: ZoneLine::place"))?;
-        }
+        set_pieces(&self.pieces, &pieces, previous.as_ref(), |p, i| {
+            (&p[i], "render: ZoneLine::place")
+        })?;
         self.placed = Some(rect);
         Ok(true)
     }
@@ -164,8 +228,21 @@ impl ZoneLine {
     }
 }
 
+pub(super) fn set_pieces<const N: usize, P>(
+    visuals: &[IDCompositionVisual; N],
+    pieces: &P,
+    previous: Option<&P>,
+    get: impl Fn(&P, usize) -> (&LinePiece, &'static str),
+) -> Result<(), WinError> {
+    for (i, visual) in visuals.iter().enumerate() {
+        let (piece, what) = get(pieces, i);
+        set_piece(visual, piece, previous.map(|old| get(old, i).0)).map_err(win(what))?;
+    }
+    Ok(())
+}
+
 /// One piece of the line shows its part of the template where [`LinePiece`] puts it.
-pub(super) fn set_piece(
+fn set_piece(
     visual: &IDCompositionVisual,
     piece: &LinePiece,
     previous: Option<&LinePiece>,
