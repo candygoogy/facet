@@ -1701,8 +1701,6 @@ impl Home {
         let paused = self.paused;
         let core = Arc::clone(&self.core);
         MenuButton::new("more", MORE, MORE_NAME)
-            .compact()
-            .dim_when_inactive()
             .debug_selector(|| MORE_SELECTOR.into())
             .facet_menu(Anchor::TopRight, menu::MORE_WIDTH, move |cx| {
                 let toggle = home.clone();
@@ -1760,12 +1758,8 @@ impl Home {
             .map(|(_, label)| SharedString::new_static(label));
         let home = cx.entity().downgrade();
         FacetSelect::new("home-delay", DELAY_NAME)
-            .quiet()
-            .anchor(Anchor::TopRight)
-            .tnum()
+            .delay(delay_fraction(secs))
             .selected(Some(self.delay_ix))
-            .armed(secs > 0)
-            .dial(delay_fraction(secs))
             .test_selector(DELAY_SELECTOR)
             .lazy_items(label, move |_| {
                 DELAYS

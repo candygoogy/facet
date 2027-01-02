@@ -1,36 +1,30 @@
-//! A button that opens Facet's floating menu ([`crate::widgets::facet_menu`]): the subtle
-//! "…" of a command bar, the standard "…" beside a card's buttons, or the chevron half of a
-//! split button on the accent. Every command menu in Facet opens this way, as the tray menu
-//! does: one surface, fading in and sliding 8 DIPs down from its button over 167 ms.
+//! Home's title bar and split button and Settings' folder button use the same popup.
+//! Match the tray's command menus with an 8 DIP slide and a shorter fade.
 
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, Div, Edges, ElementId, Hsla, InteractiveElement, Interactivity,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, RenderOnce, Role, SharedString,
-    Stateful, StatefulInteractiveElement, StyleRefinement, Styled, Window, anchored, canvas,
-    deferred, div, point, px,
+    Anchor, App, Div, ElementId, Hsla, InteractiveElement, Interactivity, IntoElement,
+    ParentElement, RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Window, div, px,
 };
 
-use crate::theme::{RADIUS_CONTROL, palette};
-use crate::widgets::controls::{
-    ACCENT_HOVER, ACCENT_PRESS, control_bevel, focus_ring, shows_focus,
-};
-use crate::widgets::facet_menu::{MenuEntry, Opening, PopupSlot, render_surface, trigger_actions};
+use crate::theme::{Palette, RADIUS_CONTROL, palette};
+use crate::widgets::controls::{ACCENT_HOVER, ACCENT_PRESS, control_bevel};
+use crate::widgets::facet_menu::{MenuEntry, Popup, step_enabled};
 use crate::widgets::icon::glyph;
-use crate::widgets::motion::{chevron_dip, faded, set_hover_field, track_pressed_field};
+use crate::widgets::motion::{chevron_dip, faded};
 use crate::widgets::tooltip::{tip, tip_delay_in};
 
 /// Builds a menu's entries whenever the menu is open.
 type EntriesBuilder = Rc<dyn Fn(&App) -> Vec<MenuEntry>>;
 
 /// How a [`MenuButton`] looks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuButtonKind {
-    /// No fill until the pointer comes: the "…" at the end of a command bar.
-    #[default]
-    Subtle,
+    /// Sized to sit beside Back and the caption buttons. Its glyph dims with the inactive bar.
+    TitleBar,
     /// The chevron half of a split button whose fill (the accent) is its parent's.
     SplitAccent,
     /// A standard push button's fill and edge: the "…" beside a card's other buttons.
@@ -38,22 +32,16 @@ pub enum MenuButtonKind {
 }
 
 /// A button that opens a unified Facet menu through [`MenuButton::facet_menu`].
-#[derive(IntoElement)]
 pub struct MenuButton {
     id: ElementId,
     base: Stateful<Div>,
     kind: MenuButtonKind,
     glyph: &'static str,
-    glyph_size: f32,
-    compact: bool,
-    dim_inactive: bool,
     name: SharedString,
-    open: bool,
-    children: Vec<AnyElement>,
 }
 
 impl MenuButton {
-    /// A button showing the glyph `code`, named `name` for screen readers.
+    /// A title-bar button named `name` for screen readers.
     pub fn new(
         id: impl Into<ElementId>,
         code: &'static str,
@@ -63,40 +51,15 @@ impl MenuButton {
         MenuButton {
             base: div().id(id.clone()),
             id,
-            kind: MenuButtonKind::Subtle,
+            kind: MenuButtonKind::TitleBar,
             glyph: code,
-            glyph_size: 16.0,
-            compact: false,
-            dim_inactive: false,
             name: name.into(),
-            open: false,
-            children: Vec::new(),
         }
-    }
-
-    /// Compact `32×28` title-bar button size (`14 px` glyph) centred cleanly inside a `32`-DIP
-    /// WinUI 3 title bar alongside `40×28` Back and `46×32` caption buttons.
-    pub(crate) fn compact(mut self) -> MenuButton {
-        self.compact = true;
-        if self.kind != MenuButtonKind::SplitAccent {
-            self.glyph_size = 14.0;
-        }
-        self
-    }
-
-    /// Dims the button's glyph to [`crate::widgets::title_bar::DEACTIVATED_OPACITY`] (`0.5`)
-    /// when the window is inactive (unless hovered, pressed, or open), matching title-bar chrome.
-    pub(crate) fn dim_when_inactive(mut self) -> MenuButton {
-        self.dim_inactive = true;
-        self
     }
 
     /// Its look.
     pub fn kind(mut self, kind: MenuButtonKind) -> MenuButton {
         self.kind = kind;
-        if kind == MenuButtonKind::SplitAccent {
-            self.glyph_size = 10.0;
-        }
         self
     }
 
@@ -125,226 +88,100 @@ pub struct FacetMenuButton {
     entries: EntriesBuilder,
 }
 
-/// Index of the first (or last, when `from_end`) enabled item in `entries`.
-fn initial_enabled_ix(entries: &[MenuEntry], from_end: bool) -> Option<usize> {
-    let items: Vec<bool> = entries
-        .iter()
-        .filter_map(|e| match e {
-            MenuEntry::Item(it) => Some(it.disabled),
-            MenuEntry::Separator => None,
-        })
-        .collect();
-    if from_end {
-        items.iter().rposition(|disabled| !disabled)
-    } else {
-        items.iter().position(|disabled| !disabled)
-    }
-}
-
-impl RenderOnce for FacetMenuButton {
-    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let id = self.button.id.clone();
-        let slot =
-            window.use_keyed_state(ElementId::from((id.clone(), "menu-slot")), cx, |_, cx| {
-                PopupSlot::new(cx)
-            });
-        let open = slot.read(cx).open;
-        let bounds_cell = Rc::clone(&slot.read(cx).trigger_bounds);
-        self.button.open = open;
-
-        let slot_click = slot.clone();
-        let slot_key = slot.clone();
-        let entries_key = Rc::clone(&self.entries);
-        let entries_a11y = Rc::clone(&self.entries);
-        let trigger = self
-            .button
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                cx.stop_propagation();
-                slot_click.update(cx, |s, cx| s.click_trigger(open, None, window, cx));
-                window.refresh();
-            })
-            .on_key_down(move |e: &KeyDownEvent, window, cx| {
-                let from_end = match e.keystroke.key.as_str() {
-                    "enter" | "space" | "down" => false,
-                    "up" => true,
-                    _ => return,
-                };
-                cx.stop_propagation();
-                let first = initial_enabled_ix(&entries_key(cx), from_end);
-                slot_key.update(cx, |s, cx| s.open_with(first, window, cx));
-                window.refresh();
-            })
-            .map(|this| {
-                trigger_actions(this, &slot, move |cx| {
-                    initial_enabled_ix(&entries_a11y(cx), false)
-                })
-            })
-            .child(
-                canvas(
-                    move |bounds, _, _| {
-                        bounds_cell.set(bounds);
-                    },
-                    |_, (), _, _| {},
-                )
-                .absolute()
-                .inset_0(),
-            );
-
-        // Open, or fading away after it closed.
-        let popup = slot
-            .read(cx)
-            .shown
-            .then(|| {
-                let b = slot.read(cx).trigger_bounds.get();
-                let pos = match self.anchor {
-                    Anchor::TopRight => point(b.right(), b.bottom() + px(4.0)),
-                    _ => point(b.left(), b.bottom() + px(4.0)),
-                };
-                let entries = (self.entries)(cx);
-                render_surface(
-                    &id,
-                    &slot,
-                    entries,
-                    self.width,
-                    Opening::Command,
-                    crate::widgets::facet_menu::MenuMetrics::Facet,
-                    false,
-                    window,
-                    cx,
-                )
-                .map(|surface| {
-                    deferred(
-                        anchored()
-                            .anchor(self.anchor)
-                            .position(pos)
-                            .snap_to_window_with_margin(Edges::all(px(8.0)))
-                            .child(surface),
-                    )
-                    .with_priority(1)
-                })
-            })
-            .flatten();
-
-        div()
-            .flex_none()
-            .child(trigger)
-            .when_some(popup, |this, p| this.child(p))
-    }
-}
-
-impl Styled for MenuButton {
-    fn style(&mut self) -> &mut StyleRefinement {
-        self.base.style()
-    }
-}
-
 impl InteractiveElement for MenuButton {
     fn interactivity(&mut self) -> &mut Interactivity {
         self.base.interactivity()
     }
 }
 
-impl StatefulInteractiveElement for MenuButton {}
-impl ParentElement for MenuButton {
-    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.children.extend(elements);
+impl RenderOnce for FacetMenuButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let popup = Popup::command(self.button.id.clone(), self.anchor, self.width, window, cx);
+        let button = self.button.render(&popup, window, cx);
+        let entries = self.entries.clone();
+        let trigger = popup.trigger(
+            button,
+            move |cx, last| {
+                let entries = entries(cx);
+                let disabled = entries.iter().filter_map(|entry| match entry {
+                    MenuEntry::Item(item) => Some(item.disabled),
+                    MenuEntry::Separator => None,
+                });
+                step_enabled(disabled, None, !last)
+            },
+            cx,
+        );
+        popup.render(trigger, false, move |cx| (self.entries)(cx), window, cx)
     }
 }
 
-impl RenderOnce for MenuButton {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+impl MenuButton {
+    fn fill(
+        &self,
+        hovered: bool,
+        open: bool,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (Hsla, Hsla) {
+        let (rest, hover, pressed, lit) = match self.kind {
+            MenuButtonKind::TitleBar => (
+                p.quiet_hover.opacity(0.),
+                p.quiet_hover,
+                p.quiet_pressed,
+                p.quiet,
+            ),
+            MenuButtonKind::Standard => (p.ctrl, p.ctrl_hover, p.ctrl_pressed, p.ctrl_hover),
+            MenuButtonKind::SplitAccent => {
+                let veil = if p.dark { Hsla::black() } else { Hsla::white() };
+                (
+                    veil.opacity(0.),
+                    veil.opacity(ACCENT_HOVER),
+                    veil.opacity(ACCENT_PRESS),
+                    veil.opacity(0.14),
+                )
+            }
+        };
+        let target = if open {
+            lit
+        } else if hovered {
+            hover
+        } else {
+            rest
+        };
+        // Rest, hover and open share one 83 ms fade so each can interrupt the others.
+        let channel = if self.kind == MenuButtonKind::Standard {
+            "button-fill"
+        } else {
+            "quiet-fill"
+        };
+        (faded(&self.id, channel, target, window, cx), pressed)
+    }
+
+    fn render(self, popup: &Popup, window: &mut Window, cx: &mut App) -> Stateful<Div> {
         let p = palette(cx);
-        let id = self.id;
-        let slot =
-            window.use_keyed_state(ElementId::from((id.clone(), "menu-slot")), cx, |_, cx| {
-                PopupSlot::new(cx)
-            });
-        let (hovered, is_pressed, slot_focus) = {
-            let s = slot.read(cx);
-            (
-                s.trigger_hovered,
-                s.trigger_pressed,
-                s.trigger_focus.clone(),
-            )
-        };
-        let focus = slot_focus.tab_stop(true);
-        let ring = shows_focus(&focus, window);
-        let open = self.open;
+        let open = popup.open(cx);
+        let state = popup.slot.read(cx);
+        let hovered = state.trigger_hovered;
+        let is_pressed = state.trigger_pressed;
         let standard = self.kind == MenuButtonKind::Standard;
-        let (radius, text, hover_fill, pressed, lit_fill): (f32, Hsla, Hsla, Hsla, Hsla) =
-            match self.kind {
-                MenuButtonKind::Subtle => (
-                    RADIUS_CONTROL,
-                    p.text,
-                    p.quiet_hover,
-                    p.quiet_pressed,
-                    p.quiet,
-                ),
-                MenuButtonKind::Standard => (
-                    RADIUS_CONTROL,
-                    p.text,
-                    p.ctrl_hover,
-                    p.ctrl_pressed,
-                    p.ctrl_hover,
-                ),
-                MenuButtonKind::SplitAccent => {
-                    let veil = if p.dark { Hsla::black() } else { Hsla::white() };
-                    (
-                        0.0,
-                        p.on_accent,
-                        veil.opacity(ACCENT_HOVER),
-                        veil.opacity(ACCENT_PRESS),
-                        veil.opacity(0.14),
-                    )
-                }
-            };
-        // Open, hovered and at rest blend into one another (83 ms). Only run the transition
-        // this button kind renders.
-        let fill = if standard {
-            faded(
-                &id,
-                "button-fill",
-                if hovered || open {
-                    p.ctrl_hover
-                } else {
-                    p.ctrl
-                },
-                window,
-                cx,
-            )
+        let split = self.kind == MenuButtonKind::SplitAccent;
+        let (fill, pressed) = self.fill(hovered, open, &p, window, cx);
+        let chevron_y = if split {
+            chevron_dip(&self.id, is_pressed, window, cx)
         } else {
-            faded(
-                &id,
-                "quiet-fill",
-                if open {
-                    lit_fill
-                } else if hovered {
-                    hover_fill
-                } else {
-                    hover_fill.opacity(0.0)
-                },
-                window,
-                cx,
-            )
-        };
-        let show_std_bevel = standard && !is_pressed;
-        let chevron_y = if self.kind == MenuButtonKind::SplitAccent {
-            chevron_dip(&id, is_pressed, window, cx)
-        } else {
-            0.0
+            0.
         };
         let delay = tip_delay_in(cx);
-        let hc_lit = p.high_contrast
-            && self.kind != MenuButtonKind::SplitAccent
-            && (hovered || is_pressed || (standard && open));
-        let fg = if hc_lit {
+        let fg = if split || p.high_contrast && (hovered || is_pressed || (standard && open)) {
             p.on_accent
-        } else if is_pressed && self.kind != MenuButtonKind::SplitAccent {
+        } else if is_pressed {
             p.text_secondary
         } else {
-            text
+            p.text
         };
-        let glyph_alpha = if self.dim_inactive
+        let title = self.kind == MenuButtonKind::TitleBar;
+        let glyph_alpha = if title
             && !p.high_contrast
             && !window.is_window_active()
             && !hovered
@@ -355,10 +192,11 @@ impl RenderOnce for MenuButton {
         } else {
             1.0
         };
-        let height = if self.compact && self.kind != MenuButtonKind::SplitAccent {
-            28.0
-        } else {
-            32.0
+        let height = if title { 28. } else { 32. };
+        let glyph_size = match self.kind {
+            MenuButtonKind::SplitAccent => 10.,
+            MenuButtonKind::TitleBar => 14.,
+            MenuButtonKind::Standard => 16.,
         };
         self.base
             .relative()
@@ -367,52 +205,33 @@ impl RenderOnce for MenuButton {
             .items_center()
             .justify_center()
             .h(px(height))
-            .map(|this| match self.kind {
-                MenuButtonKind::Subtle | MenuButtonKind::Standard => {
-                    this.w(px(32.0)).rounded(px(radius))
+            .map(|this| {
+                if split {
+                    this.w(px(28.)).rounded_r(px(RADIUS_CONTROL))
+                } else {
+                    this.w(px(32.)).rounded(px(RADIUS_CONTROL))
                 }
-                MenuButtonKind::SplitAccent => this.w(px(28.0)).rounded_r(px(RADIUS_CONTROL)),
             })
             .text_color(fg)
-            .cursor_pointer()
             .role(Role::Button)
             .aria_label(self.name.clone())
             .aria_expanded(open)
             // An icon-only button names itself after the pointer rests on it.
-            .when(self.kind != MenuButtonKind::SplitAccent && !open, |this| {
+            .when(!split && !open, |this| {
                 this.tooltip(tip(self.name.clone()))
                     .tooltip_show_delay(delay)
-            })
-            .track_focus(&focus)
-            .on_hover(set_hover_field(
-                slot.clone(),
-                |s| s.trigger_hovered,
-                |s, b| s.trigger_hovered = b,
-            ))
-            .map(|this| {
-                track_pressed_field(
-                    this,
-                    &slot,
-                    |s| s.trigger_pressed,
-                    |s, b| s.trigger_pressed = b,
-                    true,
-                )
             })
             .when(standard, |this| {
                 this.border_1()
                     .border_color(p.ctrl_stroke)
-                    .when(show_std_bevel, |this| this.shadow(control_bevel(&p)))
+                    .when(!is_pressed, |this| this.shadow(control_bevel(&p)))
             })
-            .map(|this| {
-                if standard || fill.a > 0.0 {
-                    this.bg(if is_pressed { pressed } else { fill })
-                } else {
-                    this
-                }
+            .when(standard || fill.a > 0., |this| {
+                this.bg(if is_pressed { pressed } else { fill })
             })
             .active(move |s| {
                 let s = s.bg(pressed).shadow(Vec::new());
-                if self.kind == MenuButtonKind::SplitAccent {
+                if split {
                     s
                 } else if p.high_contrast {
                     s.text_color(p.on_accent)
@@ -421,12 +240,10 @@ impl RenderOnce for MenuButton {
                 }
             })
             .child(
-                glyph(self.glyph, self.glyph_size)
+                glyph(self.glyph, glyph_size)
                     .when(chevron_y != 0.0, |this| this.relative().top(px(chevron_y)))
                     .when(glyph_alpha < 1.0, |this| this.opacity(glyph_alpha)),
             )
-            .children(self.children)
-            .when(ring, |this| this.child(focus_ring(RADIUS_CONTROL, &p)))
     }
 }
 
@@ -442,6 +259,7 @@ mod tests {
     use crate::widgets::facet_menu::{MenuEntry, MenuItem};
     use crate::widgets::icon::glyph;
 
+    #[derive(Default)]
     struct MenuBtnHost {
         picked: Rc<Cell<u32>>,
     }
@@ -461,9 +279,20 @@ mod tests {
                                     .disabled(true)
                                     .test_selector("unavailable"),
                             ),
-                            MenuEntry::Item(MenuItem::new("Run").on_select(move |_, _| {
-                                picked.set(picked.get() + 1);
-                            })),
+                            MenuEntry::Item(MenuItem::new("Run").test_selector("run").on_select(
+                                move |_, _| {
+                                    picked.set(picked.get() + 1);
+                                },
+                            )),
+                            MenuEntry::Separator,
+                            MenuEntry::Item(
+                                MenuItem::new("Toggle").switch(true).test_selector("toggle"),
+                            ),
+                            MenuEntry::Item(
+                                MenuItem::new("Capture")
+                                    .closes_at_once()
+                                    .test_selector("capture"),
+                            ),
                         ]
                     }),
             )
@@ -473,9 +302,7 @@ mod tests {
     #[gpui::test]
     fn clicking_an_open_menu_button_closes_it(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
-        let (_, cx) = cx.add_window_view(|_, _| MenuBtnHost {
-            picked: Rc::default(),
-        });
+        let (_, cx) = cx.add_window_view(|_, _| MenuBtnHost::default());
         draw(cx);
         let button = cx.debug_bounds("more-button").unwrap().center();
         for open in [true, false, true] {
@@ -508,5 +335,96 @@ mod tests {
             1,
             "keyboard open on FacetMenuButton must focus the first enabled item"
         );
+    }
+
+    #[gpui::test]
+    fn switch_stays_open_capture_skips_fade_and_outside_click_dismisses(cx: &mut TestAppContext) {
+        let settle = |cx: &mut gpui::VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(200));
+            draw(cx);
+        };
+        cx.update(crate::app::init_keyboard);
+        let (_, cx) = cx.add_window_view(|_, _| MenuBtnHost::default());
+        draw(cx);
+        let button = cx.debug_bounds("more-button").unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        draw(cx);
+        let start = cx.debug_bounds("unavailable").unwrap();
+        settle(cx);
+        let first = cx.debug_bounds("unavailable").unwrap();
+        let run = cx.debug_bounds("run").unwrap();
+        assert_eq!(first.top() - start.top(), gpui::px(8.));
+        assert_eq!(first.size.height, gpui::px(36.));
+        assert_eq!(run.top() - first.bottom(), gpui::px(2.));
+        let toggle = cx.debug_bounds("toggle").unwrap();
+        cx.simulate_click(toggle.center(), Default::default());
+        draw(cx);
+        settle(cx);
+        let capture = cx.debug_bounds("capture").unwrap();
+        cx.simulate_click(capture.center(), Default::default());
+        draw(cx);
+        assert!(cx.debug_bounds("capture").is_none());
+        cx.simulate_keystrokes("tab");
+        draw(cx);
+        cx.simulate_keystrokes("up");
+        draw(cx);
+        settle(cx);
+        assert!(cx.debug_bounds("capture").is_some());
+        cx.simulate_keystrokes("space");
+        draw(cx);
+        assert!(cx.debug_bounds("capture").is_none());
+        cx.simulate_click(button.center(), Default::default());
+        draw(cx);
+        settle(cx);
+        cx.simulate_click(gpui::point(gpui::px(1.), gpui::px(1.)), Default::default());
+        draw(cx);
+        assert!(cx.debug_bounds("capture").is_some());
+        settle(cx);
+        assert!(cx.debug_bounds("capture").is_none());
+    }
+
+    #[gpui::test]
+    fn menu_closes_when_another_window_activates(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let other = cx.add_window(|_, _| MenuBtnHost::default());
+        let (_, cx) = cx.add_window_view(|_, _| MenuBtnHost::default());
+        cx.update(|window, _| window.activate_window());
+        draw(cx);
+        let button = cx.debug_bounds("more-button").unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        draw(cx);
+        assert!(cx.debug_bounds("capture").is_some());
+        other
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        draw(cx);
+        assert!(cx.debug_bounds("capture").is_none());
+    }
+
+    #[gpui::test]
+    fn command_pick_returns_focus_to_the_same_button(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::app::init_keyboard(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (_, cx) = cx.add_window_view(|_, _| MenuBtnHost::default());
+        draw(cx);
+        cx.simulate_keystrokes("tab");
+        draw(cx);
+        let button = cx.update(|window, cx| window.focused(cx).unwrap());
+        cx.simulate_keystrokes("down");
+        draw(cx);
+        let row = cx.debug_bounds("run").unwrap();
+        cx.simulate_click(row.center(), Default::default());
+        draw(cx);
+        assert!(cx.debug_bounds("run").is_none());
+        assert!(
+            cx.update(|window, _| button.is_focused(window)),
+            "focus left the trigger"
+        );
+        cx.simulate_keystrokes("up");
+        draw(cx);
+        assert!(cx.debug_bounds("capture").is_some());
     }
 }

@@ -1,22 +1,6 @@
-//! Facet's floating menu and drop-down list, one family with the overlay's menus and the tray
-//! menu: the same geometry, read from
-//! [`snip_geometry::design::menu`] (8 corners, 4 of padding, 36-DIP rows 2 apart with corners
-//! of 4, the icon from 12 to 28 and the label from 40, edge-to-edge separators), a 3 × 16
-//! accent bar on the chosen row, and acrylic's resting colour as the surface. It serves Home's
-//! New options and "…", the delay list, the Settings folder's "…" and every Settings
-//! drop-down.
-//!
-//! A row may carry keycaps (small, dimmed while the shortcuts are paused) or a switch (the
-//! menu stays open when it turns). The row under the pointer lights at once (fill and
-//! hairline) and fades out over 83 ms on the decelerate curve; there is no gliding pill and
-//! no row stagger. Arrow keys move a double focus ring. Motion is the renderer's table:
-//! a command menu slides 8 DIPs from its button over 167 ms on the decelerate curve, fading
-//! in evenly over 83 ms, and leaves the same way back; a list is revealed from its chosen row
-//! outwards over 204 ms on Snipping Tool's reveal curve, without a fade, as the overlay's mode
-//! menu, and fades out where it is over 167 ms. A picked row's menu does too; only a row that
-//! starts a capture
-//! ([`MenuItem::closes_at_once`]) takes its menu away at once, as the tray's do. With
-//! Windows' "Animation effects" off, menus come and go at once.
+//! Commands and Delay share the tray and overlay geometry. Settings follows WinUI ComboBox.
+//! A command slides from its button, a list unrolls over the selected row. Both reverse
+//! from the visible frame. Capture commands dismiss immediately.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -24,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AccessibleAction, Anchor, AnyElement, App, Bounds, BoxShadow, Context, Edges, ElementId,
+    AccessibleAction, Anchor, AnyElement, App, Bounds, BoxShadow, Context, Div, Edges, ElementId,
     Entity, FocusHandle, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
     MouseButton, ParentElement as _, Pixels, RenderOnce, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Toggled, Window, anchored, canvas,
-    deferred, div, point, px, svg,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Toggled, Window,
+    anchored, canvas, deferred, div, point, px, svg,
 };
 use snip_geometry::design::menu as m;
 
@@ -57,9 +41,10 @@ const FIELD_H: f32 = 32.0;
 const QUIET_DISABLED: f32 = 0.55;
 
 /// Leading visual of a menu row.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub enum MenuLeading {
     /// No leading icon: the label starts at 12.
+    #[default]
     None,
     /// A 16 px Segoe Fluent Icons glyph.
     Glyph(&'static str),
@@ -69,12 +54,32 @@ pub enum MenuLeading {
     Dial(f32),
 }
 
+impl MenuLeading {
+    fn render(self, ink: Hsla) -> Option<AnyElement> {
+        match self {
+            MenuLeading::None => None,
+            MenuLeading::Glyph(code) => Some(glyph(code, 16.0).text_color(ink).into_any_element()),
+            MenuLeading::Svg(data) => Some(
+                svg()
+                    .flex_none()
+                    .size(px(16.0))
+                    .data(data)
+                    .text_color(ink)
+                    .into_any_element(),
+            ),
+            MenuLeading::Dial(frac) => {
+                Some(DelayDial::static_dial(frac).ink(ink).into_any_element())
+            }
+        }
+    }
+}
+
 /// Callback invoked when a menu row is activated.
 pub type MenuAction = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// One selectable item inside a [`crate::widgets::menu_button::FacetMenuButton`] or
 /// [`FacetSelect`].
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct MenuItem {
     /// The row's visible label (and screen-reader name).
     pub label: SharedString,
@@ -104,15 +109,7 @@ impl MenuItem {
     pub fn new(label: impl Into<SharedString>) -> MenuItem {
         MenuItem {
             label: label.into(),
-            leading: MenuLeading::None,
-            selected: false,
-            disabled: false,
-            keys: Vec::new(),
-            keys_dim: false,
-            switch: None,
-            at_once: false,
-            selector: None,
-            on_select: None,
+            ..Self::default()
         }
     }
 
@@ -135,7 +132,6 @@ impl MenuItem {
     }
 
     /// Marks the item as chosen (the accent bar).
-    #[expect(dead_code, reason = "unused, pending separate removal")]
     pub(crate) fn selected(mut self, selected: bool) -> MenuItem {
         self.selected = selected;
         self
@@ -189,235 +185,86 @@ pub enum MenuEntry {
     Item(MenuItem),
 }
 
-/// State held per keyed menu or select instance across frames.
-pub(crate) struct PopupSlot {
-    pub(crate) open: bool,
-    /// The surface is on screen: open, or fading away after it closed.
-    pub(crate) shown: bool,
-    /// The last closing was a pick that starts a capture: the menu went at once, without its
-    /// fade.
-    pub(crate) instant: bool,
-    /// Trigger bounds measured on the last frame (in window coordinates).
-    pub(crate) trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
-    /// Index into interactive items currently hovered by the pointer.
-    pub(crate) hovered_ix: Option<usize>,
-    /// Index into interactive items currently focused by keyboard.
-    pub(crate) focused_ix: Option<usize>,
-    /// Focus handle for the open menu surface.
-    pub(crate) menu_focus: FocusHandle,
-    /// Focus handle for the trigger button (restored on Escape).
-    pub(crate) trigger_focus: FocusHandle,
-    /// Scroll state for lists taller than [`MAX_LIST_H`].
-    pub(crate) scroll: ScrollHandle,
-    /// Closes the popup when the window loses activation.
-    pub(crate) deactivation: Option<Subscription>,
-    /// Whether the trigger control is currently hovered by the pointer.
-    pub(crate) trigger_hovered: bool,
-    /// Whether the trigger control is currently pressed with the primary button.
-    pub(crate) trigger_pressed: bool,
-    /// Cached measured text width for quiet selects: `(label, armed, scale_bits, text_width)`.
+// Both the trigger and its deferred menu need the same focus handles across frames.
+pub(super) struct PopupSlot {
+    // The activation observer lives exactly as long as the popup accepts input.
+    open: Option<Subscription>,
+    // A closed popup can still be fading. Keep its motion here so a new press can reverse it.
+    motion: MenuMotion,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    hovered_ix: Option<usize>,
+    focused_ix: Option<usize>,
+    menu_focus: FocusHandle,
+    trigger_focus: FocusHandle,
+    scroll: ScrollHandle,
+    pub(super) trigger_hovered: bool,
+    pub(super) trigger_pressed: bool,
     quiet_width: Option<(SharedString, bool, u32, f32)>,
-    /// The surface's last frame (tests).
-    #[cfg(test)]
-    last_pose: Option<MenuPose>,
-}
-
-pub(super) fn trigger_actions<E: gpui::StatefulInteractiveElement>(
-    el: E,
-    slot: &Entity<PopupSlot>,
-    first: impl Fn(&App) -> Option<usize> + Clone + 'static,
-) -> E {
-    let click = slot.clone();
-    let expand = slot.clone();
-    let collapse = slot.clone();
-    let click_first = first.clone();
-    el.on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-        if click.read(cx).open {
-            click.update(cx, |s, _| s.close());
-        } else {
-            let ix = click_first(cx);
-            click.update(cx, |s, cx| s.open_with(ix, window, cx));
-        }
-        window.refresh();
-    })
-    .on_a11y_action(AccessibleAction::Expand, move |_, window, cx| {
-        if !expand.read(cx).open {
-            let ix = first(cx);
-            expand.update(cx, |s, cx| s.open_with(ix, window, cx));
-            window.refresh();
-        }
-    })
-    .on_a11y_action(AccessibleAction::Collapse, move |_, window, cx| {
-        if collapse.read(cx).open {
-            collapse.update(cx, |s, _| s.close());
-            window.refresh();
-        }
-    })
 }
 
 impl PopupSlot {
-    pub(crate) fn new(cx: &mut App) -> PopupSlot {
-        PopupSlot {
-            open: false,
-            shown: false,
-            instant: false,
-            trigger_bounds: Rc::new(Cell::new(Bounds::default())),
+    fn new(cx: &mut App) -> Self {
+        Self {
+            open: None,
+            motion: MenuMotion::GONE,
+            bounds: Rc::default(),
             hovered_ix: None,
             focused_ix: None,
             menu_focus: cx.focus_handle(),
-            trigger_focus: cx.focus_handle(),
+            trigger_focus: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
-            deactivation: None,
             trigger_hovered: false,
             trigger_pressed: false,
             quiet_width: None,
-            #[cfg(test)]
-            last_pose: None,
         }
     }
 
-    pub(crate) fn open_with(
-        &mut self,
-        initial_focus: Option<usize>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open = true;
-        self.shown = true;
-        self.instant = false;
+    fn open_with(&mut self, first: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.hovered_ix = None;
-        self.focused_ix = initial_focus;
-        self.scroll.set_offset(point(px(0.0), px(0.0)));
-        let sub = cx.observe_window_activation(window, |slot, window, _| {
+        self.focused_ix = first;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        // A click in another window never reaches the outside-press handler.
+        self.open = Some(cx.observe_window_activation(window, |slot, window, _| {
             if !window.is_window_active() {
                 slot.close();
                 window.refresh();
             }
-        });
-        self.deactivation = Some(sub);
+        }));
         self.menu_focus.focus(window, cx);
     }
 
-    pub(crate) fn click_trigger(
-        &mut self,
-        rendered_open: bool,
-        initial_focus: Option<usize>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // The surface's outside press runs in capture, before this button's
-        // bubble handler. It may already have closed the menu we clicked.
-        if rendered_open || self.open {
-            self.close();
-        } else {
-            self.open_with(initial_focus, window, cx);
-        }
-    }
-
-    /// Closes the menu with its fade (Esc, a click elsewhere, the trigger again, a pick).
-    pub(crate) fn close(&mut self) {
-        self.open = false;
-        self.instant = false;
+    fn close(&mut self) {
+        self.open = None;
         self.hovered_ix = None;
-        self.deactivation = None;
-    }
-
-    /// Closes the menu at once: a row that starts a capture was picked.
-    pub(crate) fn close_now(&mut self) {
-        self.close();
-        self.instant = true;
     }
 }
 
-/// Visual & layout metrics for a floating menu or drop-down surface.
-///
-/// [`MenuMetrics::Facet`] uses the shared `snip_geometry::design::menu` geometry so Home's
-/// command menus and quiet delay list match the overlay and tray menus. [`MenuMetrics::SettingsCombo`]
-/// aligns Settings `ComboBox` drop-downs with native WinUI 3 `ComboBoxItem` metrics (32 px rows,
-/// 8 px corner radius, `SurfaceStrokeColorFlyout` border, resting selected fill, no hover hairline).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum MenuMetrics {
-    /// Shared Facet command menu / quiet delay list geometry (`snip_geometry::design::menu`).
-    #[default]
+#[derive(Clone, Copy, PartialEq)]
+enum MenuMetrics {
     Facet,
-    /// Native WinUI 3 Settings ComboBox drop-down geometry.
     SettingsCombo,
 }
 
 impl MenuMetrics {
-    fn pad_x(self) -> f32 {
-        match self {
-            MenuMetrics::Facet => m::PAD,
-            MenuMetrics::SettingsCombo => 5.0,
+    fn radius(self) -> f32 {
+        if self == Self::Facet {
+            m::ROW_RADIUS
+        } else {
+            RADIUS_CONTROL
         }
     }
 
-    fn pad_y(self) -> f32 {
-        match self {
-            MenuMetrics::Facet => m::PAD,
-            MenuMetrics::SettingsCombo => 4.0,
-        }
+    fn pad_x(self) -> f32 {
+        if self == Self::Facet { m::PAD } else { 5.0 }
     }
 
     fn row_h(self) -> f32 {
-        match self {
-            MenuMetrics::Facet => m::ROW,
-            MenuMetrics::SettingsCombo => 32.0,
-        }
+        if self == Self::Facet { m::ROW } else { 32.0 }
     }
 
     fn row_gap(self) -> f32 {
-        match self {
-            MenuMetrics::Facet => m::ROW_GAP,
-            MenuMetrics::SettingsCombo => 4.0,
-        }
+        if self == Self::Facet { m::ROW_GAP } else { 4.0 }
     }
-
-    fn row_radius(self) -> f32 {
-        match self {
-            MenuMetrics::Facet => m::ROW_RADIUS,
-            MenuMetrics::SettingsCombo => RADIUS_CONTROL,
-        }
-    }
-
-    fn label_bare_pl(self) -> f32 {
-        match self {
-            MenuMetrics::Facet => m::LABEL_BARE,
-            MenuMetrics::SettingsCombo => 11.0,
-        }
-    }
-
-    fn row_pr(self) -> f32 {
-        match self {
-            MenuMetrics::Facet => m::RIGHT,
-            MenuMetrics::SettingsCombo => 11.0,
-        }
-    }
-}
-
-/// The top of each item row, from the top of the rows (inside the padding), and the rows'
-/// whole height.
-fn measure_entries(entries: &[MenuEntry], metrics: MenuMetrics) -> (Vec<f32>, f32) {
-    let mut y = 0.0_f32;
-    let mut item_tops = Vec::new();
-    let mut after_row = false;
-    for entry in entries {
-        match entry {
-            MenuEntry::Separator => {
-                y += SEP_H;
-                after_row = false;
-            }
-            MenuEntry::Item(_) => {
-                if after_row {
-                    y += metrics.row_gap();
-                }
-                item_tops.push(y);
-                y += metrics.row_h();
-                after_row = true;
-            }
-        }
-    }
-    (item_tops, y)
 }
 
 /// The chosen row's 3 × 16 accent bar, at the row's left edge. Switches to
@@ -453,52 +300,29 @@ fn fly_shadows(p: &Palette, strength: f32) -> Vec<BoxShadow> {
     ]
 }
 
-/// Finds the next enabled item index stepping forwards or back, wrapping around.
-fn step_enabled(disabled: &[bool], from: Option<usize>, forward: bool) -> Option<usize> {
-    let n = disabled.len();
-    if n == 0 {
-        return None;
+// Order enabled rows from the current one, crossing the boundary only if needed.
+pub(super) fn step_enabled(
+    disabled: impl Iterator<Item = bool>,
+    from: Option<usize>,
+    forward: bool,
+) -> Option<usize> {
+    let enabled = disabled
+        .enumerate()
+        .filter_map(|(ix, off)| (!off).then_some(ix));
+    if forward {
+        enabled.min_by_key(|&ix| (from.is_some_and(|i| ix <= i), ix))
+    } else {
+        enabled.max_by_key(|&ix| (from.is_none_or(|i| ix < i), ix))
     }
-    let start = match (from, forward) {
-        (None, true) => 0,
-        (None, false) => n - 1,
-        (Some(i), true) => (i + 1) % n,
-        (Some(i), false) => (i + n - 1) % n,
-    };
-    (0..n)
-        .map(|offset| {
-            if forward {
-                (start + offset) % n
-            } else {
-                (start + n - offset) % n
-            }
-        })
-        .find(|&ix| !disabled[ix])
 }
 
-/// How a surface opens.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum Opening {
-    /// A command menu: it slides [`m::SLIDE`] down from its button above it over 167 ms,
-    /// fading in over the first 83.
+#[derive(Clone, Copy, PartialEq)]
+enum Opening {
     Command,
-    /// A list over its field: revealed from the chosen item's row outwards over 204 ms, on
-    /// Snipping Tool's reveal curve, without a fade.
-    List {
-        /// The chosen item.
-        chosen: usize,
-    },
+    List { chosen: usize },
 }
 
-/// A selection past the first screen opens on the last fully visible row.
-fn visible_top(row_top: f32, metrics: MenuMetrics) -> f32 {
-    row_top.min(MAX_LIST_H - metrics.row_h())
-}
-
-/// The band of a list shown `shown` of the way through its reveal, from the top and bottom
-/// of the chosen row (whose top is `row_top`) to the whole list of `content_h` (as tall as
-/// it shows, scrolling past [`MAX_LIST_H`]); `None` once it is fully open, so that no clip
-/// is left to cut the list's shadows.
+/// Unroll from the chosen row. Remove the clip at rest so the shadow can extend past the list.
 fn reveal_band(
     shown: f32,
     row_top: f32,
@@ -508,181 +332,144 @@ fn reveal_band(
     if shown >= 1.0 {
         return None;
     }
-    let total = content_h.min(MAX_LIST_H) + 2.0 * metrics.pad_y();
+    let total = content_h.min(MAX_LIST_H) + 2.0 * m::PAD;
     let row_h = metrics.row_h();
     let top = row_top * (1.0 - shown);
-    let bottom = (row_top + row_h) + (total - row_top - row_h).max(0.0) * shown;
-    Some((top, bottom.max(top)))
+    let bottom = row_top + row_h + (total - row_top - row_h).max(0.0) * shown;
+    Some((top, bottom))
 }
 
-/// A menu's motion, each part on its own (opacity, the command menu's slide, the list's
-/// reveal from its row), so that a menu closed or opened again half-way goes on from what is
-/// on the screen in every part: no jump, and no row the reveal had not uncovered yet.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A command slides up to its button on close. A list freezes its reveal while fading.
+#[derive(Clone, Copy, PartialEq)]
 struct MenuMotion {
-    open: bool,
-    /// Opacity, 0 to 1.
     alpha: Channel,
-    /// The command menu's slide: 1 is [`m::SLIDE`] up towards its button, 0 in place.
-    slide: Channel,
-    /// The list's reveal from its chosen row: 0 the row alone, 1 the whole list.
-    reveal: Channel,
-}
-
-/// One frame of a [`MenuMotion`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct MenuPose {
-    alpha: f32,
-    slide: f32,
-    reveal: f32,
+    // Commands measure the distance back to the button. Lists measure the fraction uncovered.
+    position: Channel,
 }
 
 impl MenuMotion {
-    /// Not on the screen.
-    const GONE: MenuMotion = MenuMotion {
-        open: false,
-        alpha: Channel::at_rest(0.0),
-        slide: Channel::at_rest(1.0),
-        reveal: Channel::at_rest(0.0),
-    };
-    /// Open and at rest.
-    const OPEN: MenuMotion = MenuMotion {
-        open: true,
-        alpha: Channel::at_rest(1.0),
-        slide: Channel::at_rest(0.0),
-        reveal: Channel::at_rest(1.0),
+    const GONE: Self = Self {
+        alpha: Channel::at_rest(0.),
+        position: Channel::at_rest(0.),
     };
 
-    /// The menu opens or closes at `now`. A command menu fades in evenly over [`MOVING_FADE`]
-    /// and slides [`m::SLIDE`] from its button over [`FAST`] on the decelerate curve; a list
-    /// is revealed from its chosen row over [`LIST`] without a fade. Closing is the renderer's
-    /// too: a command menu fades out evenly over [`MOVING_FADE`] as it slides back towards its
-    /// button on the accelerate curve; a list stays where it is, over the band it shows, and
-    /// so fades over [`FAST`].
-    /// `at_once` (a pick that starts a capture, or "Animation effects" off) skips the motion.
-    fn set(&mut self, open: bool, opening: Opening, at_once: bool, now: Instant) {
-        if at_once {
-            *self = if open { Self::OPEN } else { Self::GONE };
-            return;
-        }
-        if open == self.open {
-            return;
-        }
-        self.open = open;
-        if !open {
-            match opening {
-                Opening::Command => {
-                    self.alpha.go(0.0, MOVING_FADE, Easing::Linear, now);
-                    self.slide.go(1.0, FAST, accelerate(), now);
-                }
-                Opening::List { .. } => {
-                    self.alpha.go(0.0, FAST, Easing::Linear, now);
-                    self.slide.hold(now);
+    fn set(&mut self, open: bool, list: bool, snap: bool, now: Instant) {
+        if snap {
+            // Windows can turn off animation effects mid-flight.
+            self.alpha = Channel::at_rest(f32::from(open));
+            self.position = Channel::at_rest(f32::from(open && list));
+        } else if open && self.alpha.target() == 0. {
+            if !self.alpha.running(now) {
+                self.position = Channel::at_rest(f32::from(!list));
+                if list {
+                    // A fresh list starts opaque. Only the band grows, as in the overlay.
+                    self.alpha = Channel::at_rest(1.);
                 }
             }
-            self.reveal.hold(now);
-            return;
-        }
-        let fresh = !self.alpha.running(now) && self.alpha.value(now) <= 0.0;
-        match opening {
-            Opening::Command => {
-                if fresh {
-                    self.reveal = Channel::at_rest(1.0);
-                    self.slide = Channel::at_rest(1.0);
-                }
-                self.alpha.go(1.0, MOVING_FADE, Easing::Linear, now);
-                self.slide.go(0.0, FAST, decelerate(), now);
+            self.alpha.go(1., MOVING_FADE, Easing::Linear, now);
+            if list {
+                self.position.go(1., LIST, list_reveal(), now);
+            } else {
+                self.position.go(0., FAST, decelerate(), now);
             }
-            Opening::List { .. } => {
-                if fresh {
-                    // A list shows at full strength from its first frame: only its band grows.
-                    self.alpha = Channel::at_rest(1.0);
-                    self.slide = Channel::at_rest(0.0);
-                    self.reveal = Channel::at_rest(0.0);
-                }
-                self.alpha.go(1.0, MOVING_FADE, Easing::Linear, now);
-                self.reveal.go(1.0, LIST, list_reveal(), now);
+        } else if !open && self.alpha.target() == 1. {
+            if list {
+                self.alpha.go(0., FAST, Easing::Linear, now);
+                // Closing halfway must never expose another row.
+                self.position.hold(now);
+            } else {
+                self.alpha.go(0., MOVING_FADE, Easing::Linear, now);
+                self.position.go(1., FAST, accelerate(), now);
             }
         }
     }
 
-    fn pose(&self, now: Instant) -> MenuPose {
-        MenuPose {
-            alpha: self.alpha.value(now).clamp(0.0, 1.0),
-            slide: self.slide.value(now).clamp(0.0, 1.0),
-            reveal: self.reveal.value(now).clamp(0.0, 1.0),
-        }
-    }
-
-    fn running(&self, now: Instant) -> bool {
-        self.alpha.running(now) || self.slide.running(now) || self.reveal.running(now)
-    }
-
-    /// Lands every part at once ("Animation effects" turned off while it moves).
-    fn settle(&mut self) {
-        self.alpha.settle();
-        self.slide.settle();
-        self.reveal.settle();
-    }
-
-    /// Closed and faded away.
     fn gone(&self, now: Instant) -> bool {
-        !self.open && !self.alpha.running(now) && self.alpha.target() <= 0.0
+        self.alpha.target() == 0. && !self.alpha.running(now)
     }
 }
 
-/// How a picked row leaves its menu.
-#[derive(Clone, Copy, PartialEq)]
-enum OnPick {
-    /// A switch row: the menu stays.
-    Stay,
-    /// The menu fades out.
-    Close,
-    /// The menu goes at once (the row starts a capture).
-    CloseNow,
+// Keyboard and pointer share the same action. A switch must stay open for the next toggle.
+struct Pick {
+    stay: bool,
+    at_once: bool,
+    action: Option<MenuAction>,
 }
 
-impl OnPick {
-    fn of(item: &MenuItem) -> OnPick {
-        if item.switch.is_some() {
-            OnPick::Stay
-        } else if item.at_once {
-            OnPick::CloseNow
-        } else {
-            OnPick::Close
+impl Pick {
+    fn run(&self, slot: &Entity<PopupSlot>, window: &mut Window, cx: &mut App) {
+        if !self.stay {
+            dismiss(slot, self.at_once, window, cx);
         }
+        if let Some(action) = &self.action {
+            action(window, cx);
+        }
+        window.refresh();
     }
 }
 
-/// Runs a picked item: a switch row keeps the menu open; any other closes it, with its fade
-/// unless the row starts a capture.
-fn pick(
+fn dismiss(slot: &Entity<PopupSlot>, at_once: bool, window: &mut Window, cx: &mut App) {
+    slot.update(cx, |s, cx| {
+        s.close();
+        if at_once {
+            // A capture must never see the fading menu.
+            s.motion = MenuMotion::GONE;
+        }
+        // Picks and Escape return to the opener so the next Tab steps from it.
+        s.trigger_focus.focus(window, cx);
+    });
+}
+
+fn menu_key(
     slot: &Entity<PopupSlot>,
-    on_pick: OnPick,
-    action: Option<&MenuAction>,
+    items: &[Option<Pick>],
+    e: &KeyDownEvent,
     window: &mut Window,
     cx: &mut App,
 ) {
-    if on_pick != OnPick::Stay {
-        slot.update(cx, |s, _| {
-            if on_pick == OnPick::CloseNow {
-                s.close_now();
+    let key = e.keystroke.key.as_str();
+    let focused = slot.read(cx).focused_ix;
+    match key {
+        "escape" | "tab" => {
+            if key == "escape" {
+                cx.stop_propagation();
             } else {
-                s.close();
+                // Leave plain Tab and Shift+Tab to the window to step from the trigger.
+                let m = e.keystroke.modifiers;
+                if m.control || m.alt || m.platform || m.function {
+                    return;
+                }
             }
-        });
-        // The focus goes back to what opened the menu, as on Escape (WinUI's menus and combo
-        // boxes), so the next Tab moves on from there.
-        let trigger = slot.read(cx).trigger_focus.clone();
-        trigger.focus(window, cx);
-    }
-    if let Some(f) = action {
-        f(window, cx);
+            dismiss(slot, false, window, cx);
+        }
+        "enter" | "space" => {
+            cx.stop_propagation();
+            if let Some(Some(pick)) = focused.and_then(|ix| items.get(ix)) {
+                pick.run(slot, window, cx);
+            }
+            return;
+        }
+        "down" | "up" | "home" | "end" => {
+            cx.stop_propagation();
+            let from = if matches!(key, "home" | "end") {
+                None
+            } else {
+                focused
+            };
+            slot.update(cx, |s, _| {
+                s.hovered_ix = None;
+                s.focused_ix = step_enabled(
+                    items.iter().map(Option::is_none),
+                    from,
+                    matches!(key, "down" | "home"),
+                );
+            });
+        }
+        _ => return,
     }
     window.refresh();
 }
 
-/// One row of a menu.
 struct Row {
     item: MenuItem,
     ix: usize,
@@ -695,6 +482,105 @@ struct Row {
     active_descendant: bool,
 }
 
+impl Row {
+    fn over(&self) -> bool {
+        self.hovered && !self.item.disabled && !self.leaving
+    }
+
+    fn base(
+        &self,
+        id: &ElementId,
+        metrics: MenuMetrics,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Stateful<Div> {
+        let item = &self.item;
+        let over = self.over();
+        let combo = metrics == MenuMetrics::SettingsCombo;
+        let radius = metrics.radius();
+        let left = match item.leading {
+            MenuLeading::None if combo => 11.,
+            MenuLeading::None => m::LABEL_BARE,
+            _ => m::ICON.0,
+        };
+        let role = if self.listbox {
+            Role::ListBoxOption
+        } else if item.switch.is_some() {
+            Role::MenuItemCheckBox
+        } else {
+            Role::MenuItem
+        };
+        let base = div()
+            .id(id.clone())
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(m::LABEL - m::ICON.1))
+            .h(px(metrics.row_h()))
+            .when(self.gap_above, |this| this.mt(px(metrics.row_gap())))
+            .pl(px(left))
+            .pr(px(if combo { 11. } else { m::RIGHT }))
+            .when(combo, |this| this.pt(px(5.)).pb(px(7.)))
+            .rounded(px(radius))
+            .type_body()
+            .whitespace_nowrap()
+            .role(role)
+            .aria_label(item.label.clone())
+            .aria_selected(item.selected)
+            .when_some(item.switch, |this, on| {
+                this.aria_toggled(if on { Toggled::True } else { Toggled::False })
+            })
+            .when(!item.keys.is_empty(), |this| {
+                this.aria_keyshortcuts(item.keys.join("+"))
+            })
+            .when(self.active_descendant, |this| this.aria_active_descendant())
+            .aria_position_in_set(self.ix + 1)
+            .aria_size_of_set(self.count)
+            .when_some(item.selector, |this, s| {
+                this.debug_selector(move || s.into())
+            });
+        if combo {
+            // WinUI keeps the selection lit at rest and darkens it on hover, without a hairline.
+            let target = match (item.selected, over) {
+                (true, true) => p.subtle_pressed,
+                (false, false) => p.subtle_hover.opacity(0.),
+                _ => p.subtle_hover,
+            };
+            let bg = faded(id, "combo-fill", target, window, cx);
+            return base.when(bg.a > 0., |this| this.bg(bg));
+        }
+        // Match the overlay's immediate highlight and 83 ms fade on exit.
+        let lit = transition(
+            ElementId::from((id.clone(), "lit")),
+            f32::from(over),
+            Transition::new(if over { Duration::ZERO } else { HOVER_FADE }).easing(decelerate()),
+            window,
+            cx,
+        )
+        .clamp(0., 1.);
+        base.when(lit > 0., |this| {
+            this.bg(p.row_hover.opacity(lit)).child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(radius))
+                    .border_1()
+                    .border_color(p.row_line.opacity(lit)),
+            )
+        })
+    }
+
+    fn pick(&self) -> Option<Pick> {
+        (!self.leaving && !self.item.disabled).then(|| Pick {
+            stay: self.item.switch.is_some(),
+            at_once: self.item.at_once,
+            action: self.item.on_select.clone(),
+        })
+    }
+}
+
 fn render_row(
     id: &ElementId,
     slot: &Entity<PopupSlot>,
@@ -703,50 +589,15 @@ fn render_row(
     p: &Palette,
     window: &mut Window,
     cx: &mut App,
-) -> impl gpui::Element {
-    let Row {
-        item,
-        ix,
-        count,
-        gap_above,
-        listbox,
-        leaving,
-        hovered,
-        focused,
-        active_descendant,
-    } = row;
-    let row_key = SharedString::from(format!("row-{ix}"));
-    let row_id = ElementId::from((id.clone(), row_key));
+) -> impl gpui::Element + gpui::Styled {
+    let ix = row.ix;
+    let row_id = ElementId::from((id.clone(), SharedString::from(format!("row-{ix}"))));
+    let over = row.over();
+    let base = row.base(&row_id, metrics, p, window, cx);
+    let pick = row.pick();
+    let item = row.item;
     let disabled = item.disabled;
-    let over = hovered && !disabled && !leaving;
     let combo = metrics == MenuMetrics::SettingsCombo;
-    // ComboBox uses WinUI 3 SubtleFillColor* states (selected rests on SubtleFillColorSecondary,
-    // selected+hover shifts to SubtleFillColorTertiary, no hover hairline). Facet command menus
-    // keep the overlay-matched row hover + hairline.
-    let lit: f32 = transition(
-        ElementId::from((row_id.clone(), "lit")),
-        if over { 1.0_f32 } else { 0.0 },
-        Transition::new(if over { Duration::ZERO } else { HOVER_FADE }).easing(decelerate()),
-        window,
-        cx,
-    )
-    .clamp(0.0, 1.0);
-    let combo_bg = if combo {
-        let target = if item.selected {
-            if over {
-                p.subtle_pressed
-            } else {
-                p.subtle_hover
-            }
-        } else if over {
-            p.subtle_hover
-        } else {
-            p.subtle_hover.opacity(0.0)
-        };
-        Some(faded(&row_id, "combo-fill", target, window, cx))
-    } else {
-        None
-    };
     let hc_highlighted = p.high_contrast && !disabled && (over || (combo && item.selected));
     let ink = if disabled {
         p.text_disabled
@@ -755,104 +606,20 @@ fn render_row(
     } else {
         p.text
     };
-    let leading: Option<AnyElement> = match item.leading {
-        MenuLeading::None => None,
-        MenuLeading::Glyph(code) => Some(glyph(code, 16.0).text_color(ink).into_any_element()),
-        MenuLeading::Svg(data) => Some(
-            svg()
-                .flex_none()
-                .size(px(16.0))
-                .data(data)
-                .text_color(ink)
-                .into_any_element(),
-        ),
-        MenuLeading::Dial(frac) => Some(DelayDial::static_dial(frac).ink(ink).into_any_element()),
-    };
-    let has_icon = leading.is_some();
-    let keeps_open = item.switch.is_some();
-    let on_pick = OnPick::of(&item);
-    let slot_hover = slot.clone();
-    let slot_click = slot.clone();
-    let action = item.on_select.clone();
-    let row_hover = p.row_hover;
-    let row_line = p.row_line;
-    let press_ink = if p.high_contrast {
+    let press_text = if p.high_contrast {
         p.on_accent
     } else {
         p.text_secondary
     };
-    let (press, press_text) = if combo {
-        (
-            if item.selected {
-                p.subtle_hover
-            } else {
-                p.subtle_pressed
-            },
-            press_ink,
-        )
-    } else {
-        (p.row_press, press_ink)
+    let press = match (combo, item.selected) {
+        (false, _) => p.row_press,
+        (true, true) => p.subtle_hover,
+        (true, false) => p.subtle_pressed,
     };
-    let row_radius = metrics.row_radius();
-    let key_shortcut = (!item.keys.is_empty()).then(|| item.keys.join("+"));
-    div()
-        .id(row_id.clone())
-        .relative()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(m::LABEL - m::ICON.1))
-        .h(px(metrics.row_h()))
-        .when(gap_above, |this| this.mt(px(metrics.row_gap())))
-        .pl(px(if has_icon {
-            m::ICON.0
-        } else {
-            metrics.label_bare_pl()
-        }))
-        .pr(px(metrics.row_pr()))
-        .when(combo, |this| this.pt(px(5.0)).pb(px(7.0)))
-        .rounded(px(row_radius))
-        .type_body()
-        .text_color(ink)
-        .whitespace_nowrap()
-        .role(if listbox {
-            Role::ListBoxOption
-        } else if keeps_open {
-            Role::MenuItemCheckBox
-        } else {
-            Role::MenuItem
-        })
-        .aria_label(item.label.clone())
-        .aria_selected(item.selected)
-        .when_some(item.switch, |this, on| {
-            this.aria_toggled(if on { Toggled::True } else { Toggled::False })
-        })
-        .when_some(key_shortcut, |this, shortcut| {
-            this.aria_keyshortcuts(shortcut)
-        })
-        .when(active_descendant, |this| this.aria_active_descendant())
-        .aria_position_in_set(ix + 1)
-        .aria_size_of_set(count)
-        .when_some(item.selector, |this, s| {
-            this.debug_selector(move || s.into())
-        })
-        .map(|this| {
-            if let Some(bg) = combo_bg {
-                this.when(bg.a > 0.0, |this| this.bg(bg))
-            } else if lit > 0.0 {
-                this.bg(row_hover.opacity(lit)).child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(px(row_radius))
-                        .border_1()
-                        .border_color(row_line.opacity(lit)),
-                )
-            } else {
-                this
-            }
-        })
-        .when(!disabled && !leaving, |this| {
+    base.text_color(ink)
+        .when_some(pick, |this, pick| {
+            let slot_hover = slot.clone();
+            let slot_click = slot.clone();
             this.cursor_pointer()
                 .on_hover(move |over, window, cx| {
                     slot_hover.update(cx, |s, _| {
@@ -867,13 +634,13 @@ fn render_row(
                 .active(move |s| s.bg(press).text_color(press_text))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
-                    pick(&slot_click, on_pick, action.as_ref(), window, cx);
+                    pick.run(&slot_click, window, cx);
                 })
         })
         .when(item.selected, |this| {
             this.child(accent_bar(p, metrics, hc_highlighted))
         })
-        .when_some(leading, |this, el| this.child(el))
+        .when_some(item.leading.render(ink), |this, el| this.child(el))
         .child(
             div()
                 .flex_1()
@@ -897,266 +664,413 @@ fn render_row(
                     .inert(),
             )
         })
-        .when(focused, |this| this.child(focus_ring(row_radius, p)))
+        .when(row.focused, |this| {
+            this.child(focus_ring(metrics.radius(), p))
+        })
         .a11y_disabled(disabled)
 }
 
-/// Renders the floating surface of a menu or list, while it is open or fading away; `None`
-/// once it has gone.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "menus and lists share popup handling but have distinct layouts and entries"
-)]
-pub(crate) fn render_surface(
-    id: &ElementId,
-    slot: &Entity<PopupSlot>,
-    entries: Vec<MenuEntry>,
-    width: f32,
+pub(super) struct Popup {
+    id: ElementId,
+    pub(super) slot: Entity<PopupSlot>,
+    anchor: Anchor,
     opening: Opening,
     metrics: MenuMetrics,
+    width: f32,
     tnum: bool,
-    window: &mut Window,
-    cx: &mut App,
-) -> Option<AnyElement> {
-    let p = palette(cx);
-    let snap = slot.read(cx);
-    let open = snap.open;
-    let was_shown = snap.shown;
-    let at_once = snap.instant || cx.reduce_motion();
-    let now = cx.background_executor().now();
-    let motion =
-        window.use_keyed_state(ElementId::from((id.clone(), "menu-motion")), cx, |_, _| {
-            MenuMotion::GONE
-        });
-    let mut state = *motion.read(cx);
-    let before = state;
-    state.set(open, opening, at_once, now);
-    if cx.reduce_motion() {
-        state.settle();
-    }
-    if state != before {
-        motion.update(cx, |m, _| *m = state);
-    }
-    if state.gone(now) {
-        if was_shown && !open {
-            slot.update(cx, |s, _| s.shown = false);
+    selector: Option<DebugSelector>,
+}
+
+impl Popup {
+    pub(super) fn command(
+        id: ElementId,
+        anchor: Anchor,
+        width: f32,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let slot =
+            window.use_keyed_state(ElementId::from((id.clone(), "menu-slot")), cx, |_, cx| {
+                PopupSlot::new(cx)
+            });
+        Self {
+            id,
+            slot,
+            anchor,
+            opening: Opening::Command,
+            metrics: MenuMetrics::Facet,
+            width,
+            tnum: false,
+            selector: None,
         }
-        return None;
-    }
-    if state.running(now) {
-        window.request_animation_frame();
-    }
-    let pose = state.pose(now);
-    #[cfg(test)]
-    slot.update(cx, |s, _| s.last_pose = Some(pose));
-    let leaving = !open;
-    // The shadow grows with the surface, so no dark slab shows while it fades or unrolls.
-    let strength = pose.alpha * pose.reveal;
-
-    let snap = slot.read(cx);
-    let hovered_ix = snap.hovered_ix;
-    let focused_ix = snap.focused_ix;
-    let menu_focus = snap.menu_focus.clone();
-    let trigger_focus = snap.trigger_focus.clone();
-    let menu_scroll = snap.scroll.clone();
-    let show_kb_ring = shows_focus(&menu_focus, window);
-    let listbox = matches!(opening, Opening::List { .. });
-    let (item_tops, content_h) = measure_entries(&entries, metrics);
-    if open
-        && !before.open
-        && let Opening::List { chosen } = opening
-    {
-        let top = item_tops.get(chosen).copied().unwrap_or_default();
-        menu_scroll.set_offset(point(px(0.), px(visible_top(top, metrics) - top)));
     }
 
-    // What the keyboard needs of each item: disabled, how a pick leaves the menu, its action.
-    let item_meta: Vec<(bool, OnPick, Option<MenuAction>)> = entries
-        .iter()
-        .filter_map(|e| match e {
-            MenuEntry::Item(it) => Some((it.disabled, OnPick::of(it), it.on_select.clone())),
-            MenuEntry::Separator => None,
-        })
-        .collect();
-    let count = item_meta.len();
+    pub(super) fn open(&self, cx: &App) -> bool {
+        self.slot.read(cx).open.is_some()
+    }
 
-    let mut ix = 0usize;
-    let mut after_row = false;
-    let mut rows: Vec<AnyElement> = Vec::with_capacity(entries.len());
-    for entry in entries {
-        match entry {
-            MenuEntry::Separator => {
-                after_row = false;
-                rows.push(
-                    div()
-                        .flex_none()
-                        .h(px(1.0))
-                        .mx(px(-metrics.pad_x()))
-                        .my(px(m::SEPARATOR_GAP))
-                        .bg(p.divider)
-                        .into_any_element(),
-                );
-            }
-            MenuEntry::Item(item) => {
-                let row = Row {
-                    item,
-                    ix,
-                    count,
-                    gap_above: after_row,
-                    listbox,
-                    leaving,
-                    hovered: hovered_ix == Some(ix),
-                    focused: show_kb_ring && focused_ix == Some(ix),
-                    active_descendant: !leaving && focused_ix == Some(ix),
+    pub(super) fn trigger(
+        &self,
+        el: Stateful<Div>,
+        first: impl Fn(&App, bool) -> Option<usize> + Clone + 'static,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let slot = &self.slot;
+        let focus = &slot.read(cx).trigger_focus;
+        let open = self.open(cx);
+        let pointer = slot.clone();
+        let initial = match self.opening {
+            Opening::List { chosen } => Some(chosen),
+            Opening::Command => None,
+        };
+        let key = slot.clone();
+        let key_first = first.clone();
+        let mut el = el
+            .cursor_pointer()
+            .track_focus(focus)
+            .on_hover(set_hover_field(
+                slot.clone(),
+                |s| s.trigger_hovered,
+                |s, b| s.trigger_hovered = b,
+            ))
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                pointer.update(cx, |s, cx| {
+                    s.trigger_pressed = true;
+                    // Outside-press capture can close this menu before the trigger gets the press.
+                    if open || s.open.is_some() {
+                        s.close();
+                    } else {
+                        s.open_with(initial, window, cx);
+                    }
+                });
+                window.refresh();
+            })
+            .on_key_down(move |e, window, cx| {
+                let last = match e.keystroke.key.as_str() {
+                    "enter" | "space" | "down" => false,
+                    "up" => true,
+                    _ => return,
                 };
-                rows.push(render_row(id, slot, row, metrics, &p, window, cx).into_any_element());
-                ix += 1;
-                after_row = true;
-            }
+                cx.stop_propagation();
+                let ix = key_first(cx, last);
+                key.update(cx, |s, cx| s.open_with(ix, window, cx));
+                window.refresh();
+            });
+        for action in [
+            AccessibleAction::Click,
+            AccessibleAction::Expand,
+            AccessibleAction::Collapse,
+        ] {
+            let slot = slot.clone();
+            let first = first.clone();
+            el = el.on_a11y_action(action, move |_, window, cx| {
+                let open = slot.read(cx).open.is_some();
+                if open && action != AccessibleAction::Expand {
+                    slot.update(cx, |s, _| s.close());
+                } else if !open && action != AccessibleAction::Collapse {
+                    let ix = first(cx, false);
+                    slot.update(cx, |s, cx| s.open_with(ix, window, cx));
+                } else {
+                    return;
+                }
+                window.refresh();
+            });
         }
+        track_pressed_field(
+            el,
+            slot,
+            |s| s.trigger_pressed,
+            |s, b| s.trigger_pressed = b,
+            false,
+        )
     }
 
-    let scrollable = content_h > MAX_LIST_H;
-    let slot_keys = slot.clone();
-    let slot_out = slot.clone();
-    let close_outside = move |_: &gpui::MouseDownEvent, window: &mut Window, cx: &mut App| {
-        slot_out.update(cx, |s, _| s.close());
-        window.refresh();
-    };
-    let disabled: Vec<bool> = item_meta.iter().map(|(d, _, _)| *d).collect();
-
-    let surface_stroke = match metrics {
-        MenuMetrics::Facet => p.fly_stroke,
-        MenuMetrics::SettingsCombo => p.flyout_stroke,
-    };
-    let body = div()
-        .id(ElementId::from((id.clone(), "surface")))
-        .relative()
-        .flex()
-        .flex_col()
-        .w(px(width))
-        .px(px(metrics.pad_x()))
-        .py(px(metrics.pad_y()))
-        .rounded(px(m::RADIUS))
-        .bg(p.fly)
-        .shadow(fly_shadows(&p, strength * strength * strength))
-        .font_family(FONT_TEXT)
-        .when(tnum, |this| this.tnum())
-        .when(scrollable, |this| {
-            this.max_h(px(MAX_LIST_H + metrics.pad_y() * 2.0))
-                .track_scroll(&menu_scroll)
-                .overflow_y_scroll()
-        })
-        .when(!leaving, |this| {
-            this.occlude()
-                .track_focus(&menu_focus)
-                .role(if listbox { Role::ListBox } else { Role::Menu })
-                .on_key_down(move |e: &KeyDownEvent, window, cx| {
-                    // (forward, from the start or the end rather than the focused row)
-                    let step = match e.keystroke.key.as_str() {
-                        "escape" | "tab" => {
-                            // Leave Tab to the window so it steps from the field, in either
-                            // direction. Neither key picks the highlighted row.
-                            if e.keystroke.key == "escape" {
-                                cx.stop_propagation();
-                            } else {
-                                let m = e.keystroke.modifiers;
-                                if m.control || m.alt || m.platform || m.function {
-                                    return;
-                                }
-                            }
-                            slot_keys.update(cx, |s, _| s.close());
-                            trigger_focus.focus(window, cx);
-                            window.refresh();
-                            return;
-                        }
-                        "enter" | "space" => {
-                            cx.stop_propagation();
-                            let ix = slot_keys.read(cx).focused_ix;
-                            if let Some(ix) = ix
-                                && let Some((false, on_pick, action)) = item_meta.get(ix)
-                            {
-                                pick(&slot_keys, *on_pick, action.as_ref(), window, cx);
-                            }
-                            return;
-                        }
-                        "down" => (true, false),
-                        "up" => (false, false),
-                        "home" => (true, true),
-                        "end" => (false, true),
-                        _ => return,
-                    };
-                    cx.stop_propagation();
-                    let (forward, from_end) = step;
-                    slot_keys.update(cx, |s, _| {
-                        s.hovered_ix = None;
-                        let from = if from_end { None } else { s.focused_ix };
-                        s.focused_ix = step_enabled(&disabled, from, forward);
-                    });
-                    window.refresh();
-                })
-        })
-        .children(rows)
-        // The 1 px edge, drawn over the padding rather than taking room inside it.
-        .child(
+    pub(super) fn render(
+        self,
+        trigger: Stateful<Div>,
+        disabled: bool,
+        build: impl FnOnce(&App) -> Vec<MenuEntry>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> impl IntoElement {
+        let slot = self.slot.read(cx);
+        let trigger = trigger.when(shows_focus(&slot.trigger_focus, window), |this| {
+            this.child(focus_ring(RADIUS_CONTROL, &palette(cx)))
+        });
+        let bounds = slot.bounds.clone();
+        let measure = canvas(move |b, _, _| bounds.set(b), |_, (), _, _| {})
+            .absolute()
+            .inset_0();
+        let base = if self.opening == Opening::Command {
+            div().child(trigger.child(measure))
+        } else {
+            // Measure outside the bevel so bordered and borderless fields line up identically.
             div()
-                .absolute()
-                .inset_0()
+                .relative()
+                .child(trigger.a11y_disabled(disabled))
+                .child(measure)
+        };
+        base.flex_none()
+            .when_some(self.surface(build, window, cx), |this, menu| {
+                this.child(menu)
+            })
+    }
+
+    fn surface(
+        &self,
+        build: impl FnOnce(&App) -> Vec<MenuEntry>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let slot = self.slot.read(cx);
+        let list = self.opening != Opening::Command;
+        let open = slot.open.is_some();
+        if !open && slot.motion == MenuMotion::GONE {
+            return None;
+        }
+        let now = cx.background_executor().now();
+        let mut motion = slot.motion;
+        let opening = open && motion.alpha.target() == 0.;
+        motion.set(open, list, cx.reduce_motion(), now);
+        if motion.gone(now) {
+            self.slot.update(cx, |s, _| s.motion = MenuMotion::GONE);
+            return None;
+        }
+        if motion != slot.motion {
+            self.slot.update(cx, |s, _| s.motion = motion);
+        }
+        if motion.alpha.running(now) || motion.position.running(now) {
+            window.request_animation_frame();
+        }
+        let alpha = motion.alpha.value(now).clamp(0., 1.);
+        let position = motion.position.value(now).clamp(0., 1.);
+        let metrics = self.metrics;
+        let bounds = self.slot.read(cx).bounds.get();
+        let x = match self.anchor {
+            Anchor::TopRight | Anchor::BottomRight => bounds.right(),
+            _ => bounds.left(),
+        };
+        let mut margins = Edges::all(px(8.));
+        let mut band = None;
+        let mut y = bounds.bottom() + px(4.);
+        // A full shadow under a partial reveal or fade would leave a dark slab.
+        let strength = if list { alpha * position } else { alpha };
+        let entries = build(cx);
+        let count = entries.len();
+        let (body, height) = self.body(entries, window, cx, strength);
+        if let Opening::List { chosen } = self.opening {
+            // Lists have no separators. If the selection disappeared, align the first row.
+            let ix = if chosen < count { chosen } else { 0 };
+            let top = ix as f32 * (metrics.row_h() + metrics.row_gap());
+            // Keep the entire chosen row visible even past the first screen.
+            let visible = top.min(MAX_LIST_H - metrics.row_h());
+            if opening {
+                self.slot
+                    .read(cx)
+                    .scroll
+                    .set_offset(point(px(0.), px(visible - top)));
+            }
+            // Centre the chosen row over the field even when their heights differ.
+            let row = m::PAD + visible;
+            y = bounds.top() - px(row + (metrics.row_h() - FIELD_H) / 2.);
+            // Delay sits 4 DIPs down. The usual 8 DIP inset would expose a sliver of it.
+            margins.top = px(0.);
+            band = reveal_band(position, row, height, metrics);
+        }
+        let surface = match band {
+            Some((top, bottom)) => div()
+                .relative()
+                .top(px(top))
+                .h(px(bottom - top))
+                .overflow_hidden()
                 .rounded(px(m::RADIUS))
-                .border_1()
-                .border_color(surface_stroke),
-        );
+                .child(div().relative().top(px(-top)).child(body)),
+            None => div()
+                .when(!list, |this| this.relative().top(px(-m::SLIDE * position)))
+                .child(body),
+        }
+        .opacity(alpha);
+        let surface = if list {
+            div()
+                .when_some(self.selector.clone(), |this, s| {
+                    this.debug_selector(move || s.format_with("-list"))
+                })
+                .child(surface)
+                .into_any_element()
+        } else {
+            surface.into_any_element()
+        };
+        Some(
+            deferred(
+                anchored()
+                    .anchor(self.anchor)
+                    .position(point(x, y))
+                    .snap_to_window_with_margin(margins)
+                    .child(surface),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
 
-    let body = if scrollable {
-        div()
-            .relative()
-            .when(!leaving, |this| this.on_mouse_down_out(close_outside))
-            .child(SmoothScroll::new(
-                ElementId::from((id.clone(), "scroll")),
-                &menu_scroll,
-                body,
-            ))
-            .child(ScrollBar::vertical(
-                ElementId::from((id.clone(), "scrollbar")),
-                &menu_scroll,
-            ))
-            .into_any_element()
-    } else {
-        body.when(!leaving, |this| this.on_mouse_down_out(close_outside))
-            .into_any_element()
-    };
-
-    let surface = match opening {
-        Opening::Command => div()
-            .relative()
-            .top(px(-m::SLIDE * pose.slide))
-            .opacity(pose.alpha)
-            .child(body),
-        Opening::List { chosen } => {
-            let top = item_tops.get(chosen).copied().unwrap_or_default();
-            let row_top = visible_top(top, metrics) + metrics.pad_y();
-            match reveal_band(pose.reveal, row_top, content_h, metrics) {
-                // Fully open: nothing clips the surface, so its shadows show.
-                None => div().opacity(pose.alpha).child(body),
-                Some((top, bottom)) => div()
-                    .relative()
-                    .top(px(top))
-                    .h(px(bottom - top))
-                    .opacity(pose.alpha)
-                    .overflow_hidden()
-                    .rounded(px(m::RADIUS))
-                    .child(div().relative().top(px(-top)).child(body)),
+    fn rows(
+        &self,
+        entries: Vec<MenuEntry>,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (Vec<AnyElement>, Vec<Option<Pick>>, f32) {
+        let slot = &self.slot;
+        let metrics = self.metrics;
+        let listbox = self.opening != Opening::Command;
+        let snap = slot.read(cx);
+        let leaving = snap.open.is_none();
+        let show_kb_ring = shows_focus(&snap.menu_focus, window);
+        let hovered_ix = snap.hovered_ix;
+        let focused_ix = snap.focused_ix;
+        let count = entries
+            .iter()
+            .filter(|e| matches!(e, MenuEntry::Item(_)))
+            .count();
+        let mut picks = Vec::with_capacity(count);
+        let mut height = 0.;
+        let mut rows = Vec::with_capacity(entries.len());
+        let mut after_row = false;
+        for entry in entries {
+            match entry {
+                MenuEntry::Separator => {
+                    height += SEP_H;
+                    after_row = false;
+                    rows.push(
+                        div()
+                            .flex_none()
+                            .h(px(1.0))
+                            .mx(px(-metrics.pad_x()))
+                            .my(px(m::SEPARATOR_GAP))
+                            .bg(p.divider)
+                            .into_any_element(),
+                    );
+                }
+                MenuEntry::Item(item) => {
+                    // Separators take up space but never count for keys or Narrator.
+                    let ix = picks.len();
+                    let row = Row {
+                        item,
+                        ix,
+                        count,
+                        gap_above: after_row,
+                        listbox,
+                        leaving,
+                        hovered: hovered_ix == Some(ix),
+                        focused: show_kb_ring && focused_ix == Some(ix),
+                        // Narrator needs the active row even when the keyboard ring is hidden.
+                        active_descendant: !leaving && focused_ix == Some(ix),
+                    };
+                    height += metrics.row_h() + if after_row { metrics.row_gap() } else { 0. };
+                    picks.push(row.pick());
+                    rows.push(
+                        render_row(&self.id, slot, row, metrics, p, window, cx).into_any_element(),
+                    );
+                    after_row = true;
+                }
             }
         }
-    };
-    Some(surface.into_any_element())
+        (rows, picks, height)
+    }
+
+    fn body(
+        &self,
+        entries: Vec<MenuEntry>,
+        window: &mut Window,
+        cx: &mut App,
+        strength: f32,
+    ) -> (AnyElement, f32) {
+        let p = palette(cx);
+        let id = &self.id;
+        let (rows, picks, height) = self.rows(entries, &p, window, cx);
+        let slot = &self.slot;
+        let metrics = self.metrics;
+        let listbox = self.opening != Opening::Command;
+        let snap = slot.read(cx);
+        let leaving = snap.open.is_none();
+        let menu_focus = &snap.menu_focus;
+        let menu_scroll = &snap.scroll;
+        let scrollable = height > MAX_LIST_H;
+        let slot_keys = slot.clone();
+        let slot_out = slot.clone();
+        let close_outside = move |_: &gpui::MouseDownEvent, window: &mut Window, cx: &mut App| {
+            slot_out.update(cx, |s, _| s.close());
+            window.refresh();
+        };
+        let surface_stroke = match metrics {
+            MenuMetrics::Facet => p.fly_stroke,
+            MenuMetrics::SettingsCombo => p.flyout_stroke,
+        };
+        let body = div()
+            .id(ElementId::from((id.clone(), "surface")))
+            .relative()
+            .flex()
+            .flex_col()
+            .w(px(self.width))
+            .px(px(metrics.pad_x()))
+            .py(px(m::PAD))
+            .rounded(px(m::RADIUS))
+            .bg(p.fly)
+            .shadow(fly_shadows(&p, strength * strength * strength))
+            .font_family(FONT_TEXT)
+            .when(self.tnum, |this| this.tnum())
+            .when(scrollable, |this| {
+                this.max_h(px(MAX_LIST_H + m::PAD * 2.0))
+                    .track_scroll(menu_scroll)
+                    .overflow_y_scroll()
+            })
+            .when(!leaving, |this| {
+                this.occlude()
+                    .track_focus(menu_focus)
+                    .role(if listbox { Role::ListBox } else { Role::Menu })
+                    .on_key_down(move |e, window, cx| menu_key(&slot_keys, &picks, e, window, cx))
+            })
+            .children(rows)
+            // The 1 px edge, drawn over the padding rather than taking room inside it.
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(m::RADIUS))
+                    .border_1()
+                    .border_color(surface_stroke),
+            );
+
+        let body = if scrollable {
+            // The overlay scrollbar is a sibling. A press on it is still inside the menu.
+            div()
+                .relative()
+                .when(!leaving, |this| this.on_mouse_down_out(close_outside))
+                .child(SmoothScroll::new(
+                    ElementId::from((id.clone(), "scroll")),
+                    menu_scroll,
+                    body,
+                ))
+                .child(ScrollBar::vertical(
+                    ElementId::from((id.clone(), "scrollbar")),
+                    menu_scroll,
+                ))
+                .into_any_element()
+        } else {
+            body.when(!leaving, |this| this.on_mouse_down_out(close_outside))
+                .into_any_element()
+        };
+
+        (body, height)
+    }
 }
 
 /// Lazy item builder for [`FacetSelect::lazy_items`]: runs only while the drop-down is open.
 type SelectItemsBuilder = Box<dyn FnOnce(&App) -> Vec<MenuItem>>;
 
 /// A Facet drop-down that opens its list over the field, its chosen row over the field (as
-/// Windows 11's ComboBox does). A form field by default (Settings); [`FacetSelect::quiet`]
+/// Windows 11's ComboBox does). A form field by default (Settings); [`FacetSelect::delay`]
 /// makes it a bar's quiet control that hugs its label (Home's delay).
 #[derive(IntoElement)]
 pub struct FacetSelect {
@@ -1165,12 +1079,8 @@ pub struct FacetSelect {
     label: Option<SharedString>,
     build: SelectItemsBuilder,
     selected: Option<usize>,
-    placeholder: Option<SharedString>,
     width: f32,
-    quiet: bool,
-    anchor: Anchor,
     disabled: bool,
-    armed: bool,
     tnum: bool,
     dial_fraction: Option<f32>,
     selector: Option<DebugSelector>,
@@ -1178,7 +1088,7 @@ pub struct FacetSelect {
 
 /// What a quiet field holds beside its label: its padding (10 at the left, 9 at the right),
 /// the dial (16) and its gap (8), the chevron's gap (8 and 2) and the chevron (10).
-pub(crate) const QUIET_CHROME: f32 = 10.0 + 16.0 + 8.0 + 8.0 + 2.0 + 10.0 + 9.0;
+const QUIET_CHROME: f32 = 10.0 + 16.0 + 8.0 + 8.0 + 2.0 + 10.0 + 9.0;
 
 impl FacetSelect {
     /// Creates a drop-down keyed by `id`, announced to screen readers as `name`.
@@ -1189,12 +1099,8 @@ impl FacetSelect {
             label: None,
             build: Box::new(|_| Vec::new()),
             selected: None,
-            placeholder: None,
             width: 200.0,
-            quiet: false,
-            anchor: Anchor::TopLeft,
             disabled: false,
-            armed: false,
             tnum: false,
             dial_fraction: None,
             selector: None,
@@ -1221,7 +1127,7 @@ impl FacetSelect {
 
     /// Label shown when `selected` is `None`.
     pub(crate) fn placeholder(mut self, text: impl Into<SharedString>) -> FacetSelect {
-        self.placeholder = Some(text.into());
+        self.label.get_or_insert_with(|| text.into());
         self
     }
 
@@ -1231,17 +1137,11 @@ impl FacetSelect {
         self
     }
 
-    /// A bar's quiet control (no edge, a faint fill) as wide as its label, never cut; it
-    /// grows or shrinks to a new label over 250 ms.
-    pub(crate) fn quiet(mut self) -> FacetSelect {
-        self.quiet = true;
-        self
-    }
-
-    /// Horizontal edge the open list aligns to (`Anchor::TopLeft` by default; `Anchor::TopRight`
-    /// keeps right-aligned toolbar dropdowns flush with their trigger's right edge).
-    pub(crate) fn anchor(mut self, anchor: Anchor) -> FacetSelect {
-        self.anchor = anchor;
+    /// Delay stays flush right as its label changes. A nonzero dial arms the accent wash,
+    /// outline and semibold label together.
+    pub(crate) fn delay(mut self, fraction: f32) -> Self {
+        self.dial_fraction = Some(fraction);
+        self.tnum = true;
         self
     }
 
@@ -1251,21 +1151,9 @@ impl FacetSelect {
         self
     }
 
-    /// The accent's wash, edge and text on the field (a capture delay is armed).
-    pub(crate) fn armed(mut self, armed: bool) -> FacetSelect {
-        self.armed = armed;
-        self
-    }
-
     /// Uses tabular numerals (`tnum`) in both the field label and the open drop-down rows.
     pub(crate) fn tnum(mut self) -> FacetSelect {
         self.tnum = true;
-        self
-    }
-
-    /// Shows an animated [`DelayDial`] at the start of the field.
-    pub(crate) fn dial(mut self, fraction: f32) -> FacetSelect {
-        self.dial_fraction = Some(fraction);
         self
     }
 
@@ -1280,72 +1168,56 @@ impl FacetSelect {
         self.selector = Some(DebugSelector::setting(key));
         self
     }
-}
 
-impl RenderOnce for FacetSelect {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let p = palette(cx);
-        let id = self.id.clone();
-        let slot =
-            window.use_keyed_state(ElementId::from((id.clone(), "select-slot")), cx, |_, cx| {
-                PopupSlot::new(cx)
-            });
-        let (open, shown, raw_hovered, raw_pressed, trigger_focus, bounds_cell) = {
-            let s = slot.read(cx);
-            (
-                s.open,
-                s.shown,
-                s.trigger_hovered,
-                s.trigger_pressed,
-                s.trigger_focus.clone().tab_stop(true),
-                Rc::clone(&s.trigger_bounds),
-            )
-        };
-        let show_ring = shows_focus(&trigger_focus, window);
-
-        if self.disabled && (open || raw_pressed || raw_hovered) {
-            slot.update(cx, |s, _| {
-                if s.open {
-                    s.close();
-                }
-                s.trigger_pressed = false;
-                s.trigger_hovered = false;
-            });
+    fn width_for_label(
+        &self,
+        label: &SharedString,
+        armed: bool,
+        slot: &Entity<PopupSlot>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> f32 {
+        if self.dial_fraction.is_none() {
+            return self.width;
         }
-        let open = open && !self.disabled;
-        let shown = shown && (!self.disabled || !cx.reduce_motion());
-        let hovered = (raw_hovered || open) && !self.disabled;
-        let is_pressed = !self.disabled && raw_pressed;
-        let armed = self.armed;
-        let quiet = self.quiet;
-        let metrics = if quiet {
-            MenuMetrics::Facet
-        } else {
-            MenuMetrics::SettingsCombo
+        // Reuse DirectWrite's measurement until the label, its weight or the display scale changes.
+        let scale = window.scale_factor().to_bits();
+        let width = match &slot.read(cx).quiet_width {
+            Some((text, bold, dpi, width)) if text == label && *bold == armed && *dpi == scale => {
+                *width
+            }
+            _ => {
+                let weight = if armed {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                };
+                let width = text_width(label, 14., weight, window);
+                slot.update(cx, |s, _| {
+                    s.quiet_width = Some((label.clone(), armed, scale, width))
+                });
+                width
+            }
         };
-        let armed_mix: f32 = if quiet || armed {
-            transition(
-                ElementId::from((id.clone(), "armed-mix")),
-                if armed { 1.0_f32 } else { 0.0 },
-                Transition::new(FAST).easing(decelerate()),
-                window,
-                cx,
-            )
-            .clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        // How grey it is, 0 to 1: fill, label, chevron and the quiet field's strength go to
-        // their disabled looks over 167 ms on decelerate, both ways, as a button's do.
-        let grey: f32 = transition(
-            ElementId::from((id.clone(), "greyed")),
-            if self.disabled { 1.0_f32 } else { 0.0 },
-            Transition::new(FAST).easing(decelerate()),
+        // Let the toolbar make room over 250 ms without truncating the new label.
+        transition(
+            ElementId::from((self.id.clone(), "hug")),
+            QUIET_CHROME + width,
+            Transition::new(NORMAL).easing(decelerate()),
             window,
             cx,
         )
-        .clamp(0.0, 1.0);
-        let (rest, lit, pressed) = if quiet {
+    }
+
+    fn fill(
+        &self,
+        hovered: bool,
+        is_pressed: bool,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (Hsla, Hsla) {
+        let (rest, lit, pressed) = if self.dial_fraction.is_some() {
             let rest = if p.high_contrast {
                 p.quiet
             } else {
@@ -1359,22 +1231,51 @@ impl RenderOnce for FacetSelect {
             pressed
         } else {
             faded(
-                &id,
+                &self.id,
                 "select-fill",
                 if hovered { lit } else { rest },
                 window,
                 cx,
             )
         };
-        let fill = if quiet {
-            fill
-        } else {
-            mix(fill, p.ctrl_disabled, grey)
-        }
-        .blend(p.accent.opacity(p.accent_soft.a * armed_mix));
+        (fill, pressed)
+    }
 
-        let label = self.label.or(self.placeholder).unwrap_or_default();
-        let label_live = if p.high_contrast && (hovered || is_pressed) {
+    fn field(&self, slot: &Entity<PopupSlot>, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+        let p = palette(cx);
+        let id = &self.id;
+        let s = slot.read(cx);
+        let open = s.open.is_some();
+        let hovered = s.trigger_hovered || open;
+        let is_pressed = s.trigger_pressed;
+        let quiet = self.dial_fraction.is_some();
+        let armed = self.dial_fraction.is_some_and(|f| f > 0.);
+        let label = self.label.clone().unwrap_or_default();
+        let width = self.width_for_label(&label, armed, slot, window, cx);
+        let mut amount = |key: &'static str, enabled: bool| {
+            transition(
+                ElementId::from((id.clone(), key)),
+                f32::from(enabled),
+                Transition::new(FAST).easing(decelerate()),
+                window,
+                cx,
+            )
+            .clamp(0., 1.)
+        };
+        let armed_mix = if quiet {
+            amount("armed-mix", armed)
+        } else {
+            0.
+        };
+        // The bevel, ink and fill grey together over 167 ms, as on a push button.
+        let grey = amount("greyed", self.disabled);
+        let (mut fill, pressed) = self.fill(hovered, is_pressed, &p, window, cx);
+        if !quiet {
+            fill = mix(fill, p.ctrl_disabled, grey);
+        }
+        fill = fill.blend(p.accent.opacity(p.accent_soft.a * armed_mix));
+        let highlighted = p.high_contrast && (hovered || is_pressed);
+        let label_live = if highlighted {
             p.on_accent
         } else if is_pressed {
             p.text_secondary
@@ -1384,136 +1285,19 @@ impl RenderOnce for FacetSelect {
             p.text
         };
         let label_colour = mix(label_live, p.text_disabled, grey);
-        // The quiet field hugs its label; a new label's width is reached over 250 ms.
-        // Cache the DirectWrite measurement per `(label, armed, scale_factor)` on `slot`.
-        let width = if quiet {
-            let scale_bits = window.scale_factor().to_bits();
-            let measured = match &slot.read(cx).quiet_width {
-                Some((cached_label, cached_armed, cached_scale, w))
-                    if *cached_label == label
-                        && *cached_armed == armed
-                        && *cached_scale == scale_bits =>
-                {
-                    *w
-                }
-                _ => {
-                    let weight = if armed {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    };
-                    let w = text_width(&label, 14.0, weight, window);
-                    let cached_label = label.clone();
-                    slot.update(cx, |s, _| {
-                        s.quiet_width = Some((cached_label, armed, scale_bits, w));
-                    });
-                    w
-                }
-            };
-            let natural = QUIET_CHROME + measured;
-            transition(
-                ElementId::from((id.clone(), "hug")),
-                natural,
-                Transition::new(NORMAL).easing(decelerate()),
-                window,
-                cx,
-            )
-        } else {
-            self.width
-        };
-
-        let list_selector = shown.then(|| self.selector.clone()).flatten();
-        let selected_ix = self.selected;
-        let slot_click = slot.clone();
-        let slot_key = slot.clone();
-        let disabled = self.disabled;
-        let tnum = self.tnum;
-        // The raised look's lines fade with the grey.
         let raised = 1.0 - grey;
-        let show_std_bevel = !quiet && raised > 0.0 && !is_pressed;
-        let chevron_y = chevron_dip(&id, is_pressed, window, cx);
-        let edge = p.accent_edge.opacity(armed_mix);
-        let trigger = div()
-            .id(id.clone())
-            .relative()
-            .flex()
-            .flex_none()
-            .items_center()
-            .w(px(width))
-            .h(px(FIELD_H))
-            .rounded(px(RADIUS_CONTROL))
-            .bg(fill)
-            .map(|this| {
-                if quiet {
-                    this.gap(px(8.0))
-                        .pl(px(10.0))
-                        .pr(px(9.0))
-                        .when(armed_mix > 0.0, |this| {
-                            this.child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .rounded(px(RADIUS_CONTROL))
-                                    .border_1()
-                                    .border_color(edge),
-                            )
-                        })
-                } else {
-                    this.gap(px(9.0))
-                        .pl(px(10.0))
-                        .pr(px(10.0))
-                        .border_1()
-                        .border_color(p.ctrl_stroke)
-                        .when(show_std_bevel, |this| {
-                            this.shadow(faded_lines(control_bevel(&p), raised))
-                        })
-                }
-            })
+        let chevron_y = chevron_dip(id, is_pressed, window, cx);
+
+        self.frame(width, fill, raised, is_pressed, armed_mix, &p)
             .role(Role::ComboBox)
-            .aria_label(self.name)
+            .aria_label(self.name.clone())
             .aria_value(label.clone())
             .aria_expanded(open)
-            .when_some(self.selector, |this, s| {
+            .when_some(self.selector.clone(), |this, s| {
                 this.debug_selector(move || s.format())
             })
-            .when(!disabled, |this| {
-                this.cursor_pointer()
-                    .track_focus(&trigger_focus)
-                    .map(|this| {
-                        trigger_actions(this, &slot, move |_| Some(selected_ix.unwrap_or(0)))
-                    })
-                    .on_hover(set_hover_field(
-                        slot.clone(),
-                        |s| s.trigger_hovered,
-                        |s, b| s.trigger_hovered = b,
-                    ))
-                    .active(move |s| s.bg(pressed).shadow(Vec::new()))
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        cx.stop_propagation();
-                        slot_click.update(cx, |s, cx| {
-                            s.trigger_pressed = true;
-                            s.click_trigger(open, Some(selected_ix.unwrap_or(0)), window, cx);
-                        });
-                        window.refresh();
-                    })
-                    .map(|this| {
-                        track_pressed_field(
-                            this,
-                            &slot,
-                            |s| s.trigger_pressed,
-                            |s, b| s.trigger_pressed = b,
-                            false,
-                        )
-                    })
-                    .on_key_down(move |e: &KeyDownEvent, window, cx| {
-                        if matches!(e.keystroke.key.as_str(), "enter" | "space" | "down" | "up") {
-                            cx.stop_propagation();
-                            slot_key.update(cx, |s, cx| {
-                                s.open_with(Some(selected_ix.unwrap_or(0)), window, cx)
-                            });
-                            window.refresh();
-                        }
-                    })
+            .when(!self.disabled, |this| {
+                this.active(move |s| s.bg(pressed).shadow(Vec::new()))
             })
             .when(quiet && grey > 0.0, |this| {
                 this.opacity(1.0 - (1.0 - QUIET_DISABLED) * grey)
@@ -1528,7 +1312,7 @@ impl RenderOnce for FacetSelect {
                     .when(!quiet, |this| this.truncate())
                     .whitespace_nowrap()
                     .type_body()
-                    .when(tnum, |this| this.tnum())
+                    .when(self.tnum, |this| this.tnum())
                     .when(armed, |this| this.font_weight(FontWeight::SEMIBOLD))
                     .text_color(label_colour)
                     .child(label),
@@ -1539,7 +1323,7 @@ impl RenderOnce for FacetSelect {
                     .top(px(chevron_y))
                     .when(quiet, |this| this.ml(px(2.0)))
                     .text_color(mix(
-                        if p.high_contrast && (hovered || is_pressed) {
+                        if highlighted {
                             p.on_accent
                         } else {
                             p.text_secondary
@@ -1548,86 +1332,106 @@ impl RenderOnce for FacetSelect {
                         grey,
                     )),
             )
-            .when(show_ring, |this| this.child(focus_ring(RADIUS_CONTROL, &p)))
-            .a11y_disabled(disabled);
+    }
 
-        let popup = shown
-            .then(|| {
-                let b = slot.read(cx).trigger_bounds.get();
-                let chosen = selected_ix.unwrap_or(0);
-                let list_w = f32::from(b.size.width).max(m::LIST_MIN_WIDTH);
-                let entries: Vec<MenuEntry> = (self.build)(cx)
+    fn frame(
+        &self,
+        width: f32,
+        fill: Hsla,
+        raised: f32,
+        is_pressed: bool,
+        armed_mix: f32,
+        p: &Palette,
+    ) -> Stateful<Div> {
+        div()
+            .id(self.id.clone())
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .w(px(width))
+            .h(px(FIELD_H))
+            .rounded(px(RADIUS_CONTROL))
+            .bg(fill)
+            .map(|this| {
+                if self.dial_fraction.is_some() {
+                    this.gap(px(8.0))
+                        .pl(px(10.0))
+                        .pr(px(9.0))
+                        .when(armed_mix > 0.0, |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .rounded(px(RADIUS_CONTROL))
+                                    .border_1()
+                                    .border_color(p.accent_edge.opacity(armed_mix)),
+                            )
+                        })
+                } else {
+                    this.gap(px(9.0))
+                        .pl(px(10.0))
+                        .pr(px(10.0))
+                        .border_1()
+                        .border_color(p.ctrl_stroke)
+                        .when(raised > 0.0 && !is_pressed, |this| {
+                            this.shadow(faded_lines(control_bevel(p), raised))
+                        })
+                }
+            })
+    }
+}
+
+impl RenderOnce for FacetSelect {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let selected = self.selected;
+        let chosen = selected.unwrap_or(0);
+        let slot = window.use_keyed_state(
+            ElementId::from((self.id.clone(), "select-slot")),
+            cx,
+            |_, cx| PopupSlot::new(cx),
+        );
+        let s = slot.read(cx);
+        if self.disabled && (s.open.is_some() || s.trigger_hovered || s.trigger_pressed) {
+            slot.update(cx, |s, _| {
+                s.close();
+                s.trigger_pressed = false;
+                s.trigger_hovered = false;
+            });
+        }
+        let trigger = self.field(&slot, window, cx);
+        let width = f32::from(slot.read(cx).bounds.get().size.width).max(m::LIST_MIN_WIDTH);
+        let (anchor, metrics) = if self.dial_fraction.is_some() {
+            (Anchor::TopRight, MenuMetrics::Facet)
+        } else {
+            (Anchor::TopLeft, MenuMetrics::SettingsCombo)
+        };
+        let popup = Popup {
+            id: self.id,
+            slot,
+            anchor,
+            metrics,
+            opening: Opening::List { chosen },
+            width,
+            tnum: self.tnum,
+            selector: self.selector,
+        };
+        let trigger = trigger.when(!self.disabled, |el| {
+            popup.trigger(el, move |_, _| Some(chosen), cx)
+        });
+        popup.render(
+            trigger,
+            self.disabled,
+            move |cx| {
+                (self.build)(cx)
                     .into_iter()
                     .enumerate()
-                    .map(|(ix, mut it)| {
-                        it.selected = selected_ix == Some(ix);
-                        MenuEntry::Item(it)
-                    })
-                    .collect();
-                let (tops, _) = measure_entries(&entries, metrics);
-                // The chosen row lies over the field, centred vertically over the 32 px trigger.
-                let row_top = visible_top(tops.get(chosen).copied().unwrap_or_default(), metrics);
-                let anchor_y =
-                    b.origin.y - px(metrics.pad_y() + row_top + (metrics.row_h() - FIELD_H) / 2.0);
-                let anchor_x = match self.anchor {
-                    Anchor::TopRight | Anchor::BottomRight => b.right(),
-                    _ => b.origin.x,
-                };
-                let anchor_pos = point(anchor_x, anchor_y);
-                render_surface(
-                    &id,
-                    &slot,
-                    entries,
-                    list_w,
-                    Opening::List { chosen },
-                    metrics,
-                    tnum,
-                    window,
-                    cx,
-                )
-                .map(|surface| {
-                    deferred(
-                        anchored()
-                            .anchor(self.anchor)
-                            .position(anchor_pos)
-                            // A field at the window's very top (Home's delay, 4 DIPs down) may
-                            // put its list at the top edge, so no sliver of it shows above.
-                            .snap_to_window_with_margin(Edges {
-                                top: px(0.0),
-                                right: px(8.0),
-                                bottom: px(8.0),
-                                left: px(8.0),
-                            })
-                            .child(
-                                div()
-                                    .when_some(list_selector, |this, s| {
-                                        this.debug_selector(move || s.format_with("-list"))
-                                    })
-                                    .child(surface),
-                            ),
-                    )
-                    .with_priority(1)
-                })
-            })
-            .flatten();
-
-        div()
-            .relative()
-            .flex_none()
-            .child(trigger)
-            // Track the trigger's outer border box (outside `border_1()`) so the open list aligns
-            // flush over bordered and borderless triggers alike.
-            .child(
-                canvas(
-                    move |bounds, _, _| {
-                        bounds_cell.set(bounds);
-                    },
-                    |_, (), _, _| {},
-                )
-                .absolute()
-                .inset_0(),
-            )
-            .when_some(popup, |this, p| this.child(p))
+                    .map(|(ix, it)| MenuEntry::Item(it.selected(selected == Some(ix))))
+                    .collect()
+            },
+            window,
+            cx,
+        )
     }
 }
 
