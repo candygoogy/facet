@@ -899,7 +899,7 @@ fn a_toast_over_a_clip_comes_to_rest_whole() {
 }
 
 #[test]
-fn clip_window_motion_transitions_match_reversals_and_effects_off() {
+fn clip_window_glyphs_reverse_from_where_they_are() {
     let window = hidden_window(Path::new("no-such-clip.mp4"));
     let mut s = window.state.borrow_mut();
     let t0 = Instant::now();
@@ -942,6 +942,17 @@ fn clip_window_motion_transitions_match_reversals_and_effects_off() {
     (s.play_queued, s.loading) = (false, true);
     s.play_pause(ms(200));
     assert!(s.bar_moving(ms(220)) && !s.flyout_moving(ms(220)));
+}
+
+#[test]
+fn clip_window_handles_and_mark_match_reversals_and_effects_off() {
+    let window = hidden_window(Path::new("no-such-clip.mp4"));
+    let mut s = window.state.borrow_mut();
+    let t0 = Instant::now();
+    let ms = |n: u64| t0 + Duration::from_millis(n);
+    s.animations_changed(false);
+    s.animations_changed(true);
+    (s.frames, s.shown, s.whole) = (600, true, false);
 
     // Trim handles: 83 ms hover/reversal, immediate press (no SetCapture), release blend.
     let range = TrimRange {

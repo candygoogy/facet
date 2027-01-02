@@ -561,14 +561,7 @@ fn interrupted_timeout_retries_on_return_after_the_competing_hover() {
         source.get(1).unwrap().chain(p).last().unwrap().control,
         50_000
     );
-    assert_eq!(
-        source
-            .report(Instant::now(), Instant::now())
-            .hover
-            .unwrap()
-            .retries,
-        1
-    );
+    assert_eq!(source.report(Instant::now()).hover.unwrap().retries, 1);
     assert!(!source.pending(1));
 }
 

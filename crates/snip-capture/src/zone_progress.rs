@@ -300,7 +300,7 @@ impl WindowProgress {
     }
 
     /// Snapshot without waiting for the popup worker.
-    pub fn report(&self, trigger: Instant, _now: Instant) -> ZoneReport {
+    pub fn report(&self, trigger: Instant) -> ZoneReport {
         let mut report = self.0.summary(trigger);
         report.source = "window";
         report
@@ -419,7 +419,7 @@ mod tests {
 
         let wp = WindowProgress::default();
         wp.failed_readback();
-        let wr = wp.report(trigger, at(5));
+        let wr = wp.report(trigger);
         assert_eq!(
             wr.to_string(),
             "source=window list=off older_active=false worker_lost=false readback_failed=true \

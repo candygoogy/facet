@@ -1596,7 +1596,7 @@ impl ZoneSource {
 
     /// Snapshot before end_session. Only the hovered window's own worker
     /// record explains its parts.
-    pub fn report(&self, trigger: Instant, _now: Instant) -> ZoneReport {
+    pub fn report(&self, trigger: Instant) -> ZoneReport {
         if self.wake.is_none() && self.ahead != Some(self.session.load(Ordering::Relaxed)) {
             return Progress::default().summary(trigger);
         }

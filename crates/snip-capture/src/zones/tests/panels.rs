@@ -455,7 +455,7 @@ fn sparse_window_gets_one_panel_pass_after_both_native_sources_finish() {
     assert!(!source.needs_panels(77));
     assert!(!source.pending(77));
     assert!(!sparse(tree));
-    let report = source.report(Instant::now(), Instant::now());
+    let report = source.report(Instant::now());
     assert_eq!((report.parts, report.panels), (1, 2));
 }
 
@@ -489,10 +489,7 @@ fn card_fit_waits_for_the_popup_look_in_either_order() {
         }
         source.begin_session(Arc::new(|| {}));
         assert_eq!(source.windows().unwrap()[0].bounds, popup);
-        assert_eq!(
-            source.report(Instant::now(), Instant::now()).rejected,
-            Some(1)
-        );
+        assert_eq!(source.report(Instant::now()).rejected, Some(1));
     }
 }
 

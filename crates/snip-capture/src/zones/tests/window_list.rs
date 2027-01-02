@@ -145,7 +145,7 @@ fn blocked_popup_cannot_delay_either_list_or_wake() {
         assert_eq!(listed_ids(&source), Some(vec![7]));
         assert!(source.card_pending_at(p));
         assert!(!source.card_pending_at(Point { x: 5, y: 5 }));
-        let report = source.report(start, Instant::now());
+        let report = source.report(start);
         assert_eq!(report.phase, "accepted");
         assert!(report.popup_start.is_some() && report.popup_end.is_none());
         assert!(!report.to_string().contains("PRIVATE_SENTINEL"));
@@ -158,7 +158,7 @@ fn blocked_popup_cannot_delay_either_list_or_wake() {
                 .recv_timeout(wait)
                 .expect("next wake before releasing old read");
             assert!(source.poll());
-            let report = source.report(start, Instant::now());
+            let report = source.report(start);
             assert!(report.old_active);
             assert_eq!(report.windows, Some(0));
             assert_eq!(report.phase, "accepted");
@@ -169,7 +169,7 @@ fn blocked_popup_cannot_delay_either_list_or_wake() {
             assert!(source.poll());
             assert!(!source.card_pending_at(p));
             assert_eq!(source.windows().unwrap()[0].bounds, inner);
-            assert_eq!(source.report(start, Instant::now()).narrowed, Some(1));
+            assert_eq!(source.report(start).narrowed, Some(1));
         }
         drop(source);
         list_thread.join().unwrap();

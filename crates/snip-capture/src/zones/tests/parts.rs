@@ -213,20 +213,12 @@ fn only_a_running_parts_read_can_refine_a_lone_native_child() {
     source.request_at(2, w, Point { x: 100, y: 100 });
     let job2 = jobs.try_recv().unwrap();
     assert_eq!(
-        source
-            .report(Instant::now(), Instant::now())
-            .hover
-            .unwrap()
-            .status,
+        source.report(Instant::now()).hover.unwrap().status,
         "queued"
     );
     job2.reads.started.fetch_add(1, Ordering::Relaxed);
     assert_eq!(
-        source
-            .report(Instant::now(), Instant::now())
-            .hover
-            .unwrap()
-            .status,
+        source.report(Instant::now()).hover.unwrap().status,
         "pending"
     );
 }

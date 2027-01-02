@@ -2,54 +2,52 @@
 # It may shrink but not grow. Written by `cargo xtask sizes --update`, which never raises the
 # total. Don't edit it by hand to let new code in.
 file 2754 crates/snip-capture/src/freeze.rs
-file 3268 crates/snip-capture/src/zones.rs
+file 3252 crates/snip-capture/src/zones.rs
 file 1885 crates/snip-capture/src/zones_scorecard.rs
 file 11880 crates/snip-core/src/app.rs
 file 1855 crates/snip-core/src/app/tests/recovery.rs
-file 8650 crates/snip-core/src/editor_window.rs
+file 8637 crates/snip-core/src/editor_window.rs
 file 2078 crates/snip-core/src/markup.rs
 file 1514 crates/snip-core/src/notify.rs
-file 12260 crates/snip-core/src/overlay_window/mod.rs
-file 2199 crates/snip-core/src/overlay_window/paint.rs
+file 9715 crates/snip-core/src/overlay_window/mod.rs
+file 2155 crates/snip-core/src/overlay_window/paint.rs
 file 4280 crates/snip-core/src/overlay_window/tests/show.rs
 file 2786 crates/snip-core/src/overlay_window/tests/zones.rs
-file 2701 crates/snip-core/src/overlay_window/zones.rs
+file 2698 crates/snip-core/src/overlay_window/zones.rs
 file 1550 crates/snip-core/src/pin/mod.rs
 file 3123 crates/snip-core/src/pin/window.rs
 file 1637 crates/snip-core/src/preview_window.rs
 file 1741 crates/snip-core/src/record_flow.rs
 file 1549 crates/snip-core/src/uia.rs
 file 1503 crates/snip-core/src/vrr_pacer.rs
-file 3220 crates/snip-e2e/src/bin/harness/main.rs
-file 3202 crates/snip-e2e/src/bin/harness/smooth.rs
+file 3155 crates/snip-e2e/src/bin/harness/main.rs
+file 3193 crates/snip-e2e/src/bin/harness/smooth.rs
 file 1859 crates/snip-e2e/src/smooth.rs
-file 1650 crates/snip-e2e/src/sys.rs
+file 1616 crates/snip-e2e/src/sys.rs
 file 2753 crates/snip-geometry/src/zones.rs
 file 1562 crates/snip-media/src/encoder.rs
-file 1693 crates/snip-media/src/gif_export.rs
+file 1687 crates/snip-media/src/gif_export.rs
 file 1691 crates/snip-media/src/player.rs
 file 2264 crates/snip-media/src/recorder.rs
 file 1839 crates/snip-media/src/trim.rs
-file 2338 crates/snip-output/src/clipboard.rs
+file 2304 crates/snip-output/src/clipboard.rs
 file 1578 crates/snip-output/src/png_parallel.rs
-file 1707 crates/snip-render/src/controls/flyout.rs
-file 1507 crates/snip-render/src/controls/game_hud.rs
+file 1678 crates/snip-render/src/controls/flyout.rs
 file 1975 crates/snip-render/src/controls/motion.rs
-file 2379 crates/snip-render/src/controls/paint.rs
+file 2373 crates/snip-render/src/controls/paint.rs
 file 1705 crates/snip-render/src/controls/preview.rs
-file 6333 crates/snip-render/src/overlay.rs
+file 6192 crates/snip-render/src/overlay.rs
 file 2893 crates/snip-render/src/painter.rs
 file 1524 crates/snip-render/src/painter/acrylic.rs
 file 2056 crates/snip-render/src/painter/obscure.rs
 file 2417 crates/snip-render/src/pin_chrome.rs
-file 3978 crates/snip-render/src/renderer.rs
+file 3977 crates/snip-render/src/renderer.rs
 file 1796 crates/snip-render/tests/all/overlay.rs
 file 2137 crates/snip-render/tests/all/parts.rs
-file 2861 crates/snip-ui/src/home.rs
+file 2855 crates/snip-ui/src/home.rs
 file 1763 crates/snip-ui/src/settings/mod.rs
-file 1635 crates/snip-ui/src/widgets/facet_menu.rs
-file 4439 crates/snip-video/src/clip_window.rs
-file 1769 crates/snip-video/src/control_bar.rs
+file 4317 crates/snip-video/src/clip_window.rs
+file 1751 crates/snip-video/src/control_bar.rs
 file 2777 crates/snip-video/src/helper.rs
 file 2930 crates/snip-win/src/system.rs
 fn 137 crates/snip-capture/src/bands.rs top
@@ -91,7 +89,7 @@ fn 142 crates/snip-core/src/app/tests/recordings.rs quiet_game_stop_copies_clip_
 fn 150 crates/snip-core/src/app/tests/recordings.rs win_shift_r_over_locked_fullscreen_game_starts_quiet_instant_recording
 fn 460 crates/snip-core/src/app/tests/recovery.rs failed_save_model
 fn 289 crates/snip-core/src/editor_window.rs impl Editor::finish_open
-fn 191 crates/snip-core/src/editor_window.rs impl Editor::open_with_hooks
+fn 133 crates/snip-core/src/editor_window.rs impl Editor::open_with_hooks
 fn 124 crates/snip-core/src/editor_window.rs impl State::collect_changes
 fn 320 crates/snip-core/src/editor_window.rs impl State::handle
 fn 129 crates/snip-core/src/editor_window.rs impl State::left_down
@@ -108,29 +106,24 @@ fn 150 crates/snip-core/src/ipc_server.rs answer_client
 fn 198 crates/snip-core/src/main.rs main
 fn 152 crates/snip-core/src/markup/annotation.rs impl Markup::label_key
 fn 103 crates/snip-core/src/markup/annotation/resize.rs impl Resize::update
-fn 112 crates/snip-core/src/overlay_window/fade.rs impl State::hide
-fn 154 crates/snip-core/src/overlay_window/mod.rs impl Overlay::prepare_on
+fn 153 crates/snip-core/src/overlay_window/mod.rs impl Overlay::prepare_on
 fn 133 crates/snip-core/src/overlay_window/mod.rs impl State::activate_click
 fn 108 crates/snip-core/src/overlay_window/mod.rs impl State::apply
-fn 296 crates/snip-core/src/overlay_window/mod.rs impl State::focus_moved
 fn 375 crates/snip-core/src/overlay_window/mod.rs impl State::handle_message
 fn 114 crates/snip-core/src/overlay_window/mod.rs impl State::handle_move
 fn 121 crates/snip-core/src/overlay_window/mod.rs impl State::magnetic_snap_hover
 fn 246 crates/snip-core/src/overlay_window/mod.rs impl State::magnetic_snap_point
 fn 124 crates/snip-core/src/overlay_window/mod.rs impl State::make_windows
-fn 198 crates/snip-core/src/overlay_window/mod.rs impl State::on_down
-fn 240 crates/snip-core/src/overlay_window/mod.rs impl State::on_foreground_done_inner
+fn 158 crates/snip-core/src/overlay_window/mod.rs impl State::on_down
 fn 225 crates/snip-core/src/overlay_window/mod.rs impl State::on_frame
 fn 318 crates/snip-core/src/overlay_window/mod.rs impl State::on_key
-fn 116 crates/snip-core/src/overlay_window/mod.rs impl State::on_move_handled
 fn 117 crates/snip-core/src/overlay_window/mod.rs impl State::on_right_down
 fn 317 crates/snip-core/src/overlay_window/mod.rs impl State::on_shell_timer
-fn 147 crates/snip-core/src/overlay_window/mod.rs impl State::on_up
+fn 109 crates/snip-core/src/overlay_window/mod.rs impl State::on_up
 fn 113 crates/snip-core/src/overlay_window/mod.rs impl State::prepare_bars
-fn 120 crates/snip-core/src/overlay_window/mod.rs impl State::repair_cancelled_foreground
-fn 778 crates/snip-core/src/overlay_window/mod.rs impl State::show
+fn 683 crates/snip-core/src/overlay_window/mod.rs impl State::show
 fn 122 crates/snip-core/src/overlay_window/mod.rs impl State::swap_clean
-fn 1466 crates/snip-core/src/overlay_window/paint.rs impl State::paint_selected
+fn 1422 crates/snip-core/src/overlay_window/paint.rs impl State::paint_selected
 fn 140 crates/snip-core/src/overlay_window/tests/focus.rs promote_to_focused_when_foreground_refused_falls_back_cleanly
 fn 134 crates/snip-core/src/overlay_window/tests/focus.rs screenshot_confirm_hands_the_foreground_back_while_fading
 fn 147 crates/snip-core/src/overlay_window/tests/selection.rs magnetic_edges_clears_on_picker_mode_switch_and_holds_back
@@ -156,13 +149,13 @@ fn 138 crates/snip-e2e/src/bin/harness/bench_action.rs run
 fn 108 crates/snip-e2e/src/bin/harness/demo.rs editor
 fn 110 crates/snip-e2e/src/bin/harness/demo.rs record_take
 fn 207 crates/snip-e2e/src/bin/harness/editor.rs case_held_clipboard_text_colour_caption
-fn 202 crates/snip-e2e/src/bin/harness/editor.rs case_tall_copy_during_save
-fn 127 crates/snip-e2e/src/bin/harness/file.rs impl FileRig < '_ >::case_editor_crop_menu_and_later_edit
+fn 166 crates/snip-e2e/src/bin/harness/editor.rs case_tall_copy_during_save
+fn 104 crates/snip-e2e/src/bin/harness/file.rs impl FileRig < '_ >::case_editor_crop_menu_and_later_edit
 fn 141 crates/snip-e2e/src/bin/harness/file.rs impl FileRig < '_ >::case_other_modes
 fn 279 crates/snip-e2e/src/bin/harness/main.rs bench_runs
-fn 149 crates/snip-e2e/src/bin/harness/main.rs e2e_cases
+fn 141 crates/snip-e2e/src/bin/harness/main.rs e2e_cases
 fn 104 crates/snip-e2e/src/bin/harness/main.rs full_screen_runs
-fn 155 crates/snip-e2e/src/bin/harness/main.rs parse_args_from
+fn 136 crates/snip-e2e/src/bin/harness/main.rs parse_args_from
 fn 129 crates/snip-e2e/src/bin/harness/pointer.rs impl Shot < '_ >::run_case
 fn 113 crates/snip-e2e/src/bin/harness/reading.rs case_preview_card_dismiss_and_hover
 fn 112 crates/snip-e2e/src/bin/harness/recovery.rs exercise
@@ -170,13 +163,10 @@ fn 376 crates/snip-e2e/src/bin/harness/smooth.rs analyse
 fn 430 crates/snip-e2e/src/bin/harness/smooth.rs impl Run < '_ >::scenario
 fn 108 crates/snip-e2e/src/bin/harness/smooth.rs report
 fn 137 crates/snip-e2e/src/bin/harness/smooth.rs run_all
-fn 103 crates/snip-e2e/src/bin/harness/smooth/tests.rs pin_zoom_accepts_single_frame_notches_and_rejects_no_change
-fn 104 crates/snip-e2e/src/bin/harness/split.rs report_drags
-fn 112 crates/snip-e2e/src/bin/harness/split.rs report_entrances
+fn 101 crates/snip-e2e/src/bin/harness/smooth/tests.rs pin_zoom_accepts_single_frame_notches_and_rejects_no_change
 fn 154 crates/snip-e2e/src/bin/harness/zones.rs impl Pattern < '_ >::run_case
 fn 125 crates/snip-e2e/src/bin/pattern.rs main
 fn 102 crates/snip-e2e/src/hidden.rs impl Place::run
-fn 102 crates/snip-e2e/src/recorder.rs impl Dup::read
 fn 107 crates/snip-e2e/src/video_pattern.rs audio_thread
 fn 275 crates/snip-e2e/src/video_pattern.rs run
 fn 181 crates/snip-e2e/tests/all/home_new.rs homes_new_leaves_home_out_of_the_picture
@@ -216,14 +206,13 @@ fn 209 crates/snip-render/src/controls/capture_bar.rs face
 fn 129 crates/snip-render/src/controls/chip.rs impl Chip::place_in_editor
 fn 110 crates/snip-render/src/controls/clip_bar.rs clip_bar
 fn 125 crates/snip-render/src/controls/clip_bar.rs paint_clip_bar_rest
-fn 320 crates/snip-render/src/controls/flyout.rs flyout
+fn 311 crates/snip-render/src/controls/flyout.rs flyout
 fn 115 crates/snip-render/src/controls/flyout.rs impl FlyoutPainting < '_ >::paint
 fn 121 crates/snip-render/src/controls/flyout/format.rs impl Flyout::format_row
 fn 210 crates/snip-render/src/controls/flyout/format.rs impl FlyoutPainting < '_ >::format_row
 fn 118 crates/snip-render/src/controls/flyout/frame.rs impl FlyoutPainting < '_ >::frame_options
 fn 118 crates/snip-render/src/controls/flyout/frame.rs impl FramePanel::narrow_rows
 fn 106 crates/snip-render/src/controls/flyout/spotlight.rs impl FlyoutPainting < '_ >::spot_panel
-fn 186 crates/snip-render/src/controls/game_hud.rs impl GameHudClock::capture_visible
 fn 101 crates/snip-render/src/controls/gif_panel.rs paint_gif_panel_now
 fn 155 crates/snip-render/src/controls/gif_panel.rs radio_card
 fn 131 crates/snip-render/src/controls/looks.rs impl FlyoutLooks::update
@@ -236,18 +225,15 @@ fn 123 crates/snip-render/src/controls/record_bar.rs paint_start_to_record_morph
 fn 200 crates/snip-render/src/controls/timeline_bar.rs paint_strip
 fn 205 crates/snip-render/src/controls/tooltip.rs tests::crumb_acrylic_strip_matches_exact_rect_and_reuses_across_steps
 fn 203 crates/snip-render/src/controls/tooltip.rs tests::hint_runs_width_and_paint_match_reference_pixels
-fn 115 crates/snip-render/src/controls/tray_menu.rs paint_tray_menu
 fn 186 crates/snip-render/src/draw.rs draw_caption_frame
 fn 101 crates/snip-render/src/flatten.rs paint_region
 fn 284 crates/snip-render/src/overlay.rs bar_slots
-fn 193 crates/snip-render/src/overlay.rs changed_parts
+fn 185 crates/snip-render/src/overlay.rs changed_parts
 fn 141 crates/snip-render/src/overlay.rs footprint
 fn 122 crates/snip-render/src/overlay.rs paint_frame
 fn 633 crates/snip-render/src/overlay.rs paint_overlay_in
 fn 249 crates/snip-render/src/overlay.rs paint_snap_point
 fn 124 crates/snip-render/src/overlay.rs prepare_overlay_with
-fn 116 crates/snip-render/src/overlay.rs selection_handle_pieces
-fn 115 crates/snip-render/src/overlay.rs selection_snap_pieces
 fn 110 crates/snip-render/src/painter.rs impl < 'a > Painter < 'a >::draw_tiles
 fn 171 crates/snip-render/src/painter/acrylic.rs build_surface_variants
 fn 169 crates/snip-render/src/painter/acrylic.rs impl Painter < '_ >::acrylic
@@ -260,7 +246,6 @@ fn 103 crates/snip-render/src/painter/obscure/spotlight.rs impl SpotlightLayer::
 fn 108 crates/snip-render/src/painter/obscure/spotlight.rs impl SpotlightLayer::prepare_input
 fn 246 crates/snip-render/src/renderer.rs impl Renderer::for_layered_window
 fn 116 crates/snip-render/src/renderer/hint_layer.rs impl HintLayer::paint
-fn 143 crates/snip-render/src/renderer/selection_line.rs impl SelectionLine::place
 fn 109 crates/snip-render/tests/all/overlay.rs magnet_pictures
 fn 127 crates/snip-render/tests/all/overlay.rs quick_markup_and_text_highlights_sit_under_the_selection_frame
 fn 115 crates/snip-render/tests/all/overlay.rs the_layers_compose_into_the_overlay
@@ -288,11 +273,7 @@ fn 123 crates/snip-ui/src/widgets/card.rs impl RenderOnce for SettingsCard::rend
 fn 229 crates/snip-ui/src/widgets/card.rs impl RenderOnce for SummaryCard::render
 fn 286 crates/snip-ui/src/widgets/controls.rs impl PushButton::build_element
 fn 294 crates/snip-ui/src/widgets/controls.rs impl RenderOnce for Toggle::render
-fn 346 crates/snip-ui/src/widgets/facet_menu.rs impl RenderOnce for FacetSelect::render
-fn 205 crates/snip-ui/src/widgets/facet_menu.rs render_row
-fn 244 crates/snip-ui/src/widgets/facet_menu.rs render_surface
 fn 118 crates/snip-ui/src/widgets/info_bar.rs impl RenderOnce for InfoBar::render
-fn 176 crates/snip-ui/src/widgets/menu_button.rs impl RenderOnce for MenuButton::render
 fn 120 crates/snip-ui/src/widgets/scene.rs impl Render for SelectionScene::render
 fn 109 crates/snip-ui/src/widgets/scene.rs overlay
 fn 412 crates/snip-ui/src/widgets/scrollbar.rs impl RenderOnce for ScrollBar::render
@@ -304,7 +285,7 @@ fn 162 crates/snip-ui/src/widgets/title_bar.rs render_caption_button
 fn 126 crates/snip-ui/tests/all/open_picture.rs drag_and_drop_handles_valid_wrong_and_multiple_files
 fn 107 crates/snip-ui/tests/all/updates.rs restarting_keeps_the_offer_and_only_its_own_failure
 fn 154 crates/snip-video/src/clip_window.rs impl State::new
-fn 212 crates/snip-video/src/clip_window.rs impl State::paint_scene
+fn 211 crates/snip-video/src/clip_window.rs impl State::paint_scene
 fn 173 crates/snip-video/src/control_bar.rs impl ControlBar::frame
 fn 118 crates/snip-video/src/control_bar.rs impl ControlBar::take_input
 fn 157 crates/snip-video/src/helper.rs impl App::begin
@@ -325,7 +306,6 @@ repeat 15 crates/snip-core/src/editor_window.rs
 repeat 12 crates/snip-core/src/editor_window/tests/copying.rs
 repeat 28 crates/snip-core/src/editor_window/tests/mod.rs
 repeat 28 crates/snip-core/src/editor_window/tests/pacing.rs
-repeat 94 crates/snip-core/src/overlay_window/mod.rs
 repeat 70 crates/snip-core/src/overlay_window/tests/focus.rs
 repeat 16 crates/snip-core/src/overlay_window/tests/mod.rs
 repeat 132 crates/snip-core/src/overlay_window/tests/show.rs
@@ -366,13 +346,10 @@ repeat 38 crates/snip-settings/src/write.rs
 repeat 38 crates/snip-settings/tests/all/common.rs
 repeat 12 crates/snip-ui/build.rs
 repeat 24 crates/snip-ui/src/app/tests.rs
-repeat 26 crates/snip-ui/src/widgets/facet_menu/tests.rs
 repeat 24 crates/snip-ui/src/widgets/segmented.rs
 repeat 36 crates/snip-ui/src/widgets/title_bar.rs
 repeat 24 crates/snip-video/build.rs
 repeat 15 crates/snip-video/src/clip_window.rs
-repeat 14 crates/snip-video/src/control_bar.rs
-repeat 14 crates/snip-video/src/layer.rs
 repeat 30 crates/snip-video/tests/all/clip.rs
 repeat 28 crates/snip-video/tests/all/helper.rs
 repeat 12 crates/snip-video/tests/all/imports.rs

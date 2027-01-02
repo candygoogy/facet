@@ -154,7 +154,7 @@ const PREFETCH_MIN_PX: u32 = 40;
 /// Where the overlay gets its zones: [`ZoneSource`], or a stand-in in tests. Every call is
 /// made on the overlay's thread and never waits for another process.
 pub(crate) trait ZoneProvider {
-    fn report(&self, _trigger: Instant, _now: Instant) -> Option<snip_capture::ZoneReport> {
+    fn report(&self, _trigger: Instant) -> Option<snip_capture::ZoneReport> {
         None
     }
     fn popup_pending_at(&self, _p: Point) -> bool {
@@ -211,8 +211,8 @@ pub(crate) trait ZoneProvider {
 }
 
 impl ZoneProvider for ZoneSource {
-    fn report(&self, trigger: Instant, now: Instant) -> Option<snip_capture::ZoneReport> {
-        Some(ZoneSource::report(self, trigger, now))
+    fn report(&self, trigger: Instant) -> Option<snip_capture::ZoneReport> {
+        Some(ZoneSource::report(self, trigger))
     }
     fn popup_pending_at(&self, p: Point) -> bool {
         ZoneSource::popup_pending_at(self, p)
@@ -1311,10 +1311,7 @@ impl State {
             let list = src.windows();
             if list.is_none() {
                 let now = Instant::now();
-                if !src
-                    .report(now, now)
-                    .is_some_and(|report| report.worker_lost)
-                {
+                if !src.report(now).is_some_and(|report| report.worker_lost) {
                     return false;
                 }
             }

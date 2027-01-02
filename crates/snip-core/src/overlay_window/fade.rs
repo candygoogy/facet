@@ -454,11 +454,11 @@ impl State {
         log.finish(now, result);
         let trigger = log.trigger.unwrap_or(now);
         log.list = if let Some(window) = &log.window {
-            Some(window.report(trigger, now))
+            Some(window.report(trigger))
         } else {
             self.zone_source
                 .as_ref()
-                .and_then(|src| src.report(trigger, now))
+                .and_then(|src| src.report(trigger))
         };
         session.captured_parts = result.and_then(|out| self.capture_parts(&session, out));
         self.end_zones(&mut session);
