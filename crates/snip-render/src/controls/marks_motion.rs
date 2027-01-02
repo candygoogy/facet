@@ -458,84 +458,8 @@ fn light_length(from: f32, to: f32) -> Duration {
     MARKS_FADE.mul_f32((to - from).abs().min(1.0))
 }
 
-/// The zone line's opacity: linear from `from` at `since` to `to` (0.0 or 1.0), at the rate
-/// of [`MARKS_FADE`] for the whole way, which the compositor runs by itself
-/// ([`LineOpacity::curve`]). Two that hold the same value are equal whenever they began.
-#[derive(Debug, Clone, Copy)]
-pub struct LineOpacity {
-    /// Its opacity at `since`.
-    pub from: f32,
-    /// Where it goes and stays.
-    pub to: f32,
-    /// When it set off from `from`.
-    pub since: Instant,
-}
-
-impl PartialEq for LineOpacity {
-    fn eq(&self, other: &LineOpacity) -> bool {
-        self.from.to_bits() == other.from.to_bits()
-            && self.to.to_bits() == other.to.to_bits()
-            && (self.from == self.to || self.since == other.since)
-    }
-}
-
-impl LineOpacity {
-    /// In full from `now`.
-    pub fn full(now: Instant) -> LineOpacity {
-        LineOpacity {
-            from: 1.0,
-            to: 1.0,
-            since: now,
-        }
-    }
-
-    /// Its opacity at `now`.
-    pub fn at(&self, now: Instant) -> f32 {
-        let length = light_length(self.from, self.to).as_secs_f32();
-        let t = now.saturating_duration_since(self.since).as_secs_f32();
-        let k = if length > 0.0 {
-            (t / length).min(1.0)
-        } else {
-            1.0
-        };
-        self.from + (self.to - self.from) * k
-    }
-
-    /// Whether it got to `to` by `now`.
-    pub fn done(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.since) >= light_length(self.from, self.to)
-    }
-
-    /// From where it is at `now` to `to`.
-    fn towards(&self, to: f32, now: Instant) -> LineOpacity {
-        LineOpacity {
-            from: self.at(now),
-            to,
-            since: now,
-        }
-    }
-
-    /// The curve the compositor runs from `since`: held at `to` when it holds.
-    pub fn curve(&self) -> CubicCurve {
-        let length = light_length(self.from, self.to).as_secs_f64();
-        let pieces = if length > 0.0 {
-            vec![CubicPiece {
-                begin: 0.0,
-                constant: self.from,
-                linear: (self.to - self.from).signum() / MARKS_FADE.as_secs_f32(),
-                quadratic: 0.0,
-                cubic: 0.0,
-            }]
-        } else {
-            Vec::new()
-        };
-        CubicCurve {
-            pieces,
-            duration: length,
-            end: self.to,
-        }
-    }
-}
+/// The zone line's opacity over [`MARKS_FADE`] (83 ms).
+pub type LineOpacity = super::motion::LinearOpacity<{ table::FASTER_MS }>;
 
 /// The line over the window or zone the pointer lights, as its one drawer shows it (the
 /// compositor's zone line, [`crate::ZoneLine`]): nothing else draws it, so it shows once.

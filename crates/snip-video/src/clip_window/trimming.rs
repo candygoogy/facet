@@ -136,9 +136,6 @@ pub(crate) fn trimming_text(percent: u32) -> String {
     format!("Trimming {percent}%")
 }
 
-/// How long the strip's frames take to fade in ([`FAST_EASE`]).
-pub(super) const STRIP_FADE: Duration = FAST_EASE;
-
 /// How far trim mode's layout is from the clip's (0.0) to the strip's (1.0) at `now`: it
 /// moves as a flyout slides (167 ms decelerate in, 167 ms accelerate out; the flyouts'
 /// opening), at once with animations off. The slide, not the opacity: a
@@ -399,7 +396,7 @@ pub(super) struct HandleDrag {
 }
 
 impl HandleDrag {
-    fn new(id: ControlId, x: i32, edge: i32, frame: u64, played: bool) -> Self {
+    pub(super) fn new(id: ControlId, x: i32, edge: i32, frame: u64, played: bool) -> Self {
         Self {
             id,
             offset: x - edge,
@@ -567,7 +564,7 @@ impl State {
         self.sync_timeline_motion(now);
         if self.thumbs.len() == STRIP_CELLS {
             // Made before: they fade in again.
-            self.strip_since = Some(now);
+            self.restart_strip_fade(now);
         }
         self.request_strip();
     }
@@ -799,7 +796,7 @@ impl State {
         self.frames = 0;
         self.position = 0;
         self.playing = false;
-        self.play_glyph.snap(PLAY_ICON);
+        self.snap_play_glyph(PLAY_ICON, now);
         self.rest_on(None, now);
         self.relayout();
         self.sync_bar_swap(now);
@@ -940,7 +937,7 @@ impl State {
                     }
                 }
                 if self.thumbs.len() == STRIP_CELLS {
-                    self.strip_since = Some(Instant::now());
+                    self.restart_strip_fade(Instant::now());
                     self.parts.push(self.timeline_area());
                 }
             }
@@ -954,23 +951,19 @@ impl State {
         }
     }
 
+    pub(super) fn restart_strip_fade(&mut self, now: Instant) {
+        self.strip_presence = Presence::new(TIP, self.animate);
+        self.strip_presence.set(true, now);
+    }
+
     /// How far the strip's frames have faded in at `now` (167 ms).
     pub(super) fn strip_fade(&self, now: Instant) -> f32 {
-        match self.strip_since {
-            Some(t) if self.animate => (now.saturating_duration_since(t).as_secs_f32()
-                / STRIP_FADE.as_secs_f32())
-            .clamp(0.0, 1.0),
-            _ => 1.0,
-        }
+        self.strip_presence.opacity(now)
     }
 
     /// The strip's frames are fading in.
     pub(super) fn strip_fading(&self, now: Instant) -> bool {
-        self.trim.is_some()
-            && self.animate
-            && self
-                .strip_since
-                .is_some_and(|t| now.saturating_duration_since(t) < STRIP_FADE)
+        self.trim.is_some() && self.strip_presence.running(now)
     }
 
     /// Cancels any in-flight trim-strip decode; partial frames are cleared (all or none show).

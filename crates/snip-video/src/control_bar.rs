@@ -40,14 +40,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, EVENT_OBJECT_FOCUS, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_STATECHANGE,
-    GetForegroundWindow, IsIconic, IsWindow, IsWindowVisible, STATE_SYSTEM_CHECKED,
-    STATE_SYSTEM_FOCUSED, SetForegroundWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    GetForegroundWindow, IsIconic, IsWindow, STATE_SYSTEM_CHECKED, STATE_SYSTEM_FOCUSED,
+    SetForegroundWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE,
 };
 use windows::core::{Interface, PCWSTR, w};
 
 use crate::bar_swap::{Step, Swap};
-use crate::layer::{Layer, MAX_FRAME_DEFERS, fade_due};
+use crate::layer::{Layer, fade_due, frame_decision, paint_full};
 
 /// The bar window's class.
 const CLASS: PCWSTR = w!("FacetRecordBar");
@@ -1601,7 +1601,7 @@ impl ControlBar {
     /// (`<= 30 Hz`) `WS_EX_LAYERED` composition swap chain so DWM/driver moves, stalls, or
     /// 2-buffer rotation can never leave the bar blank outside the time slot.
     ///
-    /// Drains `target.frame_ready()` and defers up to [`MAX_FRAME_DEFERS`] vblanks when the
+    /// Drains `target.frame_ready()` and defers up to the frame defer cap when the
     /// visible swap chain is still busy, preventing blocking `Present(1, 0)` stalls on
     /// multi-window ticks. Returns `Ok(false)` when deferred (with `self.stale = true`).
     fn paint(&mut self, now: Instant, since_ms: u64) -> Result<bool, WinError> {
@@ -1612,15 +1612,10 @@ impl ControlBar {
             self.broken = true;
             return Ok(true);
         };
-        let ready = target.frame_ready();
-        // SAFETY: plain query on our own window handle.
-        let visible = self.shown && unsafe { IsWindowVisible(hwnd) }.as_bool();
-        if visible && !ready && self.deferred < MAX_FRAME_DEFERS {
-            self.deferred += 1;
+        let Some(immediate) = frame_decision(target, hwnd, self.shown, &mut self.deferred) else {
             self.stale = true;
             return Ok(false);
-        }
-        self.deferred = 0;
+        };
 
         let motion = self.anims.motion(now);
         let mut view = RecordBarView {
@@ -1655,22 +1650,9 @@ impl ControlBar {
         }
         let wait = time_slot_repaint_ms(&view);
         let drawn = meter_step(view.mic_level, self.scale_percent);
-        let painted = target.begin().and_then(|mut p| {
-            p.clear([0, 0, 0, 0]);
-            paint_record_bar(&mut p, &view);
-            p.finish()
-        });
         #[cfg(test)]
-        let immediate = (visible && ready) || self.present_immediate;
-        #[cfg(not(test))]
-        let immediate = visible && ready;
-        let presented = painted.and_then(|()| {
-            if immediate {
-                target.present_immediate()
-            } else {
-                target.present()
-            }
-        });
+        let immediate = immediate || self.present_immediate;
+        let presented = paint_full(target, immediate, |p| paint_record_bar(p, &view));
         if presented.is_err() {
             self.broken = true;
         } else if self.shown {

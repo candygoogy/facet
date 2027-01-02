@@ -2161,16 +2161,7 @@ impl Layers {
                         if let Some(begin) = begin {
                             let _ = animation.SetAbsoluteBeginTime(*begin);
                         }
-                        for p in &curve.pieces {
-                            animation.AddCubic(
-                                p.begin,
-                                p.constant,
-                                p.linear,
-                                p.quadratic,
-                                p.cubic,
-                            )?;
-                        }
-                        animation.End(curve.duration, curve.end)?;
+                        write_curve(&animation, curve)?;
                         s.dim_effect.SetOpacity(&animation)?;
                         s.dim.SetEffect(&s.dim_effect)?;
                     }
@@ -2226,10 +2217,7 @@ impl Layers {
                 );
                 began = animation.SetAbsoluteBeginTime(begin).ok().map(|()| begin);
             }
-            for p in &curve.pieces {
-                animation.AddCubic(p.begin, p.constant, p.linear, p.quadratic, p.cubic)?;
-            }
-            animation.End(curve.duration, curve.end)?;
+            write_curve(&animation, curve)?;
             effect.SetOpacity(&animation)?;
             visual.SetEffect(effect)?;
             Ok(began)
@@ -2642,6 +2630,17 @@ fn fill_animation(
         if let Some(begin) = begin {
             let _ = animation.SetAbsoluteBeginTime(begin);
         }
+        write_curve(animation, curve)
+    }
+}
+
+/// Writes `curve`'s cubic pieces and end value into `animation`.
+fn write_curve(
+    animation: &IDCompositionAnimation,
+    curve: &CubicCurve,
+) -> windows::core::Result<()> {
+    // SAFETY: plain calls on a live animation of this device.
+    unsafe {
         for p in &curve.pieces {
             animation.AddCubic(p.begin, p.constant, p.linear, p.quadratic, p.cubic)?;
         }

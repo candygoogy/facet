@@ -3,10 +3,13 @@
 use std::sync::Arc;
 
 use snip_draw::default_style;
-use snip_geometry::{Mode, Point, Rect};
+use snip_geometry::design::menu;
+use snip_geometry::{Mode, Point, Rect, RectF, dip_to_px};
 
 use super::flyout::{Flyout, FlyoutKind, flyout};
+use super::paint::glyph;
 use super::{Bar, Control, ControlId, ControlState, ToolKeys};
+use crate::painter::{Painter, TextAlign, TextStyle};
 
 /// Commands for editable captions, distinct from recognised text actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -356,6 +359,45 @@ impl Bar {
         self.close_menu();
         BarResponse::Activated(id)
     }
+}
+
+/// Paints an ordinary menu row's optional icon and label in `r`, raising the label by
+/// `raise_dip` DIPs.
+pub(crate) fn paint_menu_row_text(
+    p: &mut Painter<'_>,
+    r: RectF,
+    icon: Option<char>,
+    label: &str,
+    ink: [u8; 4],
+    raise_dip: f32,
+    scale: u32,
+) {
+    let px = |dip: f32| dip_to_px(dip, scale) as f32;
+    let label_left = match icon {
+        Some(ch) => {
+            let icon_r = RectF {
+                left: r.left + px(menu::ICON.0),
+                right: r.left + px(menu::ICON.1),
+                ..r
+            };
+            glyph(p, ch, icon_r, &TextStyle::icon(px(16.0)), ink);
+            menu::LABEL
+        }
+        None => menu::ICON.0,
+    };
+    let raise = px(raise_dip);
+    let label_r = RectF {
+        left: r.left + px(label_left),
+        top: r.top - raise,
+        bottom: r.bottom - raise,
+        ..r
+    };
+    p.text(
+        label,
+        label_r,
+        &TextStyle::ui(px(14.0), 400, TextAlign::Start),
+        ink,
+    );
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ use snip_geometry::{Point, PointF, Rect, RectF, dip_to_px};
 
 use super::capture_bar::{CHEVRON, checked_if, control, menu_keys};
 use super::looks::thumb_centre_dip;
+use super::menu::paint_menu_row_text;
 use super::motion::{FLYOUT_SLIDE_DIP, Motion};
 use super::paint::{
     SWITCH_TRACK_DIP, SliderParts, SwitchLook, fade, glyph, mix, paint_focus_ring, paint_keycaps,
@@ -269,8 +270,6 @@ const BLUR_LOOK: f32 = 100.0;
 const COLOR_ROW: f32 = 32.0;
 const COLOR_BUTTON: f32 = 120.0;
 const ERASE_BUTTON: f32 = 32.0;
-const ITEM: f32 = 36.0;
-const ITEM_GAP: f32 = 2.0;
 const MENU_PAD: f32 = 4.0;
 const MENU_WIDTH: f32 = 200.0;
 /// Space between the button and its flyout.
@@ -561,23 +560,14 @@ pub fn flyout(
             }
             f.controls.reserve(ids.len());
             for (i, (id, enabled)) in ids.into_iter().enumerate() {
-                if i > 0 {
-                    y += px(ITEM_GAP);
-                }
                 let state = if enabled {
                     ControlState::Normal
                 } else {
                     ControlState::Disabled
                 };
                 let mut c = control(id, state);
-                c.rect = Rect {
-                    left: px(MENU_PAD),
-                    top: y,
-                    right: w - px(MENU_PAD),
-                    bottom: y + px(ITEM),
-                };
+                c.rect = super::layout::menu_row_rect(i, 0, w, &mut y, scale_percent);
                 f.controls.push(c);
-                y += px(ITEM);
             }
             f.rect = sized(w, y + px(MENU_PAD));
         }
@@ -1624,39 +1614,20 @@ impl FlyoutPainting<'_> {
         let r = RectF::from(c.rect);
         let radius = self.px(4.0);
         self.paint_hover(p, c, r, radius);
-        let icon = TextStyle::icon(self.px(16.0));
-        let icon_r = RectF {
-            left: r.left + self.px(12.0),
-            right: r.left + self.px(28.0),
-            ..r
-        };
         let ink = if c.state == ControlState::Disabled {
             t.icon_disabled
         } else {
             self.on_fill(c, t.icon)
         };
-        glyph(p, c.icon, icon_r, &icon, ink);
-        let label = RectF {
-            left: r.left + self.px(menu::LABEL),
-            ..r
+        let scale = self.f.scale_percent;
+        paint_menu_row_text(p, r, Some(c.icon), c.tooltip, ink, 0.0, scale);
+        // A disabled row's keys dim as the tray's do while the shortcuts are paused.
+        let strength = if c.state == ControlState::Disabled {
+            keycap::PAUSED
+        } else {
+            1.0
         };
-        p.text(
-            c.tooltip,
-            label,
-            &self.text(14.0, 400, TextAlign::Start),
-            ink,
-        );
-        let keys = menu_keys(c.id);
-        if !keys.is_empty() {
-            let (dark, scale) = (self.dark, self.f.scale_percent);
-            let paint = |p: &mut Painter<'_>| paint_keycaps(p, keys, r, dark, scale);
-            // A disabled row's keys dim as the tray's do while the shortcuts are paused.
-            if c.state == ControlState::Disabled {
-                p.opacity_within(r, keycap::PAUSED, paint);
-            } else {
-                paint(p);
-            }
-        }
+        paint_keycaps(p, menu_keys(c.id), r, self.dark, scale, strength);
         self.focus_ring(p, c, radius);
     }
 }

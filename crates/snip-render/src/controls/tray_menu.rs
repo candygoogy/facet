@@ -26,13 +26,14 @@ use std::borrow::Cow;
 use super::ControlState;
 use super::flyout::{slider_parts, thumb_centre_px};
 use super::looks::thumb_centre_dip;
+use super::menu::paint_menu_row_text;
 use super::paint::{
-    SWITCH_TRACK_DIP, SwitchLook, blend as mix, fade, glyph, mix as mix_premultiplied,
-    paint_keycaps, paint_slider, paint_switch, theme,
+    SWITCH_TRACK_DIP, SwitchLook, blend as mix, fade, mix as mix_premultiplied, paint_keycaps,
+    paint_slider, paint_switch, theme,
 };
 use super::slider::Slider;
 use crate::controls::preview::Surface;
-use crate::painter::{ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT};
+use crate::painter::{Painter, TextAlign, TextStyle, UI_FONT};
 use crate::renderer::Image;
 
 /// A row of the tray menu.
@@ -261,8 +262,6 @@ const ITEM: f32 = menu::ROW;
 const ITEM_GAP: f32 = menu::ROW_GAP;
 const ROW_RADIUS: f32 = menu::ROW_RADIUS;
 const RADIUS: f32 = menu::RADIUS;
-const ITEM_ICON: (f32, f32) = menu::ICON;
-const ITEM_LABEL: f32 = menu::LABEL;
 /// The right inset of the keycaps and the opacity row's value.
 const CAPS_INSET: f32 = menu::RIGHT;
 /// The switch, as the overlay's switch rows have it ([`paint_switch`]).
@@ -719,12 +718,6 @@ pub fn paint_tray_menu(p: &mut Painter<'_>, view: &TrayMenuView<'_>) {
     for d in &m.dividers {
         p.fill_rect(RectF::from(*d), t.divider);
     }
-    let text = |size: f32, weight: u16, align| TextStyle {
-        family: UI_FONT,
-        size: px(size),
-        weight,
-        align,
-    };
     for &(item, rect) in &m.rows {
         let r = RectF::from(rect);
         let now = m.row_state(item);
@@ -776,43 +769,14 @@ pub fn paint_tray_menu(p: &mut Painter<'_>, view: &TrayMenuView<'_>) {
             paint_header(p, view, r, ink, (lit, pressed));
             continue;
         }
-        let icon = TextStyle {
-            family: ICON_FONT,
-            size: px(16.0),
-            weight: 400,
-            align: TextAlign::Center,
-        };
-        let icon_r = RectF {
-            left: r.left + px(ITEM_ICON.0),
-            right: r.left + px(ITEM_ICON.1),
-            ..r
-        };
-        glyph(p, item.glyph(), icon_r, &icon, ink);
-        let label = RectF {
-            left: r.left + px(ITEM_LABEL),
-            ..r
-        };
-        p.text(
-            &m.label(item),
-            label,
-            &text(14.0, 400, TextAlign::Start),
-            ink,
-        );
+        paint_menu_row_text(p, r, Some(item.glyph()), &m.label(item), ink, 0.0, scale);
         if item == TrayItem::PinOpacity {
             paint_opacity(p, view, r, ink);
             continue;
         }
-        let keys = m.keys(item);
-        if !keys.is_empty() {
-            let paint = |p: &mut Painter<'_>| paint_keycaps(p, &keys, r, view.dark, scale);
-            // Dimmed while paused, brightening and dimming with the switch's knob.
-            let strength = keycap::PAUSED + (1.0 - keycap::PAUSED) * view.switch.clamp(0.0, 1.0);
-            if strength < 1.0 {
-                p.opacity_within(r, strength, paint);
-            } else {
-                paint(p);
-            }
-        }
+        // Dimmed while paused, brightening and dimming with the switch's knob.
+        let strength = keycap::PAUSED + (1.0 - keycap::PAUSED) * view.switch.clamp(0.0, 1.0);
+        paint_keycaps(p, &m.keys(item), r, view.dark, scale, strength);
     }
 }
 

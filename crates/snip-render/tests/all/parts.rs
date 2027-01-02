@@ -2134,4 +2134,15 @@ fn fallback_drag_release_at_same_pixel_repaints_border_ring_for_handles() {
         Changed::Parts(Vec::new()),
         "normal compositor path must not dirty marks when releasing at the same pixel"
     );
+
+    // Fallback move, disappear and appear must match full repaint pixel-for-pixel.
+    let moved = Frame::new(Mode::Rectangle, Vec::new())
+        .pointer(&[Pointer::Down(at(220, 200)), Pointer::Move(at(980, 660))]);
+    let mut moved_fb = moved;
+    moved_fb.selection_on_marks = true;
+    let _ = scene.marks(&released, &moved_fb);
+    let mut cleared = Frame::new(Mode::Rectangle, Vec::new());
+    cleared.selection_on_marks = true;
+    let _ = scene.marks(&moved_fb, &cleared);
+    let _ = scene.marks(&cleared, &released);
 }

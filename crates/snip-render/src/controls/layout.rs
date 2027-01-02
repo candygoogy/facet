@@ -170,6 +170,30 @@ pub(crate) fn menu(items: Vec<Control>, bar: Rect, scale_percent: u32) -> Menu {
     )
 }
 
+/// Next ordinary menu row rectangle between `left` and `right`, advancing `y` past it
+/// (with the inter-row gap after the first).
+pub(crate) fn menu_row_rect(
+    index: usize,
+    left: i32,
+    right: i32,
+    y: &mut i32,
+    scale_percent: u32,
+) -> Rect {
+    let px = |dip| dip_to_px(dip, scale_percent);
+    let (pad, h) = (px(MENU_PADDING_DIP), px(ITEM_HEIGHT_DIP));
+    if index > 0 {
+        *y += px(ITEM_GAP_DIP);
+    }
+    let rect = Rect {
+        left: left + pad,
+        top: *y,
+        right: right - pad,
+        bottom: *y + h,
+    };
+    *y += h;
+    rect
+}
+
 /// A closed menu of `items` for drop-down `button`, `width_dip` wide, its left edge at
 /// `left`, its top just below `bar_bottom` (the items' `rect`s are set here).
 pub(crate) fn menu_at(
@@ -182,8 +206,6 @@ pub(crate) fn menu_at(
 ) -> Menu {
     let px = |dip| dip_to_px(dip, scale_percent);
     let pad = px(MENU_PADDING_DIP);
-    let item_h = px(ITEM_HEIGHT_DIP);
-    let item_gap = px(ITEM_GAP_DIP);
     let top = bar_bottom + px(MENU_OFFSET_DIP);
     let right = left + px(width_dip);
     let mut y = top + pad;
@@ -191,16 +213,7 @@ pub(crate) fn menu_at(
         .into_iter()
         .enumerate()
         .map(|(i, mut c)| {
-            if i > 0 {
-                y += item_gap;
-            }
-            c.rect = Rect {
-                left: left + pad,
-                top: y,
-                right: right - pad,
-                bottom: y + item_h,
-            };
-            y += item_h;
+            c.rect = menu_row_rect(i, left, right, &mut y, scale_percent);
             c
         })
         .collect();

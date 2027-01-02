@@ -58,10 +58,6 @@ const MARK_REACH_DIP: f32 = 24.0;
 const LABEL_DIP: f32 = 14.0;
 /// Space between the Start button's glyph and its label, in DIPs.
 const START_GAP_DIP: f32 = 8.0;
-/// A menu item's icon is centred between these distances from its left edge, and its label
-/// starts at the second number plus 12, in DIPs.
-const ITEM_ICON_DIP: (f32, f32) = (12.0, 28.0);
-const ITEM_LABEL_DIP: f32 = 40.0;
 /// How far the label is raised from DirectWrite's vertical centre, in DIPs: DirectWrite
 /// centres Segoe UI's line box a DIP lower than the design's 20-DIP line does.
 const ITEM_LABEL_RAISE_DIP: f32 = 1.0;
@@ -1268,21 +1264,21 @@ impl Painting<'_> {
         for c in &bar.controls {
             self.button(p, c, &icon_style);
         }
-        self.bar_menu(p, &icon_style);
+        self.bar_menu(p);
     }
 
     /// The bar's menu, open or fading out once closed.
-    fn bar_menu(&self, p: &mut Painter<'_>, icon_style: &TextStyle) {
+    fn bar_menu(&self, p: &mut Painter<'_>) {
         let bar = self.bar;
         if bar.menu.open {
             let (reveal, fade) = (self.motion.menu_reveal, self.motion.menu_fade);
-            self.menu_appearing(p, &bar.menu, reveal, fade, icon_style);
+            self.menu_appearing(p, &bar.menu, reveal, fade);
         } else if let Some((ghost, a)) = &self.motion.menu_ghost
             && bar.controls.iter().any(|c| c.id == ghost.button)
         {
             // A menu of this bar that closed: it fades out where it was ([`MENU`]).
             let reveal = (a.reveal < 1.0).then_some(a.reveal);
-            self.menu_appearing(p, ghost, reveal, Some(a.opacity), icon_style);
+            self.menu_appearing(p, ghost, reveal, Some(a.opacity));
         }
     }
 
@@ -1370,7 +1366,7 @@ impl Painting<'_> {
                 }
             }
         });
-        self.bar_menu(p, &icon_style);
+        self.bar_menu(p);
     }
 
     /// The panel of a bar closing up or widening, at `r` between its two widths, with
@@ -1444,7 +1440,6 @@ impl Painting<'_> {
         menu: &Menu,
         reveal: Option<f32>,
         fade: Option<f32>,
-        icon_style: &TextStyle,
     ) {
         let opacity = fade.unwrap_or(1.0).clamp(0.0, 1.0);
         if opacity <= 0.0 {
@@ -1460,9 +1455,9 @@ impl Painting<'_> {
                     right: r.right + reach,
                     bottom: (r.top + share.clamp(0.0, 1.0) * (r.bottom - r.top)).round(),
                 };
-                p.clip(shown, |p| self.menu(p, menu, icon_style));
+                p.clip(shown, |p| self.menu(p, menu));
             }
-            None => self.menu(p, menu, icon_style),
+            None => self.menu(p, menu),
         };
         if opacity < 1.0 {
             let bounds = RectF::from(menu.rect).grow(self.px(PANEL_LAYER_REACH_DIP));
@@ -1860,10 +1855,9 @@ impl Painting<'_> {
 
     /// The open mode menu: an acrylic flyout; the current mode's item filled and marked by
     /// an accent bar at its left; the highlighted item filled; each with its icon and label.
-    fn menu(&self, p: &mut Painter<'_>, menu: &Menu, icon_style: &TextStyle) {
+    fn menu(&self, p: &mut Painter<'_>, menu: &Menu) {
         let t = self.t;
         self.panel(p, menu.rect);
-        let label_style = button_label_style(self.bar.scale_percent);
         let radius = self.px(BUTTON_RADIUS_DIP);
         for item in &menu.items {
             let r = RectF::from(item.rect);
@@ -1904,31 +1898,20 @@ impl Painting<'_> {
             } else {
                 t.icon
             };
-            let icon = RectF {
-                left: r.left + self.px(ITEM_ICON_DIP.0),
-                right: r.left + self.px(ITEM_ICON_DIP.1),
-                ..r
-            };
             // Items without an icon (the colour formats) start their label where the icon
             // would be.
-            let label_left = if item.icon == '\u{0}' {
-                ITEM_ICON_DIP.0
-            } else {
-                glyph(p, item.icon, icon, icon_style, color);
-                ITEM_LABEL_DIP
-            };
-            let raise = self.px(ITEM_LABEL_RAISE_DIP);
-            let label = RectF {
-                left: r.left + self.px(label_left),
-                top: r.top - raise,
-                bottom: r.bottom - raise,
-                ..r
-            };
-            p.text(item.tooltip, label, &label_style, color);
+            let icon = (item.icon != '\u{0}').then_some(item.icon);
+            super::menu::paint_menu_row_text(
+                p,
+                r,
+                icon,
+                item.tooltip,
+                color,
+                ITEM_LABEL_RAISE_DIP,
+                self.bar.scale_percent,
+            );
             let keys = menu.tool_keys.as_ref().map_or(&[][..], |k| k.of(item.id));
-            if !keys.is_empty() {
-                paint_keycaps(p, keys, r, self.dark, self.bar.scale_percent);
-            }
+            paint_keycaps(p, keys, r, self.dark, self.bar.scale_percent, 1.0);
         }
     }
 }
@@ -2231,33 +2214,44 @@ pub(crate) fn keycap_width(p: &mut Painter<'_>, key: &str, k: &keycap::Cap, scal
 }
 
 /// The small keycaps of `keys` ([`keycap::SMALL`]), right-aligned in the menu row `r` at
-/// the row's right inset ([`menu::RIGHT`]): every menu's keys, the tray's as the editor's.
+/// the row's right inset ([`menu::RIGHT`]) at `strength` opacity (no-op when empty).
 pub(crate) fn paint_keycaps<S: AsRef<str>>(
     p: &mut Painter<'_>,
     keys: &[S],
     r: RectF,
     dark: bool,
     scale: u32,
+    strength: f32,
 ) {
-    let k = keycap::SMALL;
-    let px = |dip: f32| dip_to_px(dip, scale) as f32;
-    let widths: Vec<f32> = keys
-        .iter()
-        .map(|key| keycap_width(p, key.as_ref(), &k, scale))
-        .collect();
-    let total: f32 = widths.iter().sum::<f32>() + px(keycap::GAP) * (keys.len() as f32 - 1.0);
-    let h = px(k.height);
-    let top = ((r.top + r.bottom - h) / 2.0).round();
-    let mut left = r.right - px(menu::RIGHT) - total;
-    for (key, w) in keys.iter().zip(widths) {
-        let cap = RectF {
-            left,
-            top,
-            right: left + w,
-            bottom: top + h,
-        };
-        paint_keycap(p, key.as_ref(), cap, &k, dark, scale);
-        left += w + px(keycap::GAP);
+    if keys.is_empty() {
+        return;
+    }
+    let draw = |p: &mut Painter<'_>| {
+        let k = keycap::SMALL;
+        let px = |dip: f32| dip_to_px(dip, scale) as f32;
+        let widths: Vec<f32> = keys
+            .iter()
+            .map(|key| keycap_width(p, key.as_ref(), &k, scale))
+            .collect();
+        let total: f32 = widths.iter().sum::<f32>() + px(keycap::GAP) * (keys.len() as f32 - 1.0);
+        let h = px(k.height);
+        let top = ((r.top + r.bottom - h) / 2.0).round();
+        let mut left = r.right - px(menu::RIGHT) - total;
+        for (key, w) in keys.iter().zip(widths) {
+            let cap = RectF {
+                left,
+                top,
+                right: left + w,
+                bottom: top + h,
+            };
+            paint_keycap(p, key.as_ref(), cap, &k, dark, scale);
+            left += w + px(keycap::GAP);
+        }
+    };
+    if strength < 1.0 {
+        p.opacity_within(r, strength, draw);
+    } else {
+        draw(p);
     }
 }
 

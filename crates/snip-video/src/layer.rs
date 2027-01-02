@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::time::Instant;
 
 use snip_geometry::{Rect, Size};
-use snip_render::window::transient;
+use snip_render::window::{should_paint_frame, transient};
 use snip_render::{Backdrop, Painter, Presence, Renderer, Target, Tooltip, paint_tooltip_with};
 use snip_win::{WinError, on_top};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -56,9 +56,36 @@ pub(crate) fn take_theme_change() -> bool {
 /// The window class of every layer.
 const CLASS: PCWSTR = w!("FacetVideoLayer");
 
-/// Maximum consecutive vblanks a visible paced surface defers when its swap chain's
-/// waitable object has not signalled yet, preventing any occlusion/discard deadlock.
-pub(crate) const MAX_FRAME_DEFERS: u8 = 2;
+/// Drains `target`'s waitable readiness and decides whether to defer (`None`), present
+/// normally (`Some(false)`), or present immediately (`Some(true)`).
+pub(crate) fn frame_decision(
+    target: &mut Target,
+    hwnd: HWND,
+    allow_defer: bool,
+    deferred: &mut u8,
+) -> Option<bool> {
+    let ready = target.frame_ready();
+    // SAFETY: plain query on our own window handle.
+    let visible = allow_defer && unsafe { IsWindowVisible(hwnd) }.as_bool();
+    should_paint_frame(ready || !visible, deferred).then_some(visible && ready)
+}
+
+/// Clears `target`, paints with `draw`, finishes, and presents immediately when `immediate`.
+pub(crate) fn paint_full(
+    target: &mut Target,
+    immediate: bool,
+    draw: impl FnOnce(&mut Painter<'_>),
+) -> Result<(), WinError> {
+    let mut p = target.begin()?;
+    p.clear([0, 0, 0, 0]);
+    draw(&mut p);
+    p.finish()?;
+    if immediate {
+        target.present_immediate()
+    } else {
+        target.present()
+    }
+}
 
 /// A see-through, click-through window with its swap chain. Dropping it destroys it.
 pub struct Layer {
@@ -163,8 +190,8 @@ impl Layer {
     }
 
     /// Paints and presents only if the visible swap chain's waitable object is ready (or
-    /// after [`MAX_FRAME_DEFERS`] consecutive defers), avoiding blocking `Present(1, 0)`
-    /// stalls on multi-window vblank ticks. Returns `Ok(false)` when deferred to next tick.
+    /// after consecutive defers hit the cap), avoiding blocking `Present(1, 0)` stalls on
+    /// multi-window vblank ticks. Returns `Ok(false)` when deferred to next tick.
     pub(crate) fn paint_if_ready(
         &mut self,
         f: impl FnOnce(&mut Painter<'_>),
@@ -180,34 +207,17 @@ impl Layer {
         let Some(target) = self.target.as_mut() else {
             return Ok(true);
         };
-        let ready = target.frame_ready();
-        // SAFETY: plain query on our own window handle.
-        let visible = defer && self.shown && unsafe { IsWindowVisible(self.hwnd) }.as_bool();
-        if visible && !ready && self.deferred < MAX_FRAME_DEFERS {
-            self.deferred += 1;
+        let Some(immediate) =
+            frame_decision(target, self.hwnd, defer && self.shown, &mut self.deferred)
+        else {
             return Ok(false);
-        }
-        self.deferred = 0;
+        };
         #[cfg(test)]
-        {
+        let immediate = {
             self.paints += 1;
-        }
-        let painted = target.begin().and_then(|mut p| {
-            p.clear([0, 0, 0, 0]);
-            f(&mut p);
-            p.finish()
-        });
-        #[cfg(test)]
-        let immediate = (visible && ready) || self.present_immediate;
-        #[cfg(not(test))]
-        let immediate = visible && ready;
-        let presented = painted.and_then(|()| {
-            if immediate {
-                target.present_immediate()
-            } else {
-                target.present()
-            }
-        });
+            immediate || self.present_immediate
+        };
+        let presented = paint_full(target, immediate, f);
         if presented.is_err() {
             self.target = None;
         }

@@ -215,3 +215,52 @@ fn early_ctrl_g_while_opening_opens_once_loaded() {
         GifRequest::Open(true)
     );
 }
+
+#[test]
+fn gif_estimated_caches_matching_success_and_ignores_stale_or_failed() {
+    let r = Renderer::new(snip_render::Backend::Software).unwrap();
+    let win = ClipWindow::make(
+        Rc::new(r),
+        PathBuf::from("no-such-clip.mp4"),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let mut s = win.state.borrow_mut();
+    let t0 = Instant::now();
+    (s.frames, s.video) = (120, Size { w: 1920, h: 1080 });
+    let mut p = GifPanel::open(
+        s.video,
+        30,
+        s.frames,
+        None,
+        crate::gif_panel::GifChoice::default(),
+    );
+    let j1 = p.wanted_estimate(|| 1).unwrap();
+    s.gif.panel = Some(p);
+    s.gif_estimated(
+        99,
+        Some(GifSizes {
+            high: 500,
+            low: 250,
+        }),
+        t0,
+    );
+    assert!(s.gif.cache.is_empty());
+    s.gif_estimated(
+        j1.id,
+        Some(GifSizes {
+            high: 4000,
+            low: 2000,
+        }),
+        t0,
+    );
+    assert_eq!(
+        (s.gif.cache.len(), s.gif.panel.as_ref().unwrap().bytes()),
+        (1, Some(4000))
+    );
+    let p = s.gif.panel.as_mut().unwrap();
+    assert!(p.set_width(800));
+    let j2 = p.wanted_estimate(|| 2).unwrap();
+    s.gif_estimated(j2.id, None, t0);
+    assert!(s.gif.cache.len() == 1 && s.gif.panel.as_ref().unwrap().size_unknown());
+}

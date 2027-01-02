@@ -171,32 +171,26 @@ fn estimate(
     cancel: &dyn Fn() -> bool,
 ) -> Result<Done, MediaError> {
     let progress = |_| !cancel();
+    let run = |device| {
+        encode(
+            src,
+            range,
+            opts,
+            ESTIMATE_EVERY,
+            &mut sink(),
+            &progress,
+            device,
+        )
+    };
     let kept = prepare(&progress, KeptDevice::take)?;
     let (reused, generation) = (kept.reused, kept.generation);
-    match encode(
-        src,
-        range,
-        opts,
-        ESTIMATE_EVERY,
-        &mut sink(),
-        &progress,
-        kept,
-    ) {
+    match run(kept) {
         Err(e) if reused && !matches!(e, MediaError::Cancelled) => {
             tracing::warn!(
                 kind = e.category(),
                 "GIF: estimate failed on the kept device, retrying"
             );
-            let fresh = prepare(&progress, || KeptDevice::replacement(generation))?;
-            encode(
-                src,
-                range,
-                opts,
-                ESTIMATE_EVERY,
-                &mut sink(),
-                &progress,
-                fresh,
-            )
+            run(prepare(&progress, || KeptDevice::replacement(generation))?)
         }
         r => r,
     }

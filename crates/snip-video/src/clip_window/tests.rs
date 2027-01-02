@@ -185,14 +185,24 @@ fn clicking_the_first_picture_queues_play_while_the_clip_opens() {
 #[test]
 fn the_first_picture_fades_in_over_the_empty_plate() {
     let t0 = Instant::now();
-    let first = FirstImage::Since(t0);
+    let mut first = Presence::new(TIP, true);
+    first.set(true, t0);
     let (half, end) = (t0 + FAST_EASE / 2, t0 + FAST_EASE);
-    assert_eq!(first.opacity(t0, true), 0.0);
-    assert!((0.1..0.9).contains(&first.opacity(half, true)));
-    assert!(first.running(half, true));
-    assert_eq!(first.opacity(end, true), 1.0);
-    assert!(!first.running(end, true));
-    assert_eq!(first.opacity(t0, false), 1.0, "without animations");
+    assert_eq!(first.opacity(t0), 0.0);
+    assert!((0.1..0.9).contains(&first.opacity(half)));
+    assert!(first.running(half));
+    assert_eq!(first.opacity(end), 1.0);
+    assert!(!first.running(end));
+    let mut off = Presence::new(TIP, false);
+    off.set(true, t0);
+    assert_eq!(off.opacity(t0), 1.0, "without animations");
+    // Effects toggled off while awaited still allow the picture to arrive at full opacity.
+    let mut awaited = Presence::new(TIP, true);
+    awaited.set_enabled(false);
+    assert!(!awaited.shown());
+    awaited.set(true, half);
+    assert_eq!(awaited.opacity(half), 1.0);
+    assert!(!awaited.running(half));
 }
 
 /// Played, then paused: the player said frame 57 last, but the frame it made before the
@@ -886,4 +896,136 @@ fn a_toast_over_a_clip_comes_to_rest_whole() {
             Some(*drawn)
         },
     );
+}
+
+#[test]
+fn clip_window_motion_transitions_match_reversals_and_effects_off() {
+    let window = hidden_window(Path::new("no-such-clip.mp4"));
+    let mut s = window.state.borrow_mut();
+    let t0 = Instant::now();
+    let ms = |n: u64| t0 + Duration::from_millis(n);
+    s.animations_changed(false);
+    s.animations_changed(true);
+    (s.frames, s.shown, s.whole) = (600, true, false);
+
+    // Mute glyph: 83 ms decelerate forward + inverse-decelerate reversal + snap.
+    let check_glyph = |s: &State, since: Instant, old: char, from_ms: u64| {
+        for m in 0..=90 {
+            let t = ms(from_ms + m);
+            let el = t.saturating_duration_since(since);
+            let got = s.glyphs.at(ControlId::ClipVolume, t);
+            let want = (el < STATE_BLEND).then(|| {
+                (
+                    old,
+                    snip_render::decelerate(el.as_secs_f32() / STATE_BLEND.as_secs_f32()),
+                )
+            });
+            assert_eq!(got.map(|(c, _)| c), want.map(|(c, _)| c), "glyph {m} ms");
+            if let (Some((_, a)), Some((_, b))) = (got, want) {
+                assert!((a - b).abs() < 1e-5, "glyph {m} ms: {a} vs {b}");
+            }
+        }
+    };
+    s.set_muted(true, t0);
+    check_glyph(&s, t0, VOLUME_ICON, 0);
+    assert!(s.bar_moving(ms(41)) && !s.bar_moving(ms(83)));
+    s.set_muted(false, ms(41));
+    let rev = ms(41)
+        - STATE_BLEND.mul_f32(snip_render::decelerate_inverse(
+            1.0 - snip_render::decelerate(41.0 / 83.0),
+        ));
+    check_glyph(&s, rev, MUTE_ICON, 41);
+    assert!(s.bar_moving(ms(41)) && !s.bar_moving(ms(124)));
+    s.snap_play_glyph(PAUSE_ICON, ms(190));
+    s.snap_play_glyph(PLAY_ICON, ms(195));
+    assert_eq!(s.glyphs.at(ControlId::ClipPlay, ms(195)), None);
+    (s.play_queued, s.loading) = (false, true);
+    s.play_pause(ms(200));
+    assert!(s.bar_moving(ms(220)) && !s.flyout_moving(ms(220)));
+
+    // Trim handles: 83 ms hover/reversal, immediate press (no SetCapture), release blend.
+    let range = TrimRange {
+        first: 0,
+        last: 599,
+    };
+    s.trim = Some(TrimEdit { range, drag: None });
+    s.relayout();
+    s.parts.clear();
+    s.handle_hover = Some(ControlId::TrimStart);
+    s.sync_timeline_motion(ms(400));
+    assert!(!s.parts.is_empty() && s.timeline_moving(ms(441)) && !s.timeline_moving(ms(483)));
+    s.parts.clear();
+    s.sync_timeline_motion(ms(450));
+    assert!(s.parts.is_empty());
+    s.handle_hover = None;
+    s.sync_timeline_motion(ms(441));
+    assert!(s.timeline_moving(ms(441)) && !s.timeline_moving(ms(524)));
+    s.trim.as_mut().unwrap().drag = Some(HandleDrag::new(ControlId::TrimStart, 0, 0, 0, false));
+    s.sync_timeline_motion(ms(600));
+    assert!(!s.timeline_moving(ms(600)));
+    s.trim.as_mut().unwrap().drag = None;
+    s.sync_timeline_motion(ms(600));
+    assert!(s.timeline_moving(ms(641)) && !s.timeline_moving(ms(683)));
+
+    // Pause mark: 167 ms linear, reversal scales by distance, interrupted play/pause ends at 170 ms.
+    s.leave_trim(ms(610));
+    s.layout_k = trim_progress(&s.trim_presence, ms(900));
+    (s.whole, s.moving) = (false, Moving::default());
+    s.set_mark(true, ms(900));
+    for m in 0..=170 {
+        assert!((s.mark.at(ms(900 + m)) - (m as f32 / 167.0).min(1.0)).abs() < 1e-4);
+    }
+    let half = s.mark.at(ms(983));
+    s.set_mark(false, ms(983));
+    for m in 0..=90 {
+        assert!((s.mark.at(ms(983 + m)) - (half - m as f32 / 167.0).max(0.0)).abs() < 1e-4);
+    }
+    s.parts.clear();
+    assert!(s.needs_frame(ms(1023)) && !s.needs_frame(ms(1067)));
+    s.mark = HintOpacity::full(ms(2000));
+    s.set_mark(false, ms(2000));
+    let tick = |s: &mut State, n: u64| {
+        let due = s.needs_frame(ms(n));
+        s.frame(ms(n));
+        (due, s.moving.mark)
+    };
+    assert_eq!(tick(&mut s, 2000), (true, true));
+    s.set_mark(true, ms(2085));
+    let got = [2085, 2165, 2170, 2175].map(|n| tick(&mut s, n));
+    assert_eq!(
+        got,
+        [(true, true), (true, true), (true, false), (false, false)]
+    );
+    s.set_muted(true, ms(2500));
+    s.animations_changed(false);
+    assert!(!s.bar_moving(ms(2510)) && !s.timeline_moving(ms(2510)));
+}
+
+#[test]
+fn clip_window_strip_fade_restarts_on_upload_and_ticks_only_in_trim() {
+    let window = hidden_window(Path::new("no-such-clip.mp4"));
+    let mut s = window.state.borrow_mut();
+    let t0 = Instant::now();
+    let ms = |n: u64| t0 + Duration::from_millis(n);
+    s.animations_changed(false);
+    s.animations_changed(true);
+    s.frames = 600;
+    s.trim = Some(TrimEdit {
+        range: TrimRange {
+            first: 0,
+            last: 599,
+        },
+        drag: None,
+    });
+    let bitmaps: Vec<_> = (0..STRIP_CELLS)
+        .map(|_| Bitmap::new(Size { w: 4, h: 4 }))
+        .collect();
+    let (generation, clip, before) = (s.renderer.generation(), s.path.clone(), Instant::now());
+    s.strip_loaded(Ok(bitmaps), generation, &clip);
+    assert!(s.strip_fade(before) == 0.0 && s.strip_fading(before));
+    s.restart_strip_fade(ms(100));
+    assert!((s.strip_fade(ms(183)) - 83.0 / 167.0).abs() < 1e-4 && s.strip_fading(ms(183)));
+    assert!(s.strip_fade(ms(267)) == 1.0 && !s.strip_fading(ms(267)));
+    s.leave_trim(ms(120));
+    assert!(!s.strip_fading(ms(120)));
 }

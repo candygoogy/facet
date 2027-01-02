@@ -653,9 +653,11 @@ impl State {
         let Some(g) = self.gif.panel.as_mut() else {
             return;
         };
-        let width = g.estimating().filter(|j| j.id == id).map(|j| j.width);
-        let (range, shown) = (g.range, g.estimated(id, sizes));
-        if let (Some(w), Some(s)) = (width, sizes) {
+        let range = g.range;
+        let Some((w, shown)) = g.estimated(id, sizes) else {
+            return;
+        };
+        if let Some(s) = sizes {
             let key = (self.path.clone(), range, w);
             let cache = &mut self.gif.cache;
             cache.retain(|(p, r, cw, _)| (p, r, cw) != (&key.0, &key.1, &key.2));

@@ -376,6 +376,42 @@ fn a_hint_fades_in_and_out_over_167_ms() {
     a.hide_hint(ms(3070), true);
     a.set_enabled(false);
     assert_eq!(a.hint_opacity(ms(3080)), None);
+
+    // Hint (167 ms) and zone line (83 ms) share linear math with their own full durations.
+    let hint = HintOpacity {
+        from: 0.0,
+        to: 1.0,
+        since: now,
+    };
+    let line = super::super::LineOpacity {
+        from: 0.0,
+        to: 1.0,
+        since: now,
+    };
+    assert!((hint.at(ms(83)) - 83.0 / 167.0).abs() < 1e-4 && line.at(ms(83)) == 1.0);
+    assert!(!hint.done(ms(83)) && line.done(ms(83)));
+    let (hc, lc) = (hint.curve(), line.curve());
+    assert!((hc.duration - 0.167).abs() < 1e-6 && (lc.duration - 0.083).abs() < 1e-6);
+    assert!(
+        (hc.pieces[0].linear - 1.0 / 0.167).abs() < 1e-4
+            && (lc.pieces[0].linear - 1.0 / 0.083).abs() < 1e-4
+    );
+    assert_eq!(HintOpacity::full(now), HintOpacity::full(ms(50)));
+    assert_eq!(
+        super::super::LineOpacity::full(now),
+        super::super::LineOpacity::full(ms(50))
+    );
+    assert!(HintOpacity::full(now).curve().pieces.is_empty());
+    assert_ne!(
+        hint,
+        HintOpacity {
+            since: ms(1),
+            ..hint
+        }
+    );
+    let rev = hint.towards(0.0, ms(83));
+    assert!(!rev.done(ms(83 + 82)) && rev.done(ms(83 + 83)));
+    assert!((rev.curve().pieces[0].linear + 1.0 / 0.167).abs() < 1e-4);
 }
 
 #[test]

@@ -699,12 +699,12 @@ const PULSE_STILL: Duration = Duration::from_millis(table::NORMAL_MS);
 /// `FadeInThemeAnimation` and `FadeOutThemeAnimation` play in its ToolTip template).
 pub(crate) const HINT_FADE: Duration = Duration::from_millis(table::FAST_MS);
 
-/// The hint's opacity: linear from `from` at `since` to `to` (0.0 or 1.0) at the rate of
-/// [`HINT_FADE`] for the whole way, which DirectComposition runs without repaints
-/// ([`HintOpacity::curve`]). Two held opacities of the same value are equal whenever they
+/// A linear opacity moving from `from` at `since` to `to` (0.0 or 1.0) at the rate of
+/// `FULL_MS` milliseconds for the whole way, which DirectComposition runs without repaints
+/// ([`LinearOpacity::curve`]). Two held opacities of the same value are equal whenever they
 /// began.
 #[derive(Debug, Clone, Copy)]
-pub struct HintOpacity {
+pub struct LinearOpacity<const FULL_MS: u64> {
     /// Its opacity at `since`.
     pub from: f32,
     /// Where it goes and stays.
@@ -713,53 +713,61 @@ pub struct HintOpacity {
     pub since: Instant,
 }
 
-impl PartialEq for HintOpacity {
-    fn eq(&self, other: &HintOpacity) -> bool {
+impl<const FULL_MS: u64> PartialEq for LinearOpacity<FULL_MS> {
+    fn eq(&self, other: &Self) -> bool {
         self.from.to_bits() == other.from.to_bits()
             && self.to.to_bits() == other.to.to_bits()
             && (self.from == self.to || self.since == other.since)
     }
 }
 
-impl HintOpacity {
+impl<const FULL_MS: u64> LinearOpacity<FULL_MS> {
+    const FULL: Duration = Duration::from_millis(FULL_MS);
+
     /// In full from `now`.
-    pub fn full(now: Instant) -> HintOpacity {
-        HintOpacity {
+    pub fn full(now: Instant) -> Self {
+        Self {
             from: 1.0,
             to: 1.0,
             since: now,
         }
     }
 
-    fn length(from: f32, to: f32) -> Duration {
-        HINT_FADE.mul_f32((to - from).abs().min(1.0))
-    }
-
     /// Its opacity at `now`.
     pub fn at(&self, now: Instant) -> f32 {
-        let length = Self::length(self.from, self.to).as_secs_f32();
-        let t = now.saturating_duration_since(self.since).as_secs_f32();
-        let k = if length > 0.0 {
-            (t / length).min(1.0)
+        let step =
+            now.saturating_duration_since(self.since).as_secs_f32() / Self::FULL.as_secs_f32();
+        if self.to >= self.from {
+            (self.from + step).min(self.to)
         } else {
-            1.0
-        };
-        self.from + (self.to - self.from) * k
+            (self.from - step).max(self.to)
+        }
     }
 
     /// Whether it reached `to` by `now`.
     pub fn done(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.since) >= Self::length(self.from, self.to)
+        self.at(now) == self.to
+    }
+
+    /// From where it is at `now` to `to`.
+    pub fn towards(&self, to: f32, now: Instant) -> Self {
+        Self {
+            from: self.at(now),
+            to,
+            since: now,
+        }
     }
 
     /// The linear curve DirectComposition runs from `since`: held at `to` when `from == to`.
     pub fn curve(&self) -> crate::easing::CubicCurve {
-        let length = Self::length(self.from, self.to).as_secs_f64();
+        let length = Self::FULL
+            .mul_f32((self.to - self.from).abs().min(1.0))
+            .as_secs_f64();
         let pieces = if length > 0.0 {
             vec![crate::easing::CubicPiece {
                 begin: 0.0,
                 constant: self.from,
-                linear: (self.to - self.from).signum() / HINT_FADE.as_secs_f32(),
+                linear: (self.to - self.from).signum() / Self::FULL.as_secs_f32(),
                 quadratic: 0.0,
                 cubic: 0.0,
             }]
@@ -773,6 +781,9 @@ impl HintOpacity {
         }
     }
 }
+
+/// The hint's opacity over [`HINT_FADE`] (167 ms).
+pub type HintOpacity = LinearOpacity<{ table::FAST_MS }>;
 
 /// How far an animation of `length` is after `elapsed`, eased by `curve`: 0.0 at the
 /// start, 1.0 once over. Always 1.0 when animations are off.

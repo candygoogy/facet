@@ -4556,11 +4556,7 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
     }
     if before.ghost != now.ghost {
         for (_, r) in before.ghost.iter().chain(&now.ghost) {
-            parts.extend(
-                ring_bands(*r, inner_reach, inner_reach)
-                    .into_iter()
-                    .filter(|r| !r.is_empty()),
-            );
+            push_bands(ring_bands(*r, inner_reach, inner_reach), &mut parts);
         }
     }
     drawing_parts(before.drawing.as_ref(), now.drawing.as_ref(), &mut parts);
@@ -4608,11 +4604,7 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
     if before.exiting_marks_fade != now.exiting_marks_fade {
         for mark in [&before.mark, &now.mark] {
             if let Mark::Rect(rect) = mark {
-                parts.extend(
-                    ring_bands(*rect, reach, inner_reach)
-                        .into_iter()
-                        .filter(|r| !r.is_empty()),
-                );
+                push_bands(ring_bands(*rect, reach, inner_reach), &mut parts);
             }
         }
     }
@@ -4935,54 +4927,21 @@ fn fallback_parts(
     parts: &mut Vec<Rect>,
 ) {
     if a.dim_hole != b.dim_hole {
-        match (a.dim_hole, b.dim_hole) {
-            (Some(ra), Some(rb)) => {
-                parts.extend(
-                    rect_change_bands(ra, rb, 0, 0)
-                        .into_iter()
-                        .filter(|r| !r.is_empty()),
-                );
-            }
-            (Some(r), None) | (None, Some(r)) => parts.push(r),
-            (None, None) => {}
-        }
+        push_bands(hole_change(a.dim_hole, b.dim_hole), parts);
     }
     if a.light_cover != b.light_cover {
-        match (a.light_cover, b.light_cover) {
-            (Some((ra, _)), Some((rb, _))) if ra == rb => parts.push(ra),
-            (Some((ra, _)), Some((rb, _))) => {
-                parts.push(ra);
-                parts.push(rb);
-            }
-            (Some((r, _)), None) | (None, Some((r, _))) => parts.push(r),
-            (None, None) => {}
-        }
+        let (ra, rb) = (a.light_cover.map(|(r, _)| r), b.light_cover.map(|(r, _)| r));
+        parts.extend(ra);
+        parts.extend(rb.filter(|r| Some(*r) != ra));
     }
     if a.frame != b.frame || (look_changed && (a.frame.is_some() || b.frame.is_some())) {
-        match (a.frame, b.frame) {
-            (Some((ra, _)), Some((rb, _))) if ra == rb => {
-                parts.extend(
-                    ring_bands(ra, out_reach, inner_reach)
-                        .into_iter()
-                        .filter(|r| !r.is_empty()),
-                );
-            }
-            (Some((ra, _)), Some((rb, _))) => {
-                parts.extend(
-                    rect_change_bands(ra, rb, out_reach, inner_reach)
-                        .into_iter()
-                        .filter(|r| !r.is_empty()),
-                );
-            }
-            (Some((r, _)), None) | (None, Some((r, _))) => {
-                parts.extend(
-                    ring_bands(r, out_reach, inner_reach)
-                        .into_iter()
-                        .filter(|r| !r.is_empty()),
-                );
-            }
-            (None, None) => {}
-        }
+        frame_change(
+            a.frame.map(|(r, _)| r),
+            b.frame.map(|(r, _)| r),
+            out_reach,
+            inner_reach,
+            parts,
+        );
     }
 }
 
@@ -5029,12 +4988,7 @@ fn mark_parts_bands(
     // (`around(shape, hole)` with aliased clip), so only pixels in `(ha \ hb) U (hb \ ha)`
     // change; expanding by `out_reach`/`inner_reach` falsely dirties bars beside or inside
     // nested zones. Freeform `Mark::Points` already pushed its grown bounds above.
-    let changed = match (ha, hb) {
-        (Some(ra), Some(rb)) => rect_change_bands(ra, rb, 0, 0),
-        (Some(r), None) | (None, Some(r)) => [r, Rect::default(), Rect::default(), Rect::default()],
-        (None, None) => return,
-    };
-    for c in changed.into_iter().filter(|r| !r.is_empty()) {
+    for c in hole_change(ha, hb).into_iter().filter(|r| !r.is_empty()) {
         parts.extend(bars.iter().flatten().filter_map(|bar| c.intersect(bar)));
     }
 }
@@ -5092,11 +5046,36 @@ fn grew<'b>(a: &Stroke, b: &'b Stroke) -> Option<&'b [Point]> {
 /// the frame between both together grown by `reach` and their common part shrunk by it
 /// (four bands at most), or each grown by `reach` when they share nothing past their marks.
 fn rect_change(a: Rect, b: Rect, reach: i32, parts: &mut Vec<Rect>) {
-    parts.extend(
-        rect_change_bands(a, b, reach, reach)
-            .into_iter()
-            .filter(|r| !r.is_empty()),
-    );
+    push_bands(rect_change_bands(a, b, reach, reach), parts);
+}
+
+fn push_bands(bands: [Rect; 4], parts: &mut Vec<Rect>) {
+    parts.extend(bands.into_iter().filter(|r| !r.is_empty()));
+}
+
+/// Changed bands for an optional filled rectangle (`(a \ b) U (b \ a)`).
+fn hole_change(a: Option<Rect>, b: Option<Rect>) -> [Rect; 4] {
+    match (a, b) {
+        (Some(ra), Some(rb)) if ra != rb => rect_change_bands(ra, rb, 0, 0),
+        (Some(r), None) | (None, Some(r)) => [r, Rect::default(), Rect::default(), Rect::default()],
+        _ => [Rect::default(); 4],
+    }
+}
+
+/// Adds changed border-ring bands for an optional rectangle frame (`a` -> `b`).
+fn frame_change(
+    a: Option<Rect>,
+    b: Option<Rect>,
+    out_reach: i32,
+    inner_reach: i32,
+    parts: &mut Vec<Rect>,
+) {
+    let bands = match (a, b) {
+        (Some(ra), Some(rb)) if ra != rb => rect_change_bands(ra, rb, out_reach, inner_reach),
+        (Some(r), _) | (None, Some(r)) => ring_bands(r, out_reach, inner_reach),
+        (None, None) => return,
+    };
+    push_bands(bands, parts);
 }
 
 /// Changed bands with empty rectangles for unused slots.

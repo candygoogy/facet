@@ -243,28 +243,20 @@ impl GifPanel {
 
     /// Estimate job `id` ended with `sizes` (`None`: cancelled or failed). Only the newest
     /// job's result is taken (a cancelled one is no longer the newest): without sizes its
-    /// width's size is unknown. True when the size shown changed.
-    pub(crate) fn estimated(&mut self, id: u64, sizes: Option<GifSizes>) -> bool {
-        let Some(job) = self.estimate.take_if(|j| j.id == id) else {
-            return false;
-        };
-        let Some(s) = sizes else {
-            self.failed.push(job.width);
-            return job.width == self.choice.width;
-        };
-        self.seed(job.width, s);
-        job.width == self.choice.width
+    /// width's size is unknown. Returns `(width, shown_changed)` when accepted.
+    pub(crate) fn estimated(&mut self, id: u64, sizes: Option<GifSizes>) -> Option<(u32, bool)> {
+        let job = self.estimate.take_if(|j| j.id == id)?;
+        match sizes {
+            Some(s) => self.seed(job.width, s),
+            None => self.failed.push(job.width),
+        }
+        Some((job.width, job.width == self.choice.width))
     }
 
     /// The estimate `sizes` for width `width`, made before (for this clip and range).
     pub(crate) fn seed(&mut self, width: u32, sizes: GifSizes) {
         self.sizes.retain(|(w, _)| *w != width);
         self.sizes.push((width, sizes));
-    }
-
-    /// The estimate running, if any.
-    pub(crate) fn estimating(&self) -> Option<&EstimateJob> {
-        self.estimate.as_ref()
     }
 
     /// The estimate running stops and is forgotten.
@@ -534,7 +526,11 @@ mod tests {
         let mut p = panel(FHD);
         let job = p.wanted_estimate(&mut id).unwrap();
         assert!(!p.view(1.0, 1.0).size_unknown, "\u{2026} while it runs");
-        assert!(p.estimated(job.id, None), "what shows changed");
+        assert_eq!(
+            p.estimated(job.id, None),
+            Some((640, true)),
+            "what shows changed"
+        );
         let v = p.view(1.0, 1.0);
         assert!(v.size_unknown && v.bytes.is_none());
         assert!(p.wanted_estimate(&mut id).is_none(), "not tried again");
@@ -561,9 +557,9 @@ mod tests {
         );
         assert_eq!(second.width, 800);
         // The old job's result comes late: not taken.
-        assert!(!p.estimated(first.id, Some(sizes(1000))));
+        assert_eq!(p.estimated(first.id, Some(sizes(1000))), None);
         assert_eq!(p.bytes(), None);
-        assert!(p.estimated(second.id, Some(sizes(4000))));
+        assert_eq!(p.estimated(second.id, Some(sizes(4000))), Some((800, true)));
         assert_eq!(p.bytes(), Some(4000));
         assert!(p.set_quality(GifQuality::Low));
         assert_eq!(p.bytes(), Some(2000));
@@ -571,7 +567,7 @@ mod tests {
         // Back to 640: made again (the first was cancelled), its result shows.
         assert!(p.set_width(640));
         let third = p.wanted_estimate(&mut id).unwrap();
-        assert!(p.estimated(third.id, Some(sizes(3000))));
+        assert_eq!(p.estimated(third.id, Some(sizes(3000))), Some((640, true)));
         assert_eq!(p.bytes(), Some(1500));
         // Work running stops the estimate; a cancelled work leaves the panel as it was.
         assert!(p.set_width(800));

@@ -40,12 +40,13 @@ use snip_render::window::{
 };
 use snip_render::{
     Appear, Appearing, BLEND, Backdrop, Bar, BarAnimations, BarToast, CLIP_ROW_DIP, ClipBarState,
-    ClipLook, ControlId, ControlState, DIALOG, FLYOUT, ICON_FONT, Image, Motion, Painter, Presence,
-    Renderer, TIP, Target, TextAlign, TextStyle, TimelineBar, TimelineView, ToastAnchor, ToastKind,
-    ToastMessage, ToastSide, ToastText, Tooltip, UNFOLD, VolumeFlyout, bar_toast, bar_toast_rect,
-    bar_toast_replaced, clip_bar, decelerate, decelerate_inverse, format_elapsed, format_exact,
-    measure_toast_text, paint_bar_toast, paint_bar_toast_replacing, replace_progress, timeline_bar,
-    toast_gone, toast_leaves, toast_moving, tooltip_above, tooltip_for, volume_flyout,
+    ClipLook, ControlId, ControlState, DIALOG, FLYOUT, HintOpacity, ICON_FONT, Image, Looks,
+    Motion, Painter, Presence, Renderer, TIP, Target, TextAlign, TextStyle, TimelineBar,
+    TimelineView, ToastAnchor, ToastKind, ToastMessage, ToastSide, ToastText, Tooltip, UNFOLD,
+    VolumeFlyout, bar_toast, bar_toast_rect, bar_toast_replaced, button_pace, clip_bar,
+    format_elapsed, format_exact, measure_toast_text, paint_bar_toast, paint_bar_toast_replacing,
+    replace_progress, timeline_bar, toast_gone, toast_leaves, toast_moving, tooltip_above,
+    tooltip_for, volume_flyout,
 };
 use snip_win::message_data::{client_point, cursor_pos, track_leave};
 use snip_win::{RecycleError, WinError};
@@ -59,16 +60,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
-    IsWindowVisible, MINMAXINFO, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
-    WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, MINMAXINFO,
+    SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WS_EX_APPWINDOW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
-use crate::layer::{Layer, MAX_FRAME_DEFERS, fade_due};
+use crate::layer::{Layer, fade_due, frame_decision};
 
 mod delete_ask;
 mod gif;
@@ -83,8 +84,8 @@ pub(crate) use temp_work::{
 pub use trimming::trimmed_path;
 #[cfg(test)]
 use trimming::{
-    PendingTrim, apply_now, drag_trim, kept_of, min_kept_frames, place_trimmed, report_trim,
-    strip_frames,
+    HandleDrag, PendingTrim, apply_now, drag_trim, kept_of, min_kept_frames, place_trimmed,
+    report_trim, strip_frames,
 };
 use trimming::{
     TrimEdit, TrimEnd, TrimJob, exact_ms, focus_lead_for, is_handle, seek_frame_at,
@@ -150,10 +151,9 @@ const PLAYER_TEXTURES: usize = 3;
 const MIN_CLIENT_DIP: (f32, f32) = (640.0, 340.0);
 /// The share of the work area a new window may take.
 const SCREEN_SHARE: f32 = 0.8;
-/// The play mark on the paused video: its disc, its glyph, its fade ([`FAST_EASE`]).
+/// The play mark on the paused video: its disc and its glyph.
 const MARK_DIP: f32 = 48.0;
 const MARK_GLYPH_DIP: f32 = 20.0;
-const MARK_FADE: Duration = FAST_EASE;
 const MARK_DISC: [u8; 4] = [0x20, 0x20, 0x20, 0xb3];
 /// Clip bar icon glyphs for cross-fade tracking (matching `snip_render::clip_bar`).
 const PLAY_ICON: char = '\u{F5B0}';
@@ -174,85 +174,6 @@ const TOAST_INSET_DIP: f32 = 4.0;
 /// renderer's flyouts.
 pub(super) use snip_render::ScalarBlend;
 
-/// A glyph or control state blending over [`STATE_BLEND`] (83 ms decelerate), reversible.
-#[derive(Debug, Clone, Copy)]
-struct Swap<S> {
-    from: S,
-    to: S,
-    since: Option<Instant>,
-}
-
-impl<S: Copy + PartialEq> Swap<S> {
-    const fn new(state: S) -> Self {
-        Swap {
-            from: state,
-            to: state,
-            since: None,
-        }
-    }
-
-    fn snap(&mut self, state: S) {
-        self.from = state;
-        self.to = state;
-        self.since = None;
-    }
-
-    fn set(&mut self, state: S, now: Instant, animate: bool) -> bool {
-        if state == self.to {
-            return false;
-        }
-        if !animate {
-            self.snap(state);
-            return true;
-        }
-        let since = match self.since {
-            Some(s) if state == self.from => {
-                let elapsed = now.saturating_duration_since(s);
-                if elapsed < STATE_BLEND {
-                    let reached = decelerate(elapsed.as_secs_f32() / STATE_BLEND.as_secs_f32());
-                    let back = STATE_BLEND.mul_f32(decelerate_inverse(1.0 - reached));
-                    now.checked_sub(back).unwrap_or(now)
-                } else {
-                    now
-                }
-            }
-            _ => now,
-        };
-        self.from = self.to;
-        self.to = state;
-        self.since = Some(since);
-        true
-    }
-
-    fn state(&self) -> S {
-        self.to
-    }
-
-    fn fade_at(&self, now: Instant, animate: bool) -> Option<(S, f32)> {
-        let since = self.since.filter(|_| animate && self.from != self.to)?;
-        let elapsed = now.saturating_duration_since(since);
-        if elapsed >= STATE_BLEND {
-            return None;
-        }
-        let k = decelerate(elapsed.as_secs_f32() / STATE_BLEND.as_secs_f32());
-        (k < 1.0).then_some((self.from, k))
-    }
-
-    fn running(&self, now: Instant, animate: bool) -> bool {
-        self.fade_at(now, animate).is_some()
-    }
-}
-
-impl Swap<ControlState> {
-    fn set_state(&mut self, state: ControlState, now: Instant, animate: bool) -> bool {
-        self.set(
-            state,
-            now,
-            animate && !snip_render::button_pace(self.to, state).is_zero(),
-        )
-    }
-}
-
 /// The clip bar and its state, shared between the window and the cross-fade that keeps
 /// a copy of what shows: [`Appearing`] copies it on every change it is fed, and a shared
 /// one is copied by a count.
@@ -271,6 +192,20 @@ fn feed_bar_swap(
         *fed = Rc::new((bar.clone(), state.clone()));
     }
     swap.update(Some(fed), now);
+}
+
+/// Pre-seeds the clip window's glyph and handle [`Looks`] outside paint so updates never allocate.
+fn initial_looks(
+    animate: bool,
+    now: Instant,
+) -> (Looks<ControlId, char>, Looks<ControlId, ControlState>) {
+    let mut glyphs = Looks::new(animate, |_, _| STATE_BLEND);
+    glyphs.set(ControlId::ClipPlay, PLAY_ICON, now);
+    glyphs.set(ControlId::ClipVolume, VOLUME_ICON, now);
+    let mut handles = Looks::new(animate, button_pace);
+    handles.set(ControlId::TrimStart, ControlState::Normal, now);
+    handles.set(ControlId::TrimEnd, ControlState::Normal, now);
+    (glyphs, handles)
 }
 
 /// The play mark on the paused video: a disc of radius `r` around `c` with the play glyph
@@ -939,64 +874,6 @@ struct ReplacedToast {
     at: Instant,
 }
 
-/// The play mark's fade.
-#[derive(Debug, Clone, Copy)]
-struct Fade {
-    shown: bool,
-    from: f32,
-    since: Instant,
-}
-
-impl Fade {
-    fn at(&self, now: Instant, animate: bool) -> f32 {
-        let to = if self.shown { 1.0 } else { 0.0 };
-        if !animate {
-            return to;
-        }
-        let t = now.saturating_duration_since(self.since).as_secs_f32() / MARK_FADE.as_secs_f32();
-        if self.shown {
-            (self.from + t).min(1.0)
-        } else {
-            (self.from - t).max(0.0)
-        }
-    }
-
-    fn running(&self, now: Instant, animate: bool) -> bool {
-        animate && self.at(now, true) != if self.shown { 1.0 } else { 0.0 }
-    }
-}
-
-/// The first frame of a window shown before it (a slow open): it fades into the black
-/// plate evenly over [`FAST_EASE`], at once with Windows' "Animation effects" off.
-/// The usual open (the window shown with its frame) has no fade.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum FirstImage {
-    /// The window showed with its frame, or the fade is over.
-    #[default]
-    Settled,
-    /// The window shows its plate without a frame yet.
-    Awaited,
-    /// The frame came at this moment and fades in.
-    Since(Instant),
-}
-
-impl FirstImage {
-    /// The frame's opacity at `now`.
-    fn opacity(self, now: Instant, animate: bool) -> f32 {
-        match self {
-            FirstImage::Since(t) if animate => {
-                let k = now.saturating_duration_since(t).as_secs_f32() / FAST_EASE.as_secs_f32();
-                k.min(1.0)
-            }
-            _ => 1.0,
-        }
-    }
-
-    fn running(self, now: Instant, animate: bool) -> bool {
-        matches!(self, FirstImage::Since(t) if animate && now.saturating_duration_since(t) < FAST_EASE)
-    }
-}
-
 /// The window's frames from its showing to [`OPEN_TRACE`] later, for the log: it asks for
 /// every display frame meanwhile, so a gap tells the window's thread was held up during the
 /// open's motion (Windows' own and the first frame's fade).
@@ -1125,8 +1002,7 @@ struct State {
     busy_presence: Presence,
     busy_ghost: Option<String>,
     /// Play/Pause and Volume/Mute glyph cross-fades (83 ms decelerate).
-    play_glyph: Swap<char>,
-    mute_glyph: Swap<char>,
+    glyphs: Looks<ControlId, char>,
     pointer: Option<Point>,
     tracking_leave: bool,
     pressed: Option<ControlId>,
@@ -1136,9 +1012,10 @@ struct State {
     /// Eased timeline track thickness (4 <-> 6 DIP) and thumb inner radius (6 <-> 7 <-> 5 DIP).
     timeline_track: ScalarBlend,
     timeline_thumb: ScalarBlend,
-    /// Hovered trim handle, and per-handle hover/press blends (`[TrimStart, TrimEnd]`).
+    /// Hovered trim handle, current states and per-handle hover/press blends (`[TrimStart, TrimEnd]`).
     handle_hover: Option<ControlId>,
-    handle_blends: [Swap<ControlState>; 2],
+    handle_states: [ControlState; 2],
+    handle_looks: Looks<ControlId, ControlState>,
     flyout: Option<VolumeFlyout>,
     flyout_presence: Presence,
     flyout_anims: BarAnimations,
@@ -1148,7 +1025,7 @@ struct State {
     backdrop: Backdrop,
     toast: Option<ShownToast>,
     toast_backdrop: Backdrop,
-    mark: Fade,
+    mark: HintOpacity,
     tip: Option<Layer>,
     tip_presence: Presence,
     tip_backdrop: Backdrop,
@@ -1180,8 +1057,8 @@ struct State {
     /// decode in flight, until it answers even when stopped.
     thumbs: Vec<Image>,
     strip_job: Option<Arc<StripJob>>,
-    /// When the strip's frames were all there (they fade in from then).
-    strip_since: Option<Instant>,
+    /// The strip's frames fade in (`TIP`, 167 ms linear) on cached re-entry and after upload.
+    strip_presence: Presence,
     /// Trim mode's coming and going, and how far its layout is from the clip's (0.0) to
     /// the strip's (1.0); the range the strip shows as it goes.
     trim_presence: Presence,
@@ -1201,8 +1078,8 @@ struct State {
     opened: Instant,
     shown: bool,
     /// The window showed its empty plate before the first frame was there (a slow open):
-    /// that frame fades in ([`FirstImage`]).
-    first_image: FirstImage,
+    /// that frame fades in (`TIP`, 167 ms linear); settled when shown with its frame.
+    first_image: Presence,
     /// The recording's first frame, standing in for the clip while its file is finished
     /// ([`ClipWindow::open_ahead`]); the player's first frame fades in over it.
     stand_in: Option<Image>,
@@ -1681,6 +1558,7 @@ impl State {
         let client = frame_client_size(hwnd.0 as isize);
         let target = renderer.for_paced_window(hwnd.0 as isize, true)?;
         let animate = snip_win::animations_enabled();
+        let (glyphs, handle_looks) = initial_looks(animate, opened);
         let (tx, rx) = mpsc::channel();
         let layout = clip_layout(client, scale);
         // A clip of the temporary recordings folder (auto-save off) was never saved: its bar
@@ -1749,8 +1627,7 @@ impl State {
             bar_fed,
             busy_presence: Presence::new(TIP, animate),
             busy_ghost: None,
-            play_glyph: Swap::new(PLAY_ICON),
-            mute_glyph: Swap::new(VOLUME_ICON),
+            glyphs,
             pointer: None,
             tracking_leave: false,
             pressed: None,
@@ -1759,7 +1636,8 @@ impl State {
             timeline_track: ScalarBlend::new(4.0, STATE_BLEND),
             timeline_thumb: ScalarBlend::new(6.0, STATE_BLEND),
             handle_hover: None,
-            handle_blends: [Swap::new(ControlState::Normal); 2],
+            handle_states: [ControlState::Normal; 2],
+            handle_looks,
             flyout: None,
             flyout_presence: Presence::new(FLYOUT, animate),
             flyout_anims: BarAnimations::new(animate),
@@ -1769,9 +1647,9 @@ impl State {
             backdrop: Backdrop::new(0.0),
             toast: None,
             toast_backdrop: Backdrop::new(0.0),
-            mark: Fade {
-                shown: false,
+            mark: HintOpacity {
                 from: 0.0,
+                to: 0.0,
                 since: opened,
             },
             tip: None,
@@ -1792,7 +1670,7 @@ impl State {
             jobs: 0,
             thumbs: Vec::new(),
             strip_job: None,
-            strip_since: None,
+            strip_presence: Presence::shown_at_once(TIP, animate),
             trim_presence: Presence::new(UNFOLD, animate),
             layout_k: 0.0,
             leaving: None,
@@ -1806,7 +1684,7 @@ impl State {
             wake,
             opened,
             shown: false,
-            first_image: FirstImage::default(),
+            first_image: Presence::shown_at_once(TIP, animate),
             stand_in: None,
             stand_in_due: None,
             ahead: false,
@@ -1955,17 +1833,13 @@ impl State {
                     if self.shown {
                         self.set_mark(true, now);
                     } else {
-                        self.mark = Fade {
-                            shown: true,
-                            from: 1.0,
-                            since: now,
-                        };
+                        self.mark = HintOpacity::full(now);
                     }
                 }
                 p.set_wake(Arc::clone(&self.wake));
                 self.play_queued = false;
                 self.playing = p.is_playing();
-                self.play_glyph.snap(play_icon(self.playing));
+                self.snap_play_glyph(play_icon(self.playing), now);
                 self.player = Some(p);
                 if !self.shown {
                     self.fit_window_to_video();
@@ -1978,7 +1852,7 @@ impl State {
                 warn!("clip: cannot open");
                 if self.play_queued {
                     self.play_queued = false;
-                    self.play_glyph.set(PLAY_ICON, now, self.animate);
+                    self.glyphs.set(ControlId::ClipPlay, PLAY_ICON, now);
                 }
                 self.awaiting = false;
                 let line = if self.external.is_some() {
@@ -2026,7 +1900,7 @@ impl State {
         self.shown = true;
         self.whole = true;
         if self.shown_image.is_none() {
-            self.first_image = FirstImage::Awaited;
+            self.first_image = Presence::new(TIP, self.animate);
         }
         self.paint(Instant::now());
         if let Err(e) = snip_win::taskbar::identify(self.hwnd.0 as isize) {
@@ -2089,8 +1963,8 @@ impl State {
         }
         self.shown_image = Some(key);
         self.shown_texture = Some(texture);
-        if self.first_image == FirstImage::Awaited {
-            self.first_image = FirstImage::Since(now);
+        if !self.first_image.shown() {
+            self.first_image.set(true, now);
         }
         // A provisional picture (the seek's frame has not ticked yet; it may still be the frame
         // before) shows, but the window still waits for the real frame and never takes it as
@@ -2141,7 +2015,8 @@ impl State {
             // `self.playing` as they pause.
             let ended = self.playing && snap.error.is_none();
             self.playing = playing;
-            self.play_glyph.set(play_icon(playing), now, self.animate);
+            self.glyphs
+                .set(ControlId::ClipPlay, play_icon(playing), now);
             self.set_mark(!playing, now);
             self.relayout_bar();
             if ended {
@@ -2234,8 +2109,8 @@ impl State {
             // the button turns at once as it does when playback starts.
             if self.not_ready || self.loading {
                 self.play_queued = !self.play_queued;
-                self.play_glyph
-                    .set(play_icon(self.play_queued), now, self.animate);
+                self.glyphs
+                    .set(ControlId::ClipPlay, play_icon(self.play_queued), now);
                 self.relayout_bar();
             }
             return;
@@ -2256,8 +2131,8 @@ impl State {
             }
         }
         self.playing = self.player.as_ref().is_some_and(Player::is_playing);
-        self.play_glyph
-            .set(play_icon(self.playing), now, self.animate);
+        self.glyphs
+            .set(ControlId::ClipPlay, play_icon(self.playing), now);
         self.set_mark(!self.playing, now);
         self.relayout_bar();
     }
@@ -2271,7 +2146,7 @@ impl State {
                 p.pause();
             }
             self.playing = false;
-            self.play_glyph.set(PLAY_ICON, now, self.animate);
+            self.glyphs.set(ControlId::ClipPlay, PLAY_ICON, now);
             self.sync_paused_playhead();
             self.set_mark(true, now);
             self.relayout_bar();
@@ -2284,10 +2159,10 @@ impl State {
 
     fn set_muted(&mut self, muted: bool, now: Instant) {
         self.muted = muted;
-        self.mute_glyph.set(
+        self.glyphs.set(
+            ControlId::ClipVolume,
             if muted { MUTE_ICON } else { VOLUME_ICON },
             now,
-            self.animate,
         );
         if let Some(p) = self.player.as_mut() {
             p.set_muted(muted);
@@ -2366,7 +2241,11 @@ impl State {
             } else {
                 ControlState::Normal
             };
-            dirty |= self.handle_blends[i].set_state(state, now, self.animate);
+            if state != self.handle_states[i] {
+                self.handle_states[i] = state;
+                self.handle_looks.set(id, state, now);
+                dirty = true;
+            }
         }
         if dirty {
             self.parts.push(self.timeline_area());
@@ -2392,15 +2271,24 @@ impl State {
         }
     }
 
+    pub(super) fn snap_play_glyph(&mut self, icon: char, now: Instant) {
+        self.glyphs.retain(|k| *k != ControlId::ClipPlay);
+        self.glyphs.set(ControlId::ClipPlay, icon, now);
+    }
+
     fn set_mark(&mut self, shown: bool, now: Instant) {
-        if shown == self.mark.shown {
+        let to = if shown { 1.0 } else { 0.0 };
+        if self.mark.to == to {
             return;
         }
-        let from = self.mark.at(now, self.animate);
-        self.mark = Fade {
-            shown,
-            from,
-            since: now,
+        self.mark = if self.animate {
+            self.mark.towards(to, now)
+        } else {
+            HintOpacity {
+                from: to,
+                to,
+                since: now,
+            }
         };
         self.parts.push(self.mark_area());
     }
@@ -2577,14 +2465,16 @@ impl State {
         }
         self.animate = on;
         if !on {
-            self.mark.from = self.mark.at(Instant::now(), false);
-            if matches!(self.first_image, FirstImage::Since(_)) {
-                self.first_image = FirstImage::Settled;
-            }
-            for handle in &mut self.handle_blends {
-                handle.snap(handle.state());
-            }
+            self.mark = HintOpacity {
+                from: self.mark.to,
+                to: self.mark.to,
+                since: Instant::now(),
+            };
         }
+        self.glyphs.set_enabled(on);
+        self.handle_looks.set_enabled(on);
+        self.first_image.set_enabled(on);
+        self.strip_presence.set_enabled(on);
         self.anims.set_enabled(on);
         self.bar_swap.set_enabled(on);
         self.busy_presence.set_enabled(on);
@@ -3376,7 +3266,7 @@ impl State {
         self.stop_strip();
         if self.playing {
             self.playing = false;
-            self.play_glyph.set(PLAY_ICON, now, self.animate);
+            self.glyphs.set(ControlId::ClipPlay, PLAY_ICON, now);
         }
         self.deleting = true;
         self.relayout_bar();
@@ -3494,22 +3384,20 @@ impl State {
         self.anims.running(now)
             || self.bar_swap.running(now)
             || self.busy_presence.running(now)
-            || self.play_glyph.running(now, self.animate)
-            || self.mute_glyph.running(now, self.animate)
+            || self.glyphs.running(now)
     }
 
     fn flyout_moving(&self, now: Instant) -> bool {
         self.flyout_presence.running(now)
             || self.flyout_anims.running(now)
             || self.volume_thumb.running(now, self.animate)
-            || (self.flyout.is_some() && self.mute_glyph.running(now, self.animate))
+            || (self.flyout.is_some() && self.glyphs.at(ControlId::ClipVolume, now).is_some())
     }
 
     fn timeline_moving(&self, now: Instant) -> bool {
         self.timeline_track.running(now, self.animate)
             || self.timeline_thumb.running(now, self.animate)
-            || self.handle_blends[0].running(now, self.animate)
-            || self.handle_blends[1].running(now, self.animate)
+            || self.handle_looks.running(now)
     }
 
     fn needs_frame(&self, now: Instant) -> bool {
@@ -3538,8 +3426,8 @@ impl State {
             || self.bar_moving(now)
             || self.flyout_moving(now)
             || self.timeline_moving(now)
-            || self.mark.running(now, self.animate)
-            || self.first_image.running(now, self.animate)
+            || (self.animate && !self.mark.done(now))
+            || self.first_image.running(now)
             || self.moving.image
             || self.moving.bar
             || self.moving.flyout
@@ -3616,21 +3504,15 @@ impl State {
         let bar_moves = self.bar_moving(now);
         let flyout_moves = self.flyout_moving(now);
         let timeline_moves = self.timeline_moving(now);
-        let mark_moves = self.mark.running(now, self.animate);
-        let image_moves = self.first_image.running(now, self.animate);
+        let mark_moves = self.animate && !self.mark.done(now);
+        let image_moves = self.first_image.running(now);
         let strip_moves = self.strip_fading(now);
         if image_moves || self.moving.image {
             self.parts.push(self.layout.plate);
         }
-        if !image_moves {
-            self.first_image = match self.first_image {
-                FirstImage::Since(_) => FirstImage::Settled,
-                other => other,
-            };
+        if !image_moves && self.first_image.shown() && self.shown_image.is_some() {
             // The player's frame is in whole: the stand-in under it goes.
-            if self.first_image == FirstImage::Settled && self.shown_image.is_some() {
-                self.stand_in = None;
-            }
+            self.stand_in = None;
         }
         if bar_moves || self.moving.bar {
             self.parts.push(self.time_area());
@@ -4034,15 +3916,12 @@ impl State {
         };
         // Drain swap-chain waitable signals and defer when visible and still busy so a
         // multi-window tick never blocks on `Present(1, 0)`.
-        let ready = target.frame_ready();
-        // SAFETY: plain query on our own window handle.
-        let visible = self.shown && unsafe { IsWindowVisible(self.hwnd) }.as_bool();
-        if visible && !ready && self.paint_deferred < MAX_FRAME_DEFERS {
-            self.paint_deferred += 1;
+        let Some(immediate) =
+            frame_decision(&mut target, self.hwnd, self.shown, &mut self.paint_deferred)
+        else {
             self.target = Some(target);
             return;
-        }
-        self.paint_deferred = 0;
+        };
         let client = self.client_rect();
         let partial = !self.whole && target.can_present_parts();
         self.anims.update(&self.bar, None, now);
@@ -4077,7 +3956,7 @@ impl State {
             }
             p.finish()
         });
-        let presented = painted.and_then(|()| match (partial, visible && ready) {
+        let presented = painted.and_then(|()| match (partial, immediate) {
             (true, _) if areas.is_empty() => Ok(()),
             (true, true) => target.present_parts_immediate(areas),
             (true, false) => target.present_parts(areas),
@@ -4107,7 +3986,7 @@ impl State {
             .shown_image
             .and_then(|k| self.images.iter().find(|(key, _)| *key == k))
             .map(|(_, i)| i);
-        let first = self.first_image.opacity(now, self.animate);
+        let first = self.first_image.opacity(now);
         if self.layout.plate.intersect(&area).is_some() {
             let plate = RectF::from(self.layout.plate);
             let playing = self.playing;
@@ -4142,7 +4021,7 @@ impl State {
             });
         }
         // The play mark on the paused video, coming in with the first frame.
-        let mark = self.mark.at(now, self.animate) * first;
+        let mark = self.mark.at(now) * first;
         if mark > 0.0 && image.is_some() && self.mark_area().intersect(&area).is_some() {
             paint_play_mark(
                 p,
@@ -4190,10 +4069,11 @@ impl State {
             let around = RectF::from(timeline_rect);
             let track_dip = self.timeline_track.at(now, self.animate);
             let thumb_dip = self.timeline_thumb.at(now, self.animate);
+            let handle_ids = [ControlId::TrimStart, ControlId::TrimEnd];
             let handle_looks = [0, 1].map(|i| {
                 (
-                    self.handle_blends[i].state(),
-                    self.handle_blends[i].fade_at(now, self.animate),
+                    self.handle_states[i],
+                    self.handle_looks.at(handle_ids[i], now),
                 )
             });
             let faded =
@@ -4256,13 +4136,11 @@ impl State {
                     .or(self.busy_ghost.as_deref());
                 let mut glyph_fades = [(ControlId::ClipPlay, '\0', 0.0f32); 2];
                 let mut glyph_len = 0usize;
-                if let Some((old, k)) = self.play_glyph.fade_at(now, self.animate) {
-                    glyph_fades[glyph_len] = (ControlId::ClipPlay, old, k);
-                    glyph_len += 1;
-                }
-                if let Some((old, k)) = self.mute_glyph.fade_at(now, self.animate) {
-                    glyph_fades[glyph_len] = (ControlId::ClipVolume, old, k);
-                    glyph_len += 1;
+                for id in [ControlId::ClipPlay, ControlId::ClipVolume] {
+                    if let Some((old, k)) = self.glyphs.at(id, now) {
+                        glyph_fades[glyph_len] = (id, old, k);
+                        glyph_len += 1;
+                    }
                 }
                 self.bar_state.paint_smooth(
                     p,
@@ -4281,8 +4159,8 @@ impl State {
                 let look = ClipLook { motion: &m, ..look };
                 let vol_thumb = self.volume_thumb.at(now, self.animate);
                 let mute_fade = self
-                    .mute_glyph
-                    .fade_at(now, self.animate)
+                    .glyphs
+                    .at(ControlId::ClipVolume, now)
                     .map(|(old, k)| (ControlId::ClipMute, old, k));
                 f.paint_smooth(p, &look, vol_thumb, mute_fade);
             }
