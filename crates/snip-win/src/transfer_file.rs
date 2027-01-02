@@ -246,6 +246,24 @@ fn validate(input: &mut File, cancelled: &dyn Fn() -> bool) -> io::Result<u64> {
     Ok(size)
 }
 
+/// Creates a new exclusive file at `path` (never following a reparse point) and
+/// signs its creation time so the temporary-folder sweep recognizes it.
+pub fn create_signed(path: &Path) -> io::Result<File> {
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
+    };
+    let file = OpenOptions::new()
+        .create_new(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .access_mode(FILE_GENERIC_WRITE.0 | DELETE.0)
+        .security_qos_flags(SECURITY_ANONYMOUS.0)
+        .share_mode(0)
+        .open(path)?;
+    // Without it the file only outlives its day: the sweep leaves it.
+    let _ = identity::sign(&file);
+    Ok(file)
+}
+
 /// A file in Facet's existing temporary recordings folder. A cancelled
 /// preparation deletes its file. After delivery the ordinary sweep owns it.
 pub struct Snapshot {
@@ -304,9 +322,6 @@ impl Snapshot {
         extension: &str,
         write: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> io::Result<Self> {
-        use windows::Win32::Storage::FileSystem::{
-            DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-        };
         let name = transfer_name(folder, name, extension).ok_or(io::ErrorKind::InvalidInput)?;
         let (stem, ext) = name.rsplit_once('.').ok_or(io::ErrorKind::InvalidInput)?;
         std::fs::create_dir_all(folder)?;
@@ -316,15 +331,7 @@ impl Snapshot {
             } else {
                 folder.join(format!("{stem} ({number}).{ext}"))
             };
-            let output = OpenOptions::new()
-                .create_new(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-                .write(true)
-                .access_mode(FILE_GENERIC_WRITE.0 | DELETE.0)
-                .security_qos_flags(SECURITY_ANONYMOUS.0)
-                .share_mode(0)
-                .open(&path);
-            let mut out = match output {
+            let mut out = match create_signed(&path) {
                 Ok(file) => file,
                 Err(e)
                     if e.kind() == io::ErrorKind::AlreadyExists
@@ -335,22 +342,9 @@ impl Snapshot {
                 }
                 Err(e) => return Err(e),
             };
-            // Without it the file only outlives its day: the sweep leaves it.
-            let _ = identity::sign(&out);
             // An attributes-only handle can coexist with the exclusive writer.
             // Keep it through the switch to a read lock and through cancellation.
-            let original = File::options()
-                .access_mode(FILE_READ_ATTRIBUTES.0)
-                .security_qos_flags(SECURITY_ANONYMOUS.0)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-                .open(&path)
-                .and_then(|file| {
-                    if !identity::same_file(&file, &out)? {
-                        return Err(io::Error::other("the share file has changed"));
-                    }
-                    Ok(file)
-                });
-            let original = match original {
+            let original = match identity::track(&out, &path) {
                 Ok(file) => file,
                 Err(error) => {
                     let _ = identity::remove(&out);
@@ -478,6 +472,9 @@ mod tests {
                 dir.join("Screenshot 2026-12-30 191500 (4).png")
             ]
         );
+        for copy in &pair {
+            assert!(identity::signed(&copy.original)?);
+        }
         drop(pair);
         assert_eq!(std::fs::read(dir.join(name))?, b"mine");
         std::fs::remove_file(dir.join(name))?;

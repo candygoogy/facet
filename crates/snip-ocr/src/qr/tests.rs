@@ -68,7 +68,17 @@ fn simd_luma_matches_scalar_for_opaque_transparent_and_all_tail_lengths() {
 
 #[test]
 fn adaptive_threshold_matches_rqrr_prepare_bit_for_bit() {
-    for (w, h) in [(7, 5), (16, 8), (21, 21), (37, 29), (257, 64), (640, 48)] {
+    for (w, h) in [
+        (7, 5),
+        (16, 8),
+        (21, 21),
+        (37, 29),
+        (257, 64),
+        (640, 48),
+        (32767, 4),
+        (32768, 4),
+        (32769, 4),
+    ] {
         let mut seed = 0x1234_5678u32 ^ (w as u32 * 31) ^ (h as u32);
         let luma: Vec<u8> = (0..w * h)
             .map(|_| {
@@ -340,6 +350,16 @@ fn reads_light_and_dark_codes_together() {
         assert_eq!(hits[1].text, "tel:+390905550142");
         assert!(hits[1].rect.left > 200);
     }
+
+    // Wide fallback (s == 4096) reads a code through the u64 threshold path.
+    let mut wide = Bitmap {
+        size: snip_geometry::Size { w: 32768, h: 48 },
+        bgra: vec![255; 32768 * 48 * 4],
+    };
+    draw_code(&mut wide, "https://example.com/wide", 100, 2, 1);
+    let hits = read_qr(&wide);
+    assert_eq!(hits.len(), 1, "wide: {hits:?}");
+    assert_eq!(hits[0].text, "https://example.com/wide");
 }
 
 #[test]

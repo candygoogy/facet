@@ -184,32 +184,11 @@ fn pin_image(png: Arc<Vec<u8>>) -> Result<Content, ClipError> {
     ))
 }
 
-/// [`copy_image`] without waiting: hands `b` to the clipboard's thread and returns at once.
-/// `done` gets the result and measurements for `ticket`, exactly once, on the clipboard's
-/// thread right after the bitmap is placed (or on this thread if `b` cannot be handed over).
+/// [`copy_image`] without waiting: hands `dib` to the clipboard's thread and returns at once.
+/// `done` gets the result and measurements for `ticket`, once, right after placement (or on this
+/// thread on handoff failure), and the returned [`ClipPng`] receives the background PNG.
 /// Copies are placed in the order they were asked for.
-///
-/// The returned [`ClipPng`] gets the clipboard's PNG of `b` once its background encode is
-/// done, so it can serve elsewhere without a second encode.
-pub fn copy_image_timed(
-    b: Arc<Bitmap>,
-    ticket: ClipTicket,
-    done: impl FnOnce(Result<(), ClipError>, PlaceSteps) + Send + 'static,
-) -> ClipPng {
-    copy_timed(Dib::Of(b), ticket, done)
-}
-
-/// Like [`copy_image_timed`] for an immutable crop and its replacement
-/// rows. The owner writes them directly into the clipboard block.
-pub fn copy_rows_timed(
-    rows: Arc<EditedPicture>,
-    ticket: ClipTicket,
-    done: impl FnOnce(Result<(), ClipError>, PlaceSteps) + Send + 'static,
-) -> ClipPng {
-    copy_timed(Dib::Rows(rows), ticket, done)
-}
-
-fn copy_timed(
+pub fn copy_timed(
     dib: Dib,
     ticket: ClipTicket,
     done: impl FnOnce(Result<(), ClipError>, PlaceSteps) + Send + 'static,
@@ -221,19 +200,6 @@ fn copy_timed(
         Reply(Some(Box::new(done))),
     );
     png
-}
-
-/// [`copy_image_timed`] for a picture whose CF_DIBV5 was written straight from where its
-/// pixels were ([`DibBlock::new`]), before the picture itself is in: `block` is placed at
-/// once, and the PNG is made from the picture `picture` brings once it comes (none if its
-/// sender goes first). `done` and the order of copies are as [`copy_image_timed`] has them.
-pub fn copy_dib_timed(
-    block: DibBlock,
-    picture: PictureReceiver,
-    ticket: ClipTicket,
-    done: impl FnOnce(Result<(), ClipError>, PlaceSteps) + Send + 'static,
-) -> ClipPng {
-    copy_timed(Dib::Made(block, picture), ticket, done)
 }
 
 /// The copied picture's PNG, supplied by a pin or made by `encode_png_fast`. Stays
@@ -753,7 +719,7 @@ struct LaterState {
 }
 
 /// One-shot sender for a picture delivered after its CF_DIBV5 block is already on the
-/// clipboard ([`copy_dib_timed`]). Dropping it without sending wakes the waiting PNG worker.
+/// clipboard ([`Dib::Made`]). Dropping it without sending wakes the waiting PNG worker.
 pub struct PictureSender(Arc<(Mutex<LaterState>, Condvar)>);
 
 impl PictureSender {
@@ -829,14 +795,14 @@ impl PictureReceiver {
     }
 }
 
-/// Creates a wakeable one-shot channel for [`copy_dib_timed`].
+/// Creates a wakeable one-shot channel for [`Dib::Made`].
 pub fn picture_channel() -> (PictureSender, PictureReceiver) {
     let receiver = PictureReceiver::new(None);
     (PictureSender(Arc::clone(&receiver.0)), receiver)
 }
 
 /// A copied picture's CF_DIBV5.
-enum Dib {
+pub enum Dib {
     /// Written from the picture on the owner thread, which also makes the PNG from it.
     Of(Arc<Bitmap>),
     /// A large edit, read directly into the block and the PNG.
@@ -859,7 +825,7 @@ impl Dib {
 enum PngSource {
     Ready(Arc<Bitmap>),
     Rows(Arc<EditedPicture>),
-    /// Still on its way ([`copy_dib_timed`]); `None` if it never comes or is cancelled.
+    /// Still on its way ([`Dib::Made`]); `None` if it never comes or is cancelled.
     Later(PictureReceiver),
 }
 
@@ -990,7 +956,7 @@ enum PngJob {
 struct PngWork {
     source: PictureReceiver,
     stop: Arc<AtomicBool>,
-    /// Gets the PNG too, for the copy's owner ([`copy_image_timed`]).
+    /// Gets the PNG too, for the copy's owner ([`copy_timed`]).
     shared: ClipPng,
     reply: mpsc::SyncSender<Option<Arc<Vec<u8>>>>,
 }
@@ -1844,7 +1810,7 @@ fn dibv5_len(size: Size) -> Option<usize> {
 
 /// A picture's CF_DIBV5 in the movable memory the clipboard takes, made before the clipboard
 /// is opened. [`DibBlock::new`] writes the header and leaves the pixel rows to the caller, on
-/// any thread; [`copy_dib_timed`] places it.
+/// any thread; [`copy_timed`] places it.
 pub struct DibBlock(LockedGlobal);
 
 // SAFETY: the block is plain memory this value alone refers to; a lock count is not tied to

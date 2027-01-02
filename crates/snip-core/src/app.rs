@@ -10,7 +10,7 @@
 //! Flow of one capture: trigger, `desktop_is_interactive`, `freeze`, `window_snapshot`,
 //! `Overlay::show`; then, when the overlay closes, `start_read` (the graphics card copies the
 //! selection; later turns of the loop take it, never waiting, see [`Stage`]),
-//! `copy_image_timed` (the clipboard's thread answers with `Event::Copied`), saving on the
+//! `copy_timed` (the clipboard's thread answers with `Event::Copied`), saving on the
 //! worker, the sound, the "copied" toast and the corner preview.
 //!
 //! With a full-screen program in front (a game, a browser in F11) the overlay opens without
@@ -358,11 +358,11 @@ fn copy_capture(
     ticket: snip_output::ClipTicket,
     reply: CopyReply,
 ) -> snip_output::ClipPng {
-    let done = move |result, steps| reply.send(result, steps);
-    match image {
-        CaptureImage::Bitmap(bitmap) => snip_output::copy_image_timed(bitmap, ticket, done),
-        CaptureImage::Dib(block, later) => snip_output::copy_dib_timed(block, later, ticket, done),
-    }
+    let dib = match image {
+        CaptureImage::Bitmap(bitmap) => snip_output::Dib::Of(bitmap),
+        CaptureImage::Dib(block, later) => snip_output::Dib::Made(block, later),
+    };
+    snip_output::copy_timed(dib, ticket, move |result, steps| reply.send(result, steps))
 }
 
 /// The folder an earlier run of Core left in the data folder `data_dir`: its `logs` folder

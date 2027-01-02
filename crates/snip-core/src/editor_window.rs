@@ -8555,25 +8555,27 @@ fn cached_system_cursor(shape: PCWSTR) -> Option<HCURSOR> {
 }
 
 fn copy_image_now(input: SaveInput, ticket: ClipTicket, done: crate::app::CopyDone) {
-    match input {
-        SaveInput::Ready(pixels) => {
-            snip_output::copy_image_timed(pixels, ticket, move |r, _| done(r));
-        }
-        SaveInput::Rows(rows) => {
-            snip_output::copy_rows_timed(rows, ticket, move |r, _| done(r));
-        }
+    // Held past the hand-over: freeing large rows first would delay the placement.
+    let framed;
+    let dib = match input {
+        SaveInput::Ready(pixels) => snip_output::Dib::Of(pixels),
+        SaveInput::Rows(rows) => snip_output::Dib::Rows(rows),
         // This arm runs on the row-copy worker, before clipboard placement.
-        SaveInput::Framed(output) => match output.pixels() {
-            Some(pixels) => {
-                snip_output::copy_image_timed(pixels, ticket, move |r, _| done(r));
+        SaveInput::Framed(output) => {
+            framed = output;
+            match framed.pixels() {
+                Some(pixels) => snip_output::Dib::Of(pixels),
+                None => {
+                    return done(Err(WinError::new(
+                        "could not compose the frame",
+                        windows::Win32::Foundation::E_FAIL.0,
+                    )
+                    .into()));
+                }
             }
-            None => done(Err(WinError::new(
-                "could not compose the frame",
-                windows::Win32::Foundation::E_FAIL.0,
-            )
-            .into())),
-        },
-    }
+        }
+    };
+    snip_output::copy_timed(dib, ticket, move |r, _| done(r));
 }
 
 /// What to repaint round a crop rectangle that moves from `a` to `b` (window pixels), its

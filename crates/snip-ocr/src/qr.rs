@@ -246,149 +246,115 @@ unsafe fn fill_luma_ssse3(bgra: &[u8], out: &mut [std::mem::MaybeUninit<u8>]) {
     fill_luma_scalar(&bgra[blocks * 32..], &mut out[blocks * 8..]);
 }
 
+trait ThresholdWord:
+    Copy + From<u8> + PartialOrd + std::ops::Add<Output = Self> + std::ops::Mul<Output = Self>
+{
+}
+
+impl ThresholdWord for u32 {}
+impl ThresholdWord for u64 {}
+
+/// `px < sum * 95 / denom` without the division.
+#[inline(always)]
+fn is_black<T: ThresholdWord>(px: T, sum: T, denom: T) -> u8 {
+    u8::from((px + T::from(1)) * denom <= sum * T::from(95))
+}
+
+enum ThresholdMode {
+    /// Widths up to 32,767 (`2 <= s < 4096`): 32-bit reciprocal and L1-resident `u32` scratch.
+    Narrow {
+        m: u64,
+        denom: u32,
+        avg: (u32, u32),
+        row_avg: Vec<u32>,
+    },
+    /// Very narrow (`s == 1`) or wide (`s >= 4096`) rows needing 64-bit accumulators.
+    Wide {
+        s: u64,
+        decay64: Option<u64>,
+        denom: u64,
+        avg: (u64, u64),
+        row_avg: Vec<u64>,
+    },
+}
+
 /// Exact division-free adaptive threshold state matching `rqrr::PreparedImage::prepare`
 /// bit-for-bit.
 ///
-/// `rqrr`'s `prepare` runs `avg = avg * (s - 1) / s + px` and `px < row_avg * 95 / (200 * s)`
-/// (three runtime 64-bit integer divisions per pixel). Since `0 <= avg <= 255 * s` by
-/// induction, multiplying directly by `ceil(2^32 * (s - 1) / s)` for `2 <= s < 4096`
-/// (`255 * 4095 * 4094 < 2^32`) or `ceil(2^64 * (s - 1) / s)` for `4096 <= s < 2^28`
-/// (`255 * s * (s - 1) < 2^64`) gives the exact quotient `avg * (s - 1) / s` in a single
-/// multiply-shift (`imul -> shr -> add`, 5-cycle recurrence instead of 7), and replacing the
-/// threshold division with `(px + 1) * (200 * s) <= row_avg * 95` removes every division
-/// from the per-pixel loop while producing identical pixels.
-///
-/// For widths up to 32,767 (`2 <= s <= 4095`), the 32-bit reciprocal fits in `u64`
-/// (`imul r64, r64`, no `rax:rdx` serialization between the two parallel sweeps) and
-/// `row_average` fits in `u32` (15 KiB at 4K, L1-resident).
+/// Replaces per-pixel divisions with exact fixed-point reciprocals (`ceil(2^32 * (s - 1) / s)`
+/// for `2 <= s < 4096` and `ceil(2^64 * (s - 1) / s)` for `4096 <= s < 2^28`) and cross-multiplies
+/// the threshold test `(px + 1) * (200 * s) <= row_avg * 95`. The quotients are
+/// exact because `avg <= 255 * s`.
 struct AdaptiveThreshold {
-    s: u64,
-    s_minus_1: u64,
-    /// `ceil(2^32 * (s - 1) / s)` when `2 <= s < 4096` (fast 5-cycle `imul r64` path).
-    decay32: Option<u64>,
-    /// `ceil(2^64 * (s - 1) / s)` when `4096 <= s < 2^28`.
-    decay64: Option<u64>,
-    denom: u64,
-    row_average_u32: Vec<u32>,
-    row_average_u64: Vec<u64>,
+    mode: ThresholdMode,
     row_black: Vec<u8>,
-    avg_v: u64,
-    avg_u: u64,
 }
 
 impl AdaptiveThreshold {
     fn new(w: usize) -> Self {
         let s = (w / 8).max(1) as u64;
         let s_minus_1 = s - 1;
-        let decay32 = (2..4096)
-            .contains(&s)
-            .then(|| ((s_minus_1 << 32) + s_minus_1) / s);
-        let decay64 = (decay32.is_none() && (2..(1u64 << 28)).contains(&s)).then(|| {
-            (((u128::from(s_minus_1) << 64) + u128::from(s_minus_1)) / u128::from(s)) as u64
-        });
+        let mode = if (2..4096).contains(&s) {
+            ThresholdMode::Narrow {
+                m: ((s_minus_1 << 32) + s_minus_1) / s,
+                denom: (200 * s) as u32,
+                avg: (0, 0),
+                row_avg: vec![0; w],
+            }
+        } else {
+            let decay64 = (2..(1u64 << 28)).contains(&s).then(|| {
+                (((u128::from(s_minus_1) << 64) + u128::from(s_minus_1)) / u128::from(s)) as u64
+            });
+            ThresholdMode::Wide {
+                s,
+                decay64,
+                denom: 200 * s,
+                avg: (0, 0),
+                row_avg: vec![0; w],
+            }
+        };
         Self {
-            s,
-            s_minus_1,
-            decay32,
-            decay64,
-            denom: 200 * s,
-            row_average_u32: if decay32.is_some() {
-                vec![0; w]
-            } else {
-                Vec::new()
-            },
-            row_average_u64: if decay32.is_some() {
-                Vec::new()
-            } else {
-                vec![0; w]
-            },
+            mode,
             row_black: vec![0; w],
-            avg_v: 0,
-            avg_u: 0,
         }
     }
 
     /// Computes one row of binarized pixels (`1` = black) into `self.row_black`.
-    ///
-    /// Sweeps `fwd` (left-to-right) and `bwd` (right-to-left) together in two half-row loops so
-    /// the two independent recurrence chains overlap in the CPU pipeline, while keeping the
-    /// first half's writes disjoint (no `row_average.fill(0)`) and fusing thresholding into the
-    /// second half.
     fn threshold_row(&mut self, row: &[u8], y: usize, flip: u8) {
-        if let Some(m) = self.decay32 {
-            let mut avg = (self.avg_u as u32, self.avg_v as u32);
-            threshold_row_single_u32(
-                row,
-                y,
-                flip,
+        let blk = &mut self.row_black;
+        match &mut self.mode {
+            ThresholdMode::Narrow {
                 m,
-                self.denom as u32,
-                &mut avg,
-                &mut self.row_average_u32,
-                &mut self.row_black,
-            );
-            self.avg_u = u64::from(avg.0);
-            self.avg_v = u64::from(avg.1);
-            return;
-        }
-        let (mut fwd, mut bwd) = if y & 1 == 0 {
-            (self.avg_u, self.avg_v)
-        } else {
-            (self.avg_v, self.avg_u)
-        };
-        let w = row.len();
-        let half = w / 2;
-        let mid_off = w - half;
-
-        let denom = self.denom;
-        let s = self.s;
-        let s_minus_1 = self.s_minus_1;
-        macro_rules! run_row {
-            ($advance:expr) => {{
-                let advance = $advance;
-                for i in 0..half {
-                    let left = i;
-                    let right = w - 1 - i;
-                    fwd = advance(fwd, u64::from(row[left] ^ flip));
-                    bwd = advance(bwd, u64::from(row[right] ^ flip));
-                    self.row_average_u64[left] = fwd;
-                    self.row_average_u64[right] = bwd;
+                denom,
+                avg,
+                row_avg,
+            } => {
+                let m = *m;
+                threshold_row_single(row, y, flip, *denom, avg, row_avg, blk, |a, p| {
+                    ((u64::from(a) * m) >> 32) as u32 + p
+                });
+            }
+            ThresholdMode::Wide {
+                s,
+                decay64,
+                denom,
+                avg,
+                row_avg,
+            } => {
+                let (s, denom) = (*s, *denom);
+                if let Some(m) = *decay64 {
+                    threshold_row_single(row, y, flip, denom, avg, row_avg, blk, |a, p| {
+                        ((u128::from(a) * u128::from(m)) >> 64) as u64 + p
+                    });
+                } else if s == 1 {
+                    threshold_row_single(row, y, flip, denom, avg, row_avg, blk, |_, p| p);
+                } else {
+                    let s_minus_1 = s - 1;
+                    threshold_row_single(row, y, flip, denom, avg, row_avg, blk, |a, p| {
+                        a * s_minus_1 / s + p
+                    });
                 }
-                if w & 1 == 1 {
-                    let px = u64::from(row[half] ^ flip);
-                    fwd = advance(fwd, px);
-                    bwd = advance(bwd, px);
-                    self.row_black[half] = u8::from((px + 1) * denom <= (fwd + bwd) * 95);
-                }
-                for i in 0..half {
-                    let left = mid_off + i;
-                    let right = half - 1 - i;
-                    let px_l = u64::from(row[left] ^ flip);
-                    let px_r = u64::from(row[right] ^ flip);
-                    fwd = advance(fwd, px_l);
-                    bwd = advance(bwd, px_r);
-                    let sum_l = self.row_average_u64[left] + fwd;
-                    let sum_r = self.row_average_u64[right] + bwd;
-                    self.row_black[left] = u8::from((px_l + 1) * denom <= sum_l * 95);
-                    self.row_black[right] = u8::from((px_r + 1) * denom <= sum_r * 95);
-                }
-            }};
-        }
-
-        if let Some(m) = self.decay64 {
-            run_row!(|avg: u64, px: u64| { ((u128::from(avg) * u128::from(m)) >> 64) as u64 + px });
-        } else if s == 1 {
-            run_row!(|_avg: u64, px: u64| px);
-        } else {
-            run_row!(|avg: u64, px: u64| avg * s_minus_1 / s + px);
-        }
-
-        if y & 1 == 0 {
-            self.avg_u = fwd;
-            self.avg_v = bwd;
-        } else {
-            self.avg_v = fwd;
-            self.avg_u = bwd;
+            }
         }
     }
 }
@@ -592,18 +558,19 @@ fn threshold_row_both_u32(
     }
 }
 
-/// Single-pass `decay32` threshold for sequential reads and stripe-boundary fixups.
+/// Single-polarity threshold sweep over `u32` or `u64`: runs forward and backward chains
+/// together in two half-row loops so the two recurrences overlap without zeroing `row_avg`.
 #[inline]
 #[allow(clippy::too_many_arguments, reason = "single-pass row kernel state")]
-fn threshold_row_single_u32(
+fn threshold_row_single<T: ThresholdWord>(
     row: &[u8],
     y: usize,
     flip: u8,
-    m: u64,
-    denom: u32,
-    avg: &mut (u32, u32),
-    row_avg: &mut [u32],
+    denom: T,
+    avg: &mut (T, T),
+    row_avg: &mut [T],
     row_black: &mut [u8],
+    mut advance: impl FnMut(T, T) -> T,
 ) {
     let w = row.len();
     let half = w / 2;
@@ -622,18 +589,16 @@ fn threshold_row_single_u32(
         .zip(avg_l.iter_mut())
         .zip(avg_r.iter_mut().rev())
     {
-        let pl = u32::from(rl ^ flip);
-        let pr = u32::from(rr ^ flip);
-        f = ((u64::from(f) * m) >> 32) as u32 + pl;
-        b = ((u64::from(b) * m) >> 32) as u32 + pr;
+        f = advance(f, T::from(rl ^ flip));
+        b = advance(b, T::from(rr ^ flip));
         *al = f;
         *ar = b;
     }
     if w & 1 == 1 {
-        let pm = u32::from(row[half] ^ flip);
-        f = ((u64::from(f) * m) >> 32) as u32 + pm;
-        b = ((u64::from(b) * m) >> 32) as u32 + pm;
-        row_black[half] = u8::from((pm + 1) * denom <= (f + b) * 95);
+        let pm = T::from(row[half] ^ flip);
+        f = advance(f, pm);
+        b = advance(b, pm);
+        row_black[half] = is_black(pm, f + b, denom);
     }
     let (blk_l, blk_tail) = row_black.split_at_mut(half);
     let blk_r = &mut blk_tail[mid_off - half..];
@@ -645,18 +610,14 @@ fn threshold_row_single_u32(
         .zip(blk_r.iter_mut())
         .zip(blk_l.iter_mut().rev())
     {
-        let pl = u32::from(rr ^ flip);
-        let pr = u32::from(rl ^ flip);
-        f = ((u64::from(f) * m) >> 32) as u32 + pl;
-        b = ((u64::from(b) * m) >> 32) as u32 + pr;
-        *br = u8::from((pl + 1) * denom <= (ar + f) * 95);
-        *bl = u8::from((pr + 1) * denom <= (al + b) * 95);
+        let pl = T::from(rr ^ flip);
+        let pr = T::from(rl ^ flip);
+        f = advance(f, pl);
+        b = advance(b, pr);
+        *br = is_black(pl, ar + f, denom);
+        *bl = is_black(pr, al + b, denom);
     }
-    if y & 1 == 0 {
-        *avg = (f, b);
-    } else {
-        *avg = (b, f);
-    }
+    *avg = if y & 1 == 0 { (f, b) } else { (b, f) };
 }
 
 /// Advances both `(avg0, avg1)` across a warmup row without materializing binarised pixels.
@@ -737,15 +698,15 @@ fn fixup_stripe_boundaries(
                 break;
             }
             fill_luma_row(&bgra[y * w * 4..(y + 1) * w * 4], &mut row_luma);
-            threshold_row_single_u32(
+            threshold_row_single(
                 &row_luma,
                 y,
                 flip,
-                m,
                 denom,
                 &mut carry,
                 &mut row_avg,
                 &mut row_black,
+                |a, p| ((u64::from(a) * m) >> 32) as u32 + p,
             );
             let dst_words = &mut bits.words[y * row_words..(y + 1) * row_words];
             // SAFETY: `MaybeUninit<u64>` has identical layout to `u64` and `pack_row`
@@ -935,25 +896,13 @@ fn read_qr_parallel(bgra: &[u8], w: usize, h: usize) -> Option<Vec<QrHit>> {
         (true, false) => detect_full(&bits0, w, h),
         (false, true) => detect_full(&bits1, w, h),
         (true, true) => {
-            let normal = Mutex::new(None);
-            let inverted = Mutex::new(None);
+            let bits = [&bits0, &bits1];
+            let out = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
             let _ = snip_win::split_background(2, &|i| {
-                if i == 0 {
-                    *normal.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some(detect_full(&bits0, w, h));
-                } else {
-                    *inverted.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some(detect_full(&bits1, w, h));
-                }
+                *out[i].lock().unwrap_or_else(PoisonError::into_inner) = detect_full(bits[i], w, h);
             });
-            let mut hits = normal
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner)
-                .unwrap_or_default();
-            let light = inverted
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner)
-                .unwrap_or_default();
+            let [mut hits, light] =
+                out.map(|m| m.into_inner().unwrap_or_else(PoisonError::into_inner));
             hits.extend(light);
             hits
         }

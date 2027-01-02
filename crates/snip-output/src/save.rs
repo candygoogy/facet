@@ -481,27 +481,14 @@ fn write_unique_inner(
     bytes: &[u8],
     track: bool,
 ) -> std::io::Result<UniqueFile> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows::Win32::Storage::FileSystem::{
-        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, SECURITY_ANONYMOUS,
-    };
     std::fs::create_dir_all(folder)?;
     let mut tried: Vec<PathBuf> = Vec::new();
     loop {
         let to = crate::unique_path(folder, name, |p| {
             tried.iter().any(|t| t == p) || p.symlink_metadata().is_ok()
         });
-        let created = std::fs::OpenOptions::new()
-            .create_new(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .access_mode(FILE_GENERIC_WRITE.0 | DELETE.0)
-            .security_qos_flags(SECURITY_ANONYMOUS.0)
-            .share_mode(0)
-            .open(&to);
-        match created {
+        match snip_win::transfer_file::create_signed(&to) {
             Ok(mut file) => {
-                // The temporary folder's sweep takes a familiar name only with this.
-                let _ = snip_win::transfer_file::identity::sign(&file);
                 if let Err(e) = file.write_all(bytes) {
                     let _ = snip_win::transfer_file::identity::remove(&file);
                     return Err(e);
@@ -1030,7 +1017,10 @@ mod tests {
         let path = write_unique(&dir, "a.png", b"ours").unwrap();
         assert_eq!(path, dir.join("a (2).png"));
         assert_eq!(std::fs::read(dir.join("a.png")).unwrap(), b"theirs");
-        assert_eq!(std::fs::read(path).unwrap(), b"ours");
+        assert_eq!(std::fs::read(&path).unwrap(), b"ours");
+        let f = std::fs::File::open(&path).unwrap();
+        assert!(snip_win::transfer_file::identity::signed(&f).unwrap());
+        drop(f);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -457,7 +457,7 @@ impl Kept {
     }
 
     /// The same, taking the clipboard's PNG of the picture when it is made
-    /// ([`snip_output::copy_image_timed`]).
+    /// ([`snip_output::copy_timed`]).
     pub(crate) fn with_clip_png(mut self, png: ClipPng) -> Kept {
         self.clip_png = png;
         self

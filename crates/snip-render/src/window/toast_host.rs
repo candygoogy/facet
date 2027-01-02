@@ -174,33 +174,15 @@ pub(crate) fn replaced(
 /// `placed_at`, the moment of the frame its window last showed, to `now`: its frame at `now`
 /// is that frame, and the entrance or leave goes on from there.
 pub(crate) fn resumed(
-    enter: Phase,
+    mut enter: Phase,
     leave_at: Instant,
     placed_at: Instant,
     now: Instant,
 ) -> (Phase, Instant) {
     let late = now.saturating_duration_since(placed_at);
-    let enter = match enter {
-        Phase::Entering {
-            start,
-            from_opacity,
-            from_offset,
-        } => Phase::Entering {
-            start: start + late,
-            from_opacity,
-            from_offset,
-        },
-        Phase::Leaving {
-            start,
-            from_opacity,
-            from_offset,
-        } => Phase::Leaving {
-            start: start + late,
-            from_opacity,
-            from_offset,
-        },
-        Phase::Shown => Phase::Shown,
-    };
+    if let Phase::Entering { start, .. } | Phase::Leaving { start, .. } = &mut enter {
+        *start += late;
+    }
     (enter, leave_at + late)
 }
 
@@ -1036,6 +1018,41 @@ mod tests {
             assert!(until >= now + hold && until <= now + entrance() + hold);
             assert_eq!(frame(again, until, until - ms(1)), REST);
         }
+
+        // `resumed` shifts Entering/Leaving starts and leave_at by the stall, leaving Shown unchanged.
+        let placed = t0 + ms(20);
+        let later = placed + ms(50);
+        let leaving = Phase::Leaving {
+            start: t0,
+            from_opacity: 0.8,
+            from_offset: 3.0,
+        };
+        assert_eq!(
+            resumed(enter, leave_at, placed, later),
+            (
+                Phase::Entering {
+                    start: t0 + ms(50),
+                    from_opacity: 0.0,
+                    from_offset: M.enter_offset,
+                },
+                leave_at + ms(50),
+            )
+        );
+        assert_eq!(
+            resumed(leaving, leave_at, placed, later),
+            (
+                Phase::Leaving {
+                    start: t0 + ms(50),
+                    from_opacity: 0.8,
+                    from_offset: 3.0,
+                },
+                leave_at + ms(50),
+            )
+        );
+        assert_eq!(
+            resumed(Phase::Shown, leave_at, placed, later),
+            (Phase::Shown, leave_at + ms(50))
+        );
     }
 
     /// The same with windows: the newer toast has the old one's window, where it was and
