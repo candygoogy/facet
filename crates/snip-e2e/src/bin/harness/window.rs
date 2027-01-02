@@ -12,24 +12,19 @@ use snip_e2e::{
     PATTERN_COVER_CLASS, PATTERN_WINDOW_CLASS, PATTERN_WINDOW_MENU_COUNT,
     PATTERN_WINDOW_RESET_MENU, PATTERN_WINDOW_SET_AFFINITY, PATTERN_WINDOW_SET_STATE,
     WINDOW_STATE_MAXIMIZED, WINDOW_STATE_NORMAL_COVER, WINDOW_STATE_NORMAL_PLAIN,
-    WINDOW_STATE_OFFSCREEN, is_screenshot_name, median_p95, pattern_cover_pixel,
+    WINDOW_STATE_OFFSCREEN, is_screenshot_name, pattern_cover_pixel,
 };
 use snip_geometry::{Bitmap, Rect, dip_to_px};
 
+use super::file::ON_CLIPBOARD;
 use super::{
     CLIPBOARD_LIMIT, Ctx, OVERLAY, OVERLAY_SHOWN, clean_screenshots, clipboard_picture,
     drop_saved_files, list_files, no_file_appears, rect_of, sys, take_saved_file, wait, wait_idle,
 };
 
-/// Logged by Core once a screenshot has been placed on the clipboard.
-const ON_CLIPBOARD: &[&str] = &["capture: on the clipboard"];
-
 /// Logged by Core when Alt+PrtScn passed to Windows over a capture-excluded window.
 const HIDES_FROM_SCREENSHOTS: &[&str] =
     &["alt+prtscn: the active window hides itself from screenshots"];
-
-/// Number of timed warm Alt+PrtScn presses.
-const TIMING_RUNS: usize = 20;
 
 type Case<'a> = fn(&WindowRig<'a>) -> Result<(), String>;
 
@@ -40,7 +35,8 @@ struct WindowRig<'a> {
     target: isize,
 }
 
-pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<(), String>)) {
+pub(super) fn run(g: &mut super::suite::Group<'_>) {
+    let (ctx, pid) = (g.ctx, g.pid);
     let setup = (|| {
         let pattern = ctx.start_pattern(&["--window-target"])?;
         let target = super::visible(pattern.pid(), PATTERN_WINDOW_CLASS)
@@ -54,12 +50,8 @@ pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<()
         rig.warm_up()?;
         Ok::<_, String>((pattern, rig))
     })();
-    let (_pattern, rig) = match setup {
-        Ok(s) => s,
-        Err(why) => {
-            drop_saved_files(ctx);
-            return report("window, setup".to_owned(), Err(why));
-        }
+    let Some((_pattern, rig)) = g.setup("setup", setup) else {
+        return;
     };
 
     let cases: [(&str, Case<'_>); 9] = [
@@ -102,14 +94,10 @@ pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<()
                 WINDOW_STATE_NORMAL_PLAIN,
                 0,
             );
-            for h in sys::windows_of(pid, OVERLAY) {
-                if sys::is_visible(h) {
-                    sys::close_window(h);
-                }
-            }
+            super::close_visible(sys::visible_windows(pid, OVERLAY));
             drop_saved_files(ctx);
         }
-        report(format!("window, {name}"), result);
+        g.report(name, result);
         if ctx.halt.is_set() {
             break;
         }
@@ -676,40 +664,19 @@ impl WindowRig<'_> {
         let (warm, _) = self.capture_window(false)?;
         check_size(&warm, vis, "timing warm-up")?;
 
-        let mut times = Vec::with_capacity(TIMING_RUNS);
-        for i in 1..=TIMING_RUNS {
-            wait_idle(self.pid);
-            self.ctx.ready_to_trigger_window(self.target)?;
-            sys::empty_clipboard();
-            let seq0 = sys::clipboard_sequence();
-            let before = self.ctx.log.mark();
-            let t0 = sys::press_alt_print_screen(false, &self.ctx.clock)
-                .ok_or_else(|| format!("timing press {i} was refused"))?;
-            let end = Instant::now() + CLIPBOARD_LIMIT;
-            let mut ready = None;
-            while Instant::now() < end {
-                if sys::clipboard_sequence() != seq0 && sys::clipboard_has_bitmap() {
-                    ready = Some(self.ctx.clock.now());
-                    break;
-                }
-                std::thread::yield_now();
-            }
-            let t1 = ready.ok_or_else(|| format!("timing press {i}: clipboard did not update"))?;
-            self.ctx
-                .log
-                .wait_for_more(ON_CLIPBOARD, &before, wait::LIMIT)?;
-            times.push(self.ctx.clock.ms(t0, t1));
-        }
+        let times = super::suite::time_clipboard(
+            self.ctx,
+            self.pid,
+            || self.ctx.ready_to_trigger_window(self.target),
+            || sys::press_alt_print_screen(false, &self.ctx.clock),
+            sys::clipboard_has_bitmap,
+            "clipboard did not update",
+            || Ok(()),
+        )?;
 
         let last = clipboard_picture(CLIPBOARD_LIMIT)?;
         check_size(&last, vis, "timing final picture")?;
-        let (med, p95) = median_p95(&times).ok_or("no timing samples")?;
-        let note = sys::provisional_note();
-        println!(
-            "     window Alt+PrtScn key_to_clipboard_ms median={med:.2} p95={p95:.2} n={}{note}",
-            times.len()
-        );
-        Ok(())
+        super::suite::print_times("window Alt+PrtScn", &times)
     }
 }
 

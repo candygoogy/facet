@@ -53,15 +53,12 @@ fn setup(ctx: &Ctx, pid: u32) -> Result<Pattern<'_>, String> {
     })
 }
 
-pub(super) fn run(
-    ctx: &Ctx,
-    pid: u32,
-    report: &mut impl FnMut(String, Result<(), String>),
-) -> Result<(), String> {
+pub(super) fn run(g: &mut super::suite::Group<'_>) -> Result<(), String> {
+    let (ctx, pid) = (g.ctx, g.pid);
     let p = match setup(ctx, pid) {
         Ok(p) => p,
         Err(why) => {
-            report("zones, setup".to_owned(), Err(why));
+            g.report("setup", Err(why));
             return Ok(());
         }
     };
@@ -94,7 +91,7 @@ pub(super) fn run(
     ] {
         let result = p.run_case(case);
         let failed = result.is_err();
-        report(format!("zones, {name}"), result);
+        g.report(name, result);
         if failed {
             // Never type into a modal dialog left behind by a failed case.
             for class in [DIALOG, OVERLAY, PIN] {

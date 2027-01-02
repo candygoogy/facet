@@ -65,6 +65,7 @@ mod record;
 mod recovery;
 mod smooth;
 mod startup;
+mod suite;
 mod text;
 mod wait;
 mod window;
@@ -1166,18 +1167,10 @@ fn e2e_cases(ctx: Ctx, snip: Proc, only: &[String]) -> Result<bool, String> {
             ctx.check_after_failure();
         }
     };
+    let mut group = |name: &str| suite::run(&ctx, snip.pid(), name, &mut report);
     if !only.is_empty() {
-        for group in only {
-            match group.as_str() {
-                "zones" => zones::run(&ctx, snip.pid(), &mut report)?,
-                "pointer" => pointer::run(&ctx, snip.pid(), &mut report),
-                "window" => window::run(&ctx, snip.pid(), &mut report),
-                "file" => file::run(&ctx, snip.pid(), &mut report),
-                "editor" => editor::run(&ctx, snip.pid(), &mut report),
-                "pin" => pin::run(&ctx, snip.pid(), &mut report),
-                "reading" => reading::run(&ctx, snip.pid(), &mut report),
-                _ => unreachable!(),
-            }
+        for name in only {
+            group(name)?;
             if ctx.halt.is_set() {
                 break;
             }
@@ -1185,11 +1178,11 @@ fn e2e_cases(ctx: Ctx, snip: Proc, only: &[String]) -> Result<bool, String> {
         ctx.stop_snip(snip);
         return Ok(all_passed);
     }
-    zones::run(&ctx, snip.pid(), &mut report)?;
-    pointer::run(&ctx, snip.pid(), &mut report);
+    group("zones")?;
+    group("pointer")?;
     if !ctx.unfocused {
-        window::run(&ctx, snip.pid(), &mut report);
-        file::run(&ctx, snip.pid(), &mut report);
+        group("window")?;
+        group("file")?;
     }
     ctx.write_settings("rectangle", false)?;
     let pattern = ctx.start_pattern(&[])?;
@@ -1382,15 +1375,7 @@ fn run_case(ctx: &Ctx, pid: u32, case: Case, quick_markup: bool) -> Result<(), S
     trigger_and_wait_for_overlay(ctx, pid, !instant)?;
     let at = |x: i32, y: i32| (p.left + x, p.top + y);
     let expected = match case {
-        Case::Rectangle => {
-            drag(&line(at(100, 100), at(499, 399)))?;
-            Rect {
-                left: p.left + 100,
-                top: p.top + 100,
-                right: p.left + 500,
-                bottom: p.top + 400,
-            }
-        }
+        Case::Rectangle => drag_rect(test_rect(p, 100))?,
         Case::Window => {
             let (x, y) = at(100, 100);
             click(x, y)?;
@@ -1474,13 +1459,7 @@ fn run_pointer_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
     let cursor = (p.left + 160, p.top + 160);
     trigger_at(ctx, pid, true, cursor)?;
     let pointer = sys::cursor_pos();
-    let sel = Rect {
-        left: p.left + 20,
-        top: p.top + 20,
-        right: p.left + 420,
-        bottom: p.top + 320,
-    };
-    drag(&line((sel.left, sel.top), (sel.right - 1, sel.bottom - 1)))?;
+    let sel = drag_rect(test_rect(p, 20))?;
     file::wait_overlay_closed_within(pid, Duration::from_secs(2))?;
     let clip = clipboard_picture(CLIPBOARD_LIMIT);
     let saved = take_saved_file(ctx)?;
@@ -1598,6 +1577,39 @@ fn toolbar_button(
 ) -> Option<(i32, i32)> {
     let r = toolbar_rect(monitor, bounds, id)?;
     Some(((r.left + r.right) / 2, (r.top + r.bottom) / 2))
+}
+
+fn choose_blur_look(
+    m: &snip_geometry::Monitor,
+    bounds: Rect,
+    id: snip_render::ControlId,
+) -> Result<(), String> {
+    use snip_render::ControlId;
+    let (button, anchor, choice) = match id {
+        ControlId::BlurLookPixelate => (
+            "no Blur button on the toolbar",
+            "no Blur button",
+            "no Pixelate in the Blur flyout",
+        ),
+        ControlId::BlurLookBlackBox => (
+            "no Blur button on overlay toolbar",
+            "no Blur button rect",
+            "no Black box button in Blur flyout",
+        ),
+        _ => unreachable!(),
+    };
+    let (x, y) = toolbar_button(m, bounds, ControlId::Blur).ok_or(button)?;
+    click(x, y)?;
+    let anchor = toolbar_rect(m, bounds, ControlId::Blur).ok_or(anchor)?;
+    let fly = snip_render::flyout(
+        snip_render::FlyoutKind::Blur,
+        anchor,
+        m.bounds,
+        m.scale_percent,
+        &snip_draw::default_style(),
+    );
+    let (x, y) = centre_of(control_rect(&fly.controls, id).map_err(|_| choice)?);
+    click(x, y)
 }
 
 /// The rectangle of that button.
@@ -1736,13 +1748,7 @@ fn run_markup_case(ctx: &Ctx, pid: u32, case: MarkupCase) -> Result<(), String> 
     let bounds = if freeform {
         freeform_circle(at(300, 250))?
     } else {
-        drag(&line(at(100, 100), at(499, 399)))?;
-        Rect {
-            left: p.left + 100,
-            top: p.top + 100,
-            right: p.left + 500,
-            bottom: p.top + 400,
-        }
+        drag_rect(test_rect(p, 100))?
     };
     // Each drag and click returns once the overlay has handled its release: the toolbar is
     // up, then the pen chosen, then the line drawn.
@@ -1838,24 +1844,7 @@ fn run_blur_case(ctx: &Ctx, pid: u32, look: snip_draw::BlurLook) -> Result<(), S
     // next input): the toolbar is up, then Blur chosen, then its flyout open.
     sys::press_ctrl(u16::from(b'U'));
     if look == snip_draw::BlurLook::Pixelate {
-        let (bx, by) =
-            toolbar_button(&m, bounds, ControlId::Blur).ok_or("no Blur button on the toolbar")?;
-        click(bx, by)?;
-        let anchor = toolbar_rect(&m, bounds, ControlId::Blur).ok_or("no Blur button")?;
-        let f = snip_render::flyout(
-            snip_render::FlyoutKind::Blur,
-            anchor,
-            m.bounds,
-            m.scale_percent,
-            &snip_draw::default_style(),
-        );
-        let r = f
-            .controls
-            .iter()
-            .find(|c| c.id == ControlId::BlurLookPixelate)
-            .ok_or("no Pixelate in the Blur flyout")?
-            .rect;
-        click((r.left + r.right) / 2, (r.top + r.bottom) / 2)?;
+        choose_blur_look(&m, bounds, ControlId::BlurLookPixelate)?;
         // A press inside the selection closes the flyout and does nothing else.
         let (cx, cy) = at(400, 300);
         click(cx, cy)?;
@@ -2091,17 +2080,17 @@ fn rect_of(r: [i32; 4]) -> Rect {
 /// Win+Shift+S and a 400 x 300 rectangle at 100,100 of the primary monitor.
 fn select_rectangle(ctx: &Ctx, pid: u32) -> Result<Rect, String> {
     trigger_and_wait_for_overlay(ctx, pid, true)?;
-    let p = ctx.primary().bounds;
-    drag(&line(
-        (p.left + 100, p.top + 100),
-        (p.left + 499, p.top + 399),
-    ))?;
-    Ok(Rect {
-        left: p.left + 100,
-        top: p.top + 100,
-        right: p.left + 500,
-        bottom: p.top + 400,
-    })
+    drag_rect(test_rect(ctx.primary().bounds, 100))
+}
+
+fn test_rect(primary: Rect, offset: i32) -> Rect {
+    let (left, top) = (primary.left + offset, primary.top + offset);
+    rect_of([left, top, left + 400, top + 300])
+}
+
+fn drag_rect(r: Rect) -> Result<Rect, String> {
+    drag(&line((r.left, r.top), (r.right - 1, r.bottom - 1)))?;
+    Ok(r)
 }
 
 /// With Quick markup on and `bounds` selected: the Pen, and a line across the middle.
@@ -2374,29 +2363,7 @@ fn draw_and_save_in_editor(ctx: &Ctx, h: isize) -> Result<(), String> {
     let more = row_button(&row, ControlId::More)?;
     let (x, y) = centre_of(more);
     click(x, y)?;
-    let local = Rect {
-        left: 0,
-        top: 0,
-        right: client.width() as i32,
-        bottom: client.height() as i32,
-    };
-    let menu = snip_render::flyout(
-        snip_render::FlyoutKind::More {
-            save: true,
-            pin: true,
-        },
-        more.translate(-client.left, -client.top),
-        local,
-        scale,
-        &snip_draw::default_style(),
-    );
-    let save = menu
-        .controls
-        .iter()
-        .find(|c| c.id == ControlId::MoreSave)
-        .ok_or("no Save in More")?
-        .rect
-        .translate(client.left, client.top);
+    let save = editor::more_save_rect(client, scale, more).map_err(|_| "no Save in More")?;
     let (x, y) = centre_of(save);
     click(x, y)
 }

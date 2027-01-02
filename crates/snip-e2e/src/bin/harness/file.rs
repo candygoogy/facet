@@ -6,16 +6,16 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use snip_e2e::{is_screenshot_name, median_p95};
+use snip_e2e::is_screenshot_name;
 use snip_geometry::{Bitmap, Rect};
-use snip_render::{ControlId, FlyoutKind, TextTools};
+use snip_render::{ControlId, TextTools};
 
 use super::{
     CLIPBOARD_LIMIT, Ctx, OVERLAY, canvas_middle, centre_of, check_rect, clean_screenshots, click,
-    click_card, click_shift, clipboard_picture, close_editor, decode_png, drag, drop_saved_files,
-    editor_picture, has_line, hover_card, line, no_file_appears, overlay_toolbar, right_click,
-    row_button, select_rectangle, sys, text, toolbar_button, toolbar_rect,
-    trigger_and_wait_for_overlay, wait, wait_for_editor, wait_idle,
+    click_card, click_shift, clipboard_picture, close_editor, decode_png, drag, editor_picture,
+    has_line, hover_card, line, no_file_appears, overlay_toolbar, right_click, row_button,
+    select_rectangle, sys, text, toolbar_button, trigger_and_wait_for_overlay, wait,
+    wait_for_editor, wait_idle,
 };
 
 /// Logged by Core once a copy lands on the clipboard.
@@ -37,99 +37,48 @@ pub(super) const EXTRACTOR_SCAN_DONE: &[&str] = &["overlay: text extractor's sca
 /// `DROPEFFECT_COPY` expected in "Preferred DropEffect" beside `CF_HDROP`.
 const DROPEFFECT_COPY: u32 = 1;
 
-/// Number of timed warm `Ctrl+Shift+C` presses.
-const TIMING_RUNS: usize = 20;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Case {
-    OverlayMarkupAndBlackBox,
-    ShiftClickCopy,
-    CtrlCAndEnterAfterFile,
-    EditorCropMenuAndLaterEdit,
-    NewerCopyWins,
-    OtherModes,
-    Timing,
-}
-
 struct FileRig<'a> {
     ctx: &'a Ctx,
     pid: u32,
 }
 
-pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<(), String>)) {
+pub(super) fn run(g: &mut super::suite::Group<'_>) {
+    let (ctx, pid) = (g.ctx, g.pid);
     let rig = FileRig { ctx, pid };
-    let setup = (|| {
-        let pattern = ctx.start_pattern(&[])?;
+    g.start_plain(|| {
         rig.warm_up()?;
         wait_idle(pid);
-        Ok::<_, String>(pattern)
-    })();
-    let mut pattern = match setup {
-        Ok(p) => Some(p),
-        Err(why) => {
-            drop_saved_files(ctx);
-            return report("file, setup".to_owned(), Err(why));
-        }
-    };
-
-    // Keep the first copied PNG file path and bytes so `CtrlCAndEnterAfterFile` can verify
-    // it stays unchanged byte-for-byte after normal picture copies.
-    let mut earlier_file: Option<(PathBuf, Vec<u8>)> = None;
-
-    for (case, name) in [
-        (
-            Case::OverlayMarkupAndBlackBox,
-            "Ctrl+Shift+C: one PNG file, no picture, pen stroke and black box",
-        ),
-        (
-            Case::ShiftClickCopy,
-            "Shift+click on Copy produces a PNG file",
-        ),
-        (
-            Case::CtrlCAndEnterAfterFile,
-            "Ctrl+C and Enter right after put a picture and leave earlier file unchanged",
-        ),
-        (
-            Case::EditorCropMenuAndLaterEdit,
-            "editor crop with Ctrl+Shift+C and menu row; later edit leaves files unchanged",
-        ),
-        (
-            Case::NewerCopyWins,
-            "newer copy wins over a running 4K file copy",
-        ),
-        (
-            Case::OtherModes,
-            "text, colour picker and recording keep 0.8.0 behaviour on Ctrl+Shift+C",
-        ),
-        (Case::Timing, "timing, 20 presses, key to clipboard"),
-    ] {
-        // OtherModes spawns `pattern --text` for the text subcases, so drop the plain pattern
-        // first and restore it afterwards for Timing.
-        if case == Case::OtherModes {
-            pattern = None;
-        } else if pattern.is_none() {
-            match ctx.start_pattern(&[]) {
-                Ok(p) => pattern = Some(p),
-                Err(why) => {
-                    report(format!("file, {name}"), Err(why));
-                    break;
-                }
-            }
-        }
-        let result = rig.run_case(case, &mut earlier_file);
-        if result.is_err() {
-            close_all_snip_windows(pid);
-            drop_saved_files(ctx);
-        }
-        report(format!("file, {name}"), result);
-        if ctx.halt.is_set() {
-            break;
-        }
-    }
-    drop(pattern);
+        Ok(())
+    });
+    // Ordinary picture copies must leave the previous PNG at the same path, byte for byte.
+    let mut earlier_file = None;
+    g.plain(
+        "Ctrl+Shift+C: one PNG file, no picture, pen stroke and black box",
+        || rig.case_overlay_markup_and_black_box(&mut earlier_file),
+    );
+    g.plain("Shift+click on Copy produces a PNG file", || {
+        rig.case_shift_click_copy(&mut earlier_file)
+    });
+    g.plain(
+        "Ctrl+C and Enter right after put a picture and leave earlier file unchanged",
+        || rig.case_ctrl_c_and_enter_after_file(&earlier_file),
+    );
+    g.plain(
+        "editor crop with Ctrl+Shift+C and menu row; later edit leaves files unchanged",
+        || rig.case_editor_crop_menu_and_later_edit(),
+    );
+    g.plain("newer copy wins over a running 4K file copy", || {
+        rig.case_newer_copy_wins()
+    });
+    // The text cases start their own pattern. Timing needs the plain one back.
+    g.own_pattern(
+        "text, colour picker and recording keep 0.8.0 behaviour on Ctrl+Shift+C",
+        || rig.case_other_modes(),
+    );
+    g.plain("timing, 20 presses, key to clipboard", || rig.case_timing());
 }
 
-pub(super) fn close_all_snip_windows(pid: u32) {
+pub(super) fn cleanup(ctx: &Ctx, pid: u32) {
     for _ in 0..2 {
         if !sys::any_visible(pid, OVERLAY) {
             break;
@@ -140,6 +89,7 @@ pub(super) fn close_all_snip_windows(pid: u32) {
     for class in [OVERLAY, "snip editor"] {
         super::close_visible(sys::visible_windows(pid, class));
     }
+    super::drop_saved_files(ctx);
 }
 
 /// Another program can win the clipboard during a run. Open only a file of
@@ -251,28 +201,10 @@ impl FileRig<'_> {
         preview: bool,
         take_record_key: bool,
     ) -> Result<(), String> {
-        let mut text = format!(
-            "{}\
-             [shortcuts]\ntake_print_screen = false\nprint_screen_full_screen = false\n\
-             take_window_key = false\ntake_record_key = {take_record_key}\n\
-             take_text_key = true\ntake_picker_key = true\n\
-             [screenshots]\nmode = \"{mode}\"\nquick_markup = {quick_markup}\n\
-             pointer = false\nauto_save = false\nauto_copy_edits = false\n\
-             folder = '{}'\npreview = {preview}\npreview_seconds = 3\n\
-             copied_toast = false\nsound = false\nstart_tool = \"select\"\n\
-             rectangle_zones = \"off\"\nzones_hint_shown = 3\nmagnifier_hint_shown = 3\n\
-             [text]\nenabled = true\nextractor_auto_copy = false\n",
-            snip_e2e::TEST_GENERAL_SETTINGS,
-            self.ctx.shots.display()
-        );
-        if take_record_key {
-            // With --unfocused the full-screen pattern counts as a game, and Win+Shift+R would
-            // record it at once instead of opening the overlay.
-            text.push_str("[recording]\ngame_mode = false\n");
+        super::suite::Tools::File {
+            record: take_record_key,
         }
-        self.ctx.apply_settings(text)?;
-        wait_idle(self.pid);
-        Ok(())
+        .apply(self.ctx, self.pid, mode, quick_markup, preview, 3)
     }
 
     fn copy_png(
@@ -302,22 +234,6 @@ impl FileRig<'_> {
         Ok(bounds)
     }
 
-    fn run_case(
-        &self,
-        case: Case,
-        earlier_file: &mut Option<(PathBuf, Vec<u8>)>,
-    ) -> Result<(), String> {
-        match case {
-            Case::OverlayMarkupAndBlackBox => self.case_overlay_markup_and_black_box(earlier_file),
-            Case::ShiftClickCopy => self.case_shift_click_copy(earlier_file),
-            Case::CtrlCAndEnterAfterFile => self.case_ctrl_c_and_enter_after_file(earlier_file),
-            Case::EditorCropMenuAndLaterEdit => self.case_editor_crop_menu_and_later_edit(),
-            Case::NewerCopyWins => self.case_newer_copy_wins(),
-            Case::OtherModes => self.case_other_modes(),
-            Case::Timing => self.case_timing(),
-        }
-    }
-
     fn case_overlay_markup_and_black_box(
         &self,
         earlier_file: &mut Option<(PathBuf, Vec<u8>)>,
@@ -339,24 +255,7 @@ impl FileRig<'_> {
         // 2. Choose Blur -> flyout -> Black box, close flyout, drag black box over
         //    [60..260, 130..240] inside `bounds`.
         sys::press_ctrl(u16::from(b'U'));
-        let (bx, by) = toolbar_button(&m, bounds, ControlId::Blur)
-            .ok_or("no Blur button on overlay toolbar")?;
-        click(bx, by)?;
-        let anchor = toolbar_rect(&m, bounds, ControlId::Blur).ok_or("no Blur button rect")?;
-        let fly = snip_render::flyout(
-            FlyoutKind::Blur,
-            anchor,
-            m.bounds,
-            m.scale_percent,
-            &snip_draw::default_style(),
-        );
-        let black_btn = fly
-            .controls
-            .iter()
-            .find(|c| c.id == ControlId::BlurLookBlackBox)
-            .ok_or("no Black box button in Blur flyout")?
-            .rect;
-        click(centre_of(black_btn).0, centre_of(black_btn).1)?;
+        super::choose_blur_look(&m, bounds, ControlId::BlurLookBlackBox)?;
         // Click inside the selection away from handles to close the flyout without drawing.
         click(bounds.left + 350, bounds.top + 250)?;
         let box_rect = Rect {
@@ -466,17 +365,7 @@ impl FileRig<'_> {
         for (i, use_enter) in [(1, false), (2, true)] {
             wait_idle(self.pid);
             trigger_and_wait_for_overlay(self.ctx, self.pid, true)?;
-            let offset = i * 80;
-            let bounds = Rect {
-                left: p.left + 100 + offset,
-                top: p.top + 100 + offset,
-                right: p.left + 500 + offset,
-                bottom: p.top + 400 + offset,
-            };
-            drag(&line(
-                (bounds.left, bounds.top),
-                (bounds.right - 1, bounds.bottom - 1),
-            ))?;
+            let bounds = super::drag_rect(super::test_rect(p, 100 + i * 80))?;
             let seq0 = sys::clipboard_sequence();
             let before = self.ctx.log.mark();
             if use_enter {
@@ -540,36 +429,13 @@ impl FileRig<'_> {
             }
             let (mx, my) = canvas_middle(client, scale);
             right_click(mx, my)?;
-            let local = Rect {
-                left: 0,
-                top: 0,
-                right: client.width() as i32,
-                bottom: client.height() as i32,
-            };
-            let anchor = Rect {
-                left: mx - client.left,
-                top: my - client.top,
-                right: mx - client.left + 1,
-                bottom: my - client.top + 1,
-            };
-            let menu = snip_render::flyout(
-                FlyoutKind::Context {
-                    delete: false,
-                    undo: true,
-                    redo: false,
-                },
-                anchor,
-                local,
+            let menu_row = super::editor::context_copy_rect(
+                client,
                 scale,
-                &snip_draw::default_style(),
-            );
-            let menu_row = menu
-                .controls
-                .iter()
-                .find(|c| c.id == ControlId::MenuCopyPngFile)
-                .ok_or("no Copy as PNG file row in editor context menu")?
-                .rect
-                .translate(client.left, client.top);
+                (mx, my),
+                ControlId::MenuCopyPngFile,
+            )
+            .map_err(|_| "no Copy as PNG file row in editor context menu")?;
             sys::empty_clipboard();
             let seq1 = sys::clipboard_sequence();
             click(centre_of(menu_row).0, centre_of(menu_row).1)?;
@@ -860,41 +726,19 @@ impl FileRig<'_> {
     fn case_timing(&self) -> Result<(), String> {
         let bounds = self.warm_up()?;
 
-        let mut times = Vec::with_capacity(TIMING_RUNS);
-        for i in 1..=TIMING_RUNS {
-            wait_idle(self.pid);
-            let _ = select_rectangle(self.ctx, self.pid)?;
-            sys::empty_clipboard();
-            let seq0 = sys::clipboard_sequence();
-            let before = self.ctx.log.mark();
-            let t0 = sys::press_ctrl_shift_timed(&self.ctx.clock, u16::from(b'C'))
-                .ok_or_else(|| format!("timing press {i} was refused"))?;
-            let end = Instant::now() + CLIPBOARD_LIMIT;
-            let mut ready = None;
-            while Instant::now() < end {
-                if sys::clipboard_sequence() != seq0 && sys::clipboard_has_files() {
-                    ready = Some(self.ctx.clock.now());
-                    break;
-                }
-                std::thread::yield_now();
-            }
-            let t1 = ready.ok_or_else(|| format!("timing press {i}: CF_HDROP did not appear"))?;
-            wait_overlay_closed(self.pid)?;
-            self.ctx
-                .log
-                .wait_for_more(ON_CLIPBOARD, &before, wait::LIMIT)?;
-            times.push(self.ctx.clock.ms(t0, t1));
-        }
+        let times = super::suite::time_clipboard(
+            self.ctx,
+            self.pid,
+            || select_rectangle(self.ctx, self.pid),
+            || sys::press_ctrl_shift_timed(&self.ctx.clock, u16::from(b'C')),
+            sys::clipboard_has_files,
+            "CF_HDROP did not appear",
+            || wait_overlay_closed(self.pid),
+        )?;
 
         let (_, _, last_bmp) = clipboard_png_file(self.ctx, CLIPBOARD_LIMIT)?;
         check_rect(self.ctx, &last_bmp, bounds)?;
-        let (med, p95) = median_p95(&times).ok_or("no timing samples")?;
-        let note = sys::provisional_note();
-        println!(
-            "     file Ctrl+Shift+C key_to_clipboard_ms median={med:.2} p95={p95:.2} n={}{note}",
-            times.len()
-        );
-        Ok(())
+        super::suite::print_times("file Ctrl+Shift+C", &times)
     }
 }
 

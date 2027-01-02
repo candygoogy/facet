@@ -14,11 +14,11 @@ use snip_geometry::{Bitmap, Rect, Size};
 use super::editor::{
     check_bitmaps_equal, confirm_save_as_dialog, open_picture_in_editor, tall_pixel,
 };
-use super::file::{close_all_snip_windows, wait_overlay_closed};
+use super::file::wait_overlay_closed;
 use super::{
     CLIPBOARD_LIMIT, Ctx, centre_of, check_rect, clean_screenshots, click_card, clipboard_picture,
-    close_editor, decode_png, drag, drop_saved_files, has_line, hover_card, line, reach_editor,
-    rect_of, select_rectangle, sys, trigger_and_wait_for_overlay, wait, wait_for_editor, wait_idle,
+    close_editor, decode_png, drag, has_line, hover_card, line, reach_editor, rect_of,
+    select_rectangle, sys, trigger_and_wait_for_overlay, wait, wait_for_editor,
 };
 
 const PIN_CLASS: &str = "snip.pin";
@@ -87,67 +87,30 @@ pub(super) fn check_pin_memory_return(with_10_mb: f64, after_close_mb: f64) -> R
     Ok(returned)
 }
 
-type Case = fn(&Ctx, u32) -> Result<(), String>;
-
-pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<(), String>)) {
-    let pattern = match ctx.start_pattern(&[]) {
-        Ok(p) => p,
-        Err(why) => {
-            drop_saved_files(ctx);
-            return report("pin, setup".to_owned(), Err(why));
-        }
-    };
-
-    let cases: [(&str, Case); 4] = [
-        (
-            "marked pin: right shown pixels, copy, save and drag-ready",
-            case_marked_pin_actions,
-        ),
-        (
-            "cropped pin from editor: right shown and copied pixels",
-            case_cropped_pin,
-        ),
-        (
-            "tall pin (>16384 px): right scaled bands, exact copy/save and drag-ready",
-            case_tall_pin,
-        ),
-        (
-            "ten pins opened and closed return memory, closing last rearms trim",
-            case_ten_pins_memory,
-        ),
-    ];
-    for (name, case) in cases {
-        let result = case(ctx, pid);
-        if result.is_err() && !ctx.halt.is_set() {
-            close_all_pins(pid);
-            close_all_snip_windows(pid);
-            drop_saved_files(ctx);
-        }
-        report(format!("pin, {name}"), result);
-        if ctx.halt.is_set() {
-            break;
-        }
-    }
-    drop(pattern);
+pub(super) fn run(g: &mut super::suite::Group<'_>) {
+    let (ctx, pid) = (g.ctx, g.pid);
+    g.on_error = cleanup;
+    g.start_plain(|| Ok(()));
+    g.plain(
+        "marked pin: right shown pixels, copy, save and drag-ready",
+        || case_marked_pin_actions(ctx, pid),
+    );
+    g.plain(
+        "cropped pin from editor: right shown and copied pixels",
+        || case_cropped_pin(ctx, pid),
+    );
+    g.plain(
+        "tall pin (>16384 px): right scaled bands, exact copy/save and drag-ready",
+        || case_tall_pin(ctx, pid),
+    );
+    g.plain(
+        "ten pins opened and closed return memory, closing last rearms trim",
+        || case_ten_pins_memory(ctx, pid),
+    );
 }
 
 fn pin_settings(ctx: &Ctx, pid: u32, quick_markup: bool, preview: bool) -> Result<(), String> {
-    ctx.apply_settings(format!(
-        "{}\
-         [shortcuts]\ntake_print_screen = false\nprint_screen_full_screen = false\n\
-         take_window_key = false\ntake_record_key = false\n\
-         [screenshots]\nmode = \"rectangle\"\nquick_markup = {quick_markup}\n\
-         pointer = false\nauto_save = false\nauto_copy_edits = false\n\
-         folder = '{}'\npreview = {preview}\npreview_seconds = 3\n\
-         copied_toast = false\nsound = false\nstart_tool = \"select\"\n\
-         pins = true\npin_hint_shown = 3\nrectangle_zones = \"off\"\n\
-         zones_hint_shown = 3\nmagnifier_hint_shown = 3\n\
-         [text]\nenabled = true\n",
-        snip_e2e::TEST_GENERAL_SETTINGS,
-        ctx.shots.display()
-    ))?;
-    wait_idle(pid);
-    Ok(())
+    super::suite::Tools::Pin.apply(ctx, pid, "rectangle", quick_markup, preview, 3)
 }
 
 fn visible_pins(pid: u32) -> Vec<isize> {
@@ -169,9 +132,13 @@ fn close_pin(ctx: &Ctx, pin_h: isize) -> Result<(), String> {
     wait::until(wait::LIMIT, "pin window hidden", || !sys::is_visible(pin_h))
 }
 
-fn close_all_pins(pid: u32) {
+fn cleanup(ctx: &Ctx, pid: u32) {
+    if ctx.halt.is_set() {
+        return;
+    }
     super::close_visible(visible_pins(pid));
     let _ = sys::wait_for(Duration::from_secs(3), || visible_pins(pid).is_empty());
+    super::file::cleanup(ctx, pid);
 }
 
 fn park_away_from(ctx: &Ctx, avoid: Rect) -> Result<(), String> {
@@ -473,18 +440,8 @@ fn case_marked_pin_actions(ctx: &Ctx, pid: u32) -> Result<(), String> {
     clean_screenshots(&ctx.shots);
     let m = ctx.primary().clone();
     let p = m.bounds;
-    let bounds = Rect {
-        left: p.left + 120,
-        top: p.top + 120,
-        right: p.left + 520,
-        bottom: p.top + 420,
-    };
-
     trigger_and_wait_for_overlay(ctx, pid, true)?;
-    drag(&line(
-        (bounds.left, bounds.top),
-        (bounds.right - 1, bounds.bottom - 1),
-    ))?;
+    let bounds = super::drag_rect(super::test_rect(p, 120))?;
     super::draw_overlay_line(ctx, bounds, "no Pen button on overlay toolbar")?;
 
     let before_pin = ctx.log.mark();

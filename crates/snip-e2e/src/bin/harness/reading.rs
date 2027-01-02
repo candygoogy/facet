@@ -13,13 +13,11 @@ use std::time::{Duration, Instant};
 use snip_e2e::median_p95;
 use snip_geometry::Rect;
 
-use super::file::{
-    EXTRACTOR_SCAN_DONE, ON_CLIPBOARD, close_all_snip_windows, squeeze, wait_overlay_closed,
-};
+use super::file::{EXTRACTOR_SCAN_DONE, ON_CLIPBOARD, squeeze, wait_overlay_closed};
 use super::{
     CARD_AT_REST, CLIPBOARD_LIMIT, Ctx, FRAME, OVERLAY, centre_of, check_rect, clipboard_picture,
-    drag, drop_saved_files, line, rect_of, select_rectangle, sys, text,
-    trigger_and_wait_for_overlay, wait, wait_idle,
+    drag, line, rect_of, select_rectangle, sys, text, trigger_and_wait_for_overlay, wait,
+    wait_idle,
 };
 
 const PREVIEW_CLASS: &str = "snip.preview";
@@ -49,54 +47,20 @@ pub(super) fn check_dismiss_duration(elapsed_ms: f64, stay_ms: f64) -> Result<()
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Case {
-    TextExtractorThenScreenshot,
-    ColorPickerThenScreenshot,
-    PreviewCardDismissAndHover,
-}
-
-pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<(), String>)) {
-    let mut pattern = None;
-
-    for (case, name) in [
-        (
-            Case::TextExtractorThenScreenshot,
-            "text extractor then screenshot: prior mode kept, settings change honoured",
-        ),
-        (
-            Case::ColorPickerThenScreenshot,
-            "colour picker then screenshot: exact HEX and updated mode kept",
-        ),
-        (
-            Case::PreviewCardDismissAndHover,
-            "preview card dismisses on time, stays on hover/re-hover and resets on replacement",
-        ),
-    ] {
-        if case != Case::TextExtractorThenScreenshot && pattern.is_none() {
-            match ctx.start_pattern(&[]) {
-                Ok(p) => pattern = Some(p),
-                Err(why) => {
-                    report(format!("reading, {name}"), Err(why));
-                    break;
-                }
-            }
-        }
-        let result = match case {
-            Case::TextExtractorThenScreenshot => case_text_extractor_then_screenshot(ctx, pid),
-            Case::ColorPickerThenScreenshot => case_color_picker_then_screenshot(ctx, pid),
-            Case::PreviewCardDismissAndHover => case_preview_card_dismiss_and_hover(ctx, pid),
-        };
-        if result.is_err() {
-            close_all_snip_windows(pid);
-            drop_saved_files(ctx);
-        }
-        report(format!("reading, {name}"), result);
-        if ctx.halt.is_set() {
-            break;
-        }
-    }
-    drop(pattern);
+pub(super) fn run(g: &mut super::suite::Group<'_>) {
+    let (ctx, pid) = (g.ctx, g.pid);
+    g.own_pattern(
+        "text extractor then screenshot: prior mode kept, settings change honoured",
+        || case_text_extractor_then_screenshot(ctx, pid),
+    );
+    g.plain(
+        "colour picker then screenshot: exact HEX and updated mode kept",
+        || case_color_picker_then_screenshot(ctx, pid),
+    );
+    g.plain(
+        "preview card dismisses on time, stays on hover/re-hover and resets on replacement",
+        || case_preview_card_dismiss_and_hover(ctx, pid),
+    );
 }
 
 #[expect(
@@ -113,24 +77,11 @@ fn reading_settings(
     print_screen_full: bool,
     picker_copy_on_click: bool,
 ) -> Result<(), String> {
-    ctx.apply_settings(format!(
-        "{}\
-         [shortcuts]\ntake_print_screen = {print_screen_full}\n\
-         print_screen_full_screen = {print_screen_full}\n\
-         take_window_key = false\ntake_record_key = false\n\
-         take_text_key = true\ntake_picker_key = true\n\
-         [screenshots]\nmode = \"{mode}\"\nquick_markup = {quick_markup}\n\
-         pointer = false\nauto_save = false\nauto_copy_edits = false\n\
-         picker_copy_on_click = {picker_copy_on_click}\n\
-         folder = '{}'\npreview = {preview}\npreview_seconds = {preview_seconds}\n\
-         copied_toast = false\nsound = false\nstart_tool = \"select\"\n\
-         rectangle_zones = \"off\"\nzones_hint_shown = 3\nmagnifier_hint_shown = 3\n\
-         [text]\nenabled = true\nextractor_auto_copy = false\n",
-        snip_e2e::TEST_GENERAL_SETTINGS,
-        ctx.shots.display()
-    ))?;
-    wait_idle(pid);
-    Ok(())
+    super::suite::Tools::Reading {
+        full: print_screen_full,
+        copy: picker_copy_on_click,
+    }
+    .apply(ctx, pid, mode, quick_markup, preview, preview_seconds)
 }
 
 /// Runs standalone Text extractor (`Win+Shift+T`) over `patch`, optionally copying all text,
@@ -211,15 +162,10 @@ fn case_text_extractor_then_screenshot(ctx: &Ctx, pid: u32) -> Result<(), String
     reading_settings(ctx, pid, "rectangle", false, false, 1, false, true)?;
     run_text_extractor(ctx, pid, patch.patch, false)?;
     wait_idle(pid);
-    let sel = Rect {
-        left: p.left + 100,
-        top: p.top + 100,
-        right: p.left + 500,
-        bottom: p.top + 400,
-    };
+    let sel = super::test_rect(p, 100);
     trigger_and_wait_for_overlay(ctx, pid, true)?;
     let before_rect = ctx.log.mark();
-    drag(&line((sel.left, sel.top), (sel.right - 1, sel.bottom - 1)))?;
+    super::drag_rect(sel)?;
     // With Quick markup OFF and Rectangle mode, releasing the drag closes the overlay at once.
     wait_overlay_closed(pid).map_err(|_| {
         "after settings change + Text extractor, drag did not copy at once (old FullScreen/QuickMarkup restored?)"

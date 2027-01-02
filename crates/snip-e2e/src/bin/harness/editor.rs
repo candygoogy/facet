@@ -19,13 +19,12 @@ use snip_e2e::sys::Qpc;
 use snip_geometry::{Bitmap, Point, Rect, Size, dip_to_px};
 use snip_render::{ColorFormat, ControlId, FlyoutKind, TextTools};
 
-use super::file::{check_no_clipboard_files, clipboard_png_file, close_all_snip_windows, squeeze};
+use super::file::{check_no_clipboard_files, clipboard_png_file, squeeze};
 use super::{
     CLIPBOARD_LIMIT, Ctx, EDITOR_SAVED, centre_of, check_rect, clean_screenshots, click,
     click_card, click_uncaptured, clipboard_picture, close_editor, decode_png, drag,
-    drop_saved_files, editor_picture, has_line, hover_card, line, reach_editor, rect_of,
-    right_click, row_button, select_rectangle, sys, text, trigger_and_wait_for_overlay, wait,
-    wait_for_editor, wait_idle,
+    editor_picture, has_line, hover_card, line, reach_editor, rect_of, right_click, row_button,
+    select_rectangle, sys, text, trigger_and_wait_for_overlay, wait, wait_for_editor,
 };
 
 /// Tall picture size for active-save copy overlap (`> 16384` px tall, fits at `zoom = 1.0`
@@ -352,82 +351,66 @@ impl CopyKind {
     }
 }
 
-type Case = fn(&Ctx, u32) -> Result<(), String>;
+fn editor_menu_rect(
+    client: Rect,
+    scale: u32,
+    anchor: Rect,
+    kind: FlyoutKind,
+    id: ControlId,
+) -> Result<Rect, String> {
+    let menu = snip_render::flyout(
+        kind,
+        anchor.translate(-client.left, -client.top),
+        client.translate(-client.left, -client.top),
+        scale,
+        &snip_draw::default_style(),
+    );
+    Ok(super::control_rect(&menu.controls, id)?.translate(client.left, client.top))
+}
 
-pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<(), String>)) {
-    let mut pattern = match ctx.start_pattern(&[]) {
-        Ok(p) => Some(p),
-        Err(why) => {
-            drop_saved_files(ctx);
-            return report("editor, setup".to_owned(), Err(why));
-        }
+pub(super) fn more_save_rect(client: Rect, scale: u32, more: Rect) -> Result<Rect, String> {
+    let kind = FlyoutKind::More {
+        save: true,
+        pin: true,
     };
+    editor_menu_rect(client, scale, more, kind, ControlId::MoreSave)
+}
 
-    let cases: [(&str, Case, bool); 4] = [
-        (
-            "tall save: Copy, Copy as PNG file and menu Copy while saving (guards 536e2011, 3bf1abc6)",
-            case_tall_copy_during_save,
-            true,
-        ),
-        (
-            "words, colour and caption copied while clipboard held; failed cut intact (guards 88664ab8, 76d933e6)",
-            case_held_clipboard_text_colour_caption,
-            false,
-        ),
-        (
-            "undo, redo and closing right after (guards 536e2011, eddb024c)",
-            case_undo_redo_close,
-            true,
-        ),
-        (
-            "reserved Windows device stems refused on open (guards 175bcd94)",
-            case_reserved_device_open,
-            true,
-        ),
-    ];
-    for (name, case, needs_pattern) in cases {
-        if !needs_pattern {
-            pattern = None;
-        } else if pattern.is_none() {
-            match ctx.start_pattern(&[]) {
-                Ok(p) => pattern = Some(p),
-                Err(why) => {
-                    report(format!("editor, {name}"), Err(why));
-                    break;
-                }
-            }
-        }
-        let result = case(ctx, pid);
-        if result.is_err() {
-            close_all_snip_windows(pid);
-            drop_saved_files(ctx);
-        }
-        report(format!("editor, {name}"), result);
-        if ctx.halt.is_set() {
-            break;
-        }
-    }
-    drop(pattern);
+pub(super) fn context_copy_rect(
+    client: Rect,
+    scale: u32,
+    (x, y): (i32, i32),
+    id: ControlId,
+) -> Result<Rect, String> {
+    let anchor = super::rect_of([x, y, x + 1, y + 1]);
+    let kind = FlyoutKind::Context {
+        delete: false,
+        undo: true,
+        redo: false,
+    };
+    editor_menu_rect(client, scale, anchor, kind, id)
+}
+
+pub(super) fn run(g: &mut super::suite::Group<'_>) {
+    let (ctx, pid) = (g.ctx, g.pid);
+    g.start_plain(|| Ok(()));
+    g.plain(
+        "tall save: Copy, Copy as PNG file and menu Copy while saving (guards 536e2011, 3bf1abc6)",
+        || case_tall_copy_during_save(ctx, pid),
+    );
+    g.own_pattern("words, colour and caption copied while clipboard held; failed cut intact (guards 88664ab8, 76d933e6)", || case_held_clipboard_text_colour_caption(ctx, pid));
+    g.plain(
+        "undo, redo and closing right after (guards 536e2011, eddb024c)",
+        || case_undo_redo_close(ctx, pid),
+    );
+    g.plain(
+        "reserved Windows device stems refused on open (guards 175bcd94)",
+        || case_reserved_device_open(ctx, pid),
+    );
 }
 
 fn editor_settings(ctx: &Ctx, pid: u32, preview: bool) -> Result<(), String> {
-    ctx.apply_settings(format!(
-        "{}\
-         [shortcuts]\ntake_print_screen = false\nprint_screen_full_screen = false\n\
-         take_window_key = false\ntake_record_key = false\n\
-         take_text_key = true\ntake_picker_key = true\n\
-         [screenshots]\nmode = \"rectangle\"\nquick_markup = false\n\
-         pointer = false\nauto_save = false\nauto_copy_edits = false\n\
-         picker_copy_on_click = false\n\
-         folder = '{}'\npreview = {preview}\npreview_seconds = 3\n\
-         copied_toast = false\nsound = false\nstart_tool = \"select\"\n\
-         pins = true\nrectangle_zones = \"off\"\nzones_hint_shown = 3\nmagnifier_hint_shown = 3\n\
-         [text]\nenabled = true\nextractor_auto_copy = false\n",
-        snip_e2e::TEST_GENERAL_SETTINGS,
-        ctx.shots.display()
-    ))?;
-    wait_idle(pid);
-    Ok(())
+    super::suite::Tools::Editor.apply(ctx, pid, "rectangle", false, preview, 3)
 }
 
 pub(super) fn focus_editor(
@@ -482,26 +465,8 @@ fn case_tall_copy_during_save(ctx: &Ctx, pid: u32) -> Result<(), String> {
         let pen_btn = centre_of(row_button(&row, ControlId::Pen)?);
         let more_rect = row_button(&row, ControlId::More)?;
         let more_btn = centre_of(more_rect);
-        let local = Rect {
-            left: 0,
-            top: 0,
-            right: client.width() as i32,
-            bottom: client.height() as i32,
-        };
-        let more_menu = snip_render::flyout(
-            FlyoutKind::More {
-                save: true,
-                pin: true,
-            },
-            more_rect.translate(-client.left, -client.top),
-            local,
-            scale,
-            &snip_draw::default_style(),
-        );
         let more_save_btn = centre_of(
-            super::control_rect(&more_menu.controls, ControlId::MoreSave)
-                .map_err(|_| "no Save in More menu")?
-                .translate(client.left, client.top),
+            more_save_rect(client, scale, more_rect).map_err(|_| "no Save in More menu")?,
         );
         // Right-click high inside the visible canvas so > 1000 px remain below it and MenuCopy
         // stays row 0 (never flipped upward even if Delete is present).
@@ -509,27 +474,9 @@ fn case_tall_copy_during_save(ctx: &Ctx, pid: u32) -> Result<(), String> {
             (top_view.left + top_view.right) / 2,
             top_view.top + 120.min(top_view.height() as i32 / 4),
         );
-        let ctx_anchor = Rect {
-            left: rclick.0 - client.left,
-            top: rclick.1 - client.top,
-            right: rclick.0 - client.left + 1,
-            bottom: rclick.1 - client.top + 1,
-        };
-        let ctx_menu = snip_render::flyout(
-            FlyoutKind::Context {
-                delete: false,
-                undo: true,
-                redo: false,
-            },
-            ctx_anchor,
-            local,
-            scale,
-            &snip_draw::default_style(),
-        );
         let menu_copy_btn = centre_of(
-            super::control_rect(&ctx_menu.controls, ControlId::MenuCopy)
-                .map_err(|_| "no Copy row in editor context menu")?
-                .translate(client.left, client.top),
+            context_copy_rect(client, scale, rclick, ControlId::MenuCopy)
+                .map_err(|_| "no Copy row in editor context menu")?,
         );
 
         // Select Pen once, then draw a new horizontal stroke on each trial so every save gets a

@@ -39,7 +39,8 @@ struct Shot<'a> {
     at: (i32, i32),
 }
 
-pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<(), String>)) {
+pub(super) fn run(g: &mut super::suite::Group<'_>) {
+    let (ctx, pid) = (g.ctx, g.pid);
     let setup = (|| {
         let pattern = ctx.start_pattern(&["--zones"])?;
         let front = super::visible(pattern.pid(), "snip-e2e-pattern-part")
@@ -56,14 +57,10 @@ pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<()
         shot.check_pointer_at(&reference, shot.at)?;
         Ok::<_, String>((pattern, shot, reference))
     })();
-    let (_pattern, shot, reference) = match setup {
-        Ok(s) => s,
-        Err(why) => {
-            drop_saved_files(ctx);
-            return report("pointer in screenshots, whole screen".to_owned(), Err(why));
-        }
+    let Some((_pattern, shot, reference)) = g.setup("whole screen", setup) else {
+        return;
     };
-    report("pointer in screenshots, whole screen".to_owned(), Ok(()));
+    g.report("whole screen", Ok(()));
     for (case, name) in [
         (Case::PrintScreen, "PrtScn"),
         (Case::Rectangle, "zone, Quick markup off"),
@@ -85,7 +82,7 @@ pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<()
             }
             drop_saved_files(ctx);
         }
-        report(format!("pointer in screenshots, {name}"), result);
+        g.report(name, result);
     }
 }
 
