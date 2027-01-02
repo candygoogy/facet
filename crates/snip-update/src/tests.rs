@@ -336,7 +336,7 @@ fn endless_response_has_a_whole_job_deadline() {
 
 fn redirect(url: &str) -> Response {
     Response::Raw(format!(
-        "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\n\r\n"
+        "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     ))
 }
 
