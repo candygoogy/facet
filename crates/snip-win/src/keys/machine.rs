@@ -142,7 +142,7 @@ fn modifier_bit(vk: u16) -> Option<u8> {
 /// Ctrl+U (Blur), Ctrl+W (Select) and Delete. With `selecting` (the overlay's keyboard
 /// selection runs) Ctrl+arrows too, its 10 px steps. Never with Win held (Windows' own
 /// shortcuts), and not Tab with Alt held (Alt+Tab stays Windows').
-fn is_overlay_key(vk: u16, held: u8, selecting: bool, pins: bool) -> bool {
+fn is_overlay_key(vk: u16, held: u8, selecting: bool, text_selecting: bool, pins: bool) -> bool {
     let (win, ctrl, alt) = (held & WIN != 0, held & CTRL != 0, held & ALT != 0);
     if win {
         return false;
@@ -156,6 +156,7 @@ fn is_overlay_key(vk: u16, held: u8, selecting: bool, pins: bool) -> bool {
         VK_DOWN => !ctrl || (selecting && !alt),
         VK_TAB => !alt,
         _ if vk == u16::from(b'T') => pins && ctrl && !alt && held & SHIFT == 0,
+        _ if vk == u16::from(b'A') => text_selecting && ctrl && !alt && held & SHIFT == 0,
         _ if ctrl && !alt => b"CSEZYUW".iter().any(|c| u16::from(*c) == vk),
         _ => false,
     }
@@ -179,7 +180,7 @@ struct Swallowed {
 /// key-down and the matching key-up are swallowed, and so are auto-repeat key-downs in
 /// between, without a second trigger. After a Win binding fired, the next Win key-up gets
 /// [`Decision::PassAfterDummy`]. While routing is on ([`KeyMachine::set_routing`]), a press
-/// of a key the overlay uses is swallowed and forwarded, its repeats too except C/S/T, Enter and Space, and its key-up
+/// of a key the overlay uses is swallowed and forwarded, its repeats too except A/C/S/T, Enter and Space, and its key-up
 /// swallowed. A fresh Alt+PrtScn that no binding takes passes as
 /// [`Decision::PassWindowCopy`]. Events we injected ourselves always pass, and so does
 /// everything else.
@@ -204,6 +205,8 @@ pub struct KeyMachine {
     escape_only: bool,
     /// The overlay's keyboard selection runs: while routing, Ctrl+arrows are its too.
     keyboard_selection: bool,
+    /// Text selection is active in the overlay: while routing, Ctrl+A is its too.
+    text_selection: bool,
     /// Pin to screen is on: while routing, plain Ctrl+T is the overlay's too.
     pins: bool,
     /// Another key, wherever it went, was pressed during this hold of Ctrl
@@ -230,6 +233,7 @@ impl KeyMachine {
             routing: false,
             escape_only: false,
             keyboard_selection: false,
+            text_selection: false,
             pins: false,
             ctrl_used: false,
             passed: Vec::new(),
@@ -286,6 +290,12 @@ impl KeyMachine {
         self.keyboard_selection = on;
     }
 
+    /// Text selection is active (`on`) or not: while active and routing, Ctrl+A belongs
+    /// to the overlay, otherwise it stays the program's.
+    pub fn set_text_selection(&mut self, on: bool) {
+        self.text_selection = on;
+    }
+
     /// Whether plain Ctrl+T belongs to the overlay while routing.
     pub fn set_pins(&mut self, on: bool) {
         self.pins = on;
@@ -295,7 +305,14 @@ impl KeyMachine {
     /// Esc, while only Esc is taken).
     fn for_overlay(&self, vk: u16, ctrl_used: bool) -> Option<OverlayKey> {
         let escape = self.escape_only && vk == VK_ESCAPE && self.held & WIN == 0;
-        ((self.routing && is_overlay_key(vk, self.held, self.keyboard_selection, self.pins))
+        ((self.routing
+            && is_overlay_key(
+                vk,
+                self.held,
+                self.keyboard_selection,
+                self.text_selection,
+                self.pins,
+            ))
             || escape)
             .then_some(OverlayKey {
                 vk,
@@ -373,7 +390,7 @@ impl KeyMachine {
         if let Some(key) = self.swallowing.iter_mut().find(|key| key.vk == ev.vk) {
             key.last_down = self.time;
             // One press of Enter or Space is one action, as in the overlay's own window.
-            if b"CST".iter().any(|&letter| ev.vk == u16::from(letter))
+            if b"ACST".iter().any(|&letter| ev.vk == u16::from(letter))
                 || ev.vk == VK_RETURN
                 || ev.vk == VK_SPACE
             {
@@ -852,12 +869,44 @@ mod tests {
         // Letters without Ctrl, and Ctrl with a letter the overlay does not use.
         let mut m = routed();
         assert_eq!(run(&mut m, &[down(C), up(C)]), [Pass, Pass]);
+        let ctrl_a = [
+            down(VK_LCONTROL),
+            down(b'A' as u16),
+            up(b'A' as u16),
+            up(VK_LCONTROL),
+        ];
+        assert_eq!(run(&mut m, &ctrl_a), [Pass, Pass, Pass, Pass]);
+        // Ctrl+A routes to the overlay only while text selection is active.
+        m.set_text_selection(true);
         assert_eq!(
-            run(
-                &mut m,
-                &[down(VK_LCONTROL), down(b'A' as u16), up(b'A' as u16)]
-            ),
-            [Pass, Pass, Pass]
+            run(&mut m, &ctrl_a),
+            [
+                Pass,
+                SwallowAndForward(key(b'A' as u16, true, false, false)),
+                Swallow,
+                Pass
+            ]
+        );
+        // Ctrl+Shift+A stays the program's.
+        let ctrl_shift_a = [down(VK_LCONTROL), down(VK_LSHIFT), down(b'A' as u16)];
+        assert_eq!(run(&mut m, &ctrl_shift_a), [Pass, Pass, Pass]);
+        let mut m = routed();
+        m.set_text_selection(true);
+        m.set_text_selection(false);
+        assert_eq!(run(&mut m, &ctrl_a), [Pass, Pass, Pass, Pass]);
+        // Bound to a capture, a held Ctrl+A captures once and never selects.
+        let mut m = routed();
+        m.set_text_selection(true);
+        m.bindings
+            .push(("Ctrl+A".parse().unwrap(), Trigger::Screenshot));
+        assert_eq!(
+            run(&mut m, &[ctrl_a[0], ctrl_a[1], ctrl_a[1], ctrl_a[2]]),
+            [
+                Pass,
+                SwallowAndTrigger(Trigger::Screenshot),
+                Swallow,
+                Swallow
+            ]
         );
         // Alt+Tab and anything with Win stay Windows'.
         let mut m = routed();

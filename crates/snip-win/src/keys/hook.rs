@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use snip_settings::Shortcut;
-use windows::Win32::Foundation::{LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -62,6 +62,8 @@ pub(crate) struct HookShared {
     pub(crate) escape_only: AtomicBool,
     /// The overlay's keyboard selection runs ([`KeyRouting::set_keyboard_selection`]).
     pub(crate) keyboard_selection: AtomicBool,
+    /// Text selection is active in the overlay ([`KeyRouting::set_text_selection`]).
+    pub(crate) text_selection: AtomicBool,
     /// Pin to screen is enabled for the overlay.
     pins: AtomicBool,
 }
@@ -98,6 +100,12 @@ impl KeyRouting {
     /// Ctrl+arrows are the overlay's too.
     pub fn set_keyboard_selection(&self, on: bool) {
         self.0.keyboard_selection.store(on, Ordering::Release);
+    }
+
+    /// Text selection is active in the overlay, from the next key event: while routing,
+    /// Ctrl+A is the overlay's too.
+    pub fn set_text_selection(&self, on: bool) {
+        self.0.text_selection.store(on, Ordering::Release);
     }
 
     /// Route plain Ctrl+T while Pin to screen is enabled.
@@ -442,10 +450,15 @@ fn decide(k: &KBDLLHOOKSTRUCT) -> bool {
             .set_keyboard_selection(state.shared.keyboard_selection.load(Ordering::Acquire));
         state
             .machine
+            .set_text_selection(state.shared.text_selection.load(Ordering::Acquire));
+        state
+            .machine
             .set_pins(state.shared.pins.load(Ordering::Acquire));
         let mut window_hwnd: isize = 0;
         let decision = state.machine.on_event_with(ev, || {
-            match window_target(&state.capture_delay, usable_foreground_window) {
+            match window_target(&state.capture_delay, foreground_window)
+                .filter(|&h| can_capture_window(h))
+            {
                 Some(hwnd) => {
                     window_hwnd = hwnd;
                     true
@@ -469,8 +482,7 @@ fn decide(k: &KBDLLHOOKSTRUCT) -> bool {
                     if window_hwnd != 0 {
                         return window_hwnd;
                     }
-                    // SAFETY: plain query, only while this shortcut is also registered.
-                    unsafe { GetForegroundWindow() }.0 as isize
+                    foreground_window().unwrap_or_default()
                 };
                 if window_key::hooked(
                     &mut state.window_keys,
@@ -605,39 +617,40 @@ fn alt_prt_scn_leaves_an_excluded_foreground_window_to_windows() {
     );
 }
 
+fn foreground_window() -> Option<isize> {
+    // SAFETY: plain read-only query.
+    let hwnd = unsafe { GetForegroundWindow() };
+    (!hwnd.is_invalid()).then_some(hwnd.0 as isize)
+}
+
 /// The foreground window when Alt+PrtScn goes down, if Facet can capture it: visible, not
 /// minimised, not the shell's desktop (`Progman` or `WorkerW`), non-empty and intersecting
 /// a monitor. Leave display-affinity windows to Windows and its existing warning.
 /// No enumeration, window titles or DWM frame queries in the keyboard hook.
-fn usable_foreground_window() -> Option<isize> {
-    // SAFETY: plain read-only query.
-    let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd.is_invalid() {
-        return None;
-    }
+fn can_capture_window(hwnd: isize) -> bool {
+    let hwnd = HWND(hwnd as *mut _);
     // SAFETY: plain read-only queries on a window handle.
     if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
-        return None;
+        return false;
     }
     if crate::class_is(hwnd, &["Progman", "WorkerW"]) {
-        return None;
+        return false;
     }
     let mut raw = RECT::default();
     // SAFETY: `raw` is a live local; a vanished window makes the call fail.
-    unsafe { GetWindowRect(hwnd, &mut raw) }.ok()?;
+    if unsafe { GetWindowRect(hwnd, &mut raw) }.is_err() {
+        return false;
+    }
     let mut affinity = 0;
     // SAFETY: a valid out parameter. As in foreground_hides, unknown affinity
     // leaves Windows' own capture protection in effect.
     let _ = unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) };
     if !can_capture_frame(raw, affinity) {
-        return None;
+        return false;
     }
     // The virtual screen includes gaps between monitors. Leave those to Windows too.
     // SAFETY: the call only reads the local RECT.
-    if unsafe { MonitorFromRect(&raw, MONITOR_DEFAULTTONULL) }.is_invalid() {
-        return None;
-    }
-    Some(hwnd.0 as isize)
+    !unsafe { MonitorFromRect(&raw, MONITOR_DEFAULTTONULL) }.is_invalid()
 }
 
 /// Windows' current state of a key.

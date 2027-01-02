@@ -19,8 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    HOOK, HookEvent, HookShared, KeyMachine, Trigger, refresh_window_key, usable_foreground_window,
-    window_target,
+    HOOK, HookEvent, HookShared, KeyMachine, Trigger, can_capture_window, foreground_window,
+    refresh_window_key, window_target,
 };
 use crate::keys::hotkey::modifiers;
 use crate::keys::watchdog::window_elevation;
@@ -257,10 +257,18 @@ pub(super) fn event(trigger: Trigger, hwnd: isize, seen: Instant) -> HookEvent {
     }
 }
 
+fn target_for(
+    trigger: Trigger,
+    foreground: Option<isize>,
+    can_capture: impl FnOnce(isize) -> bool,
+) -> Option<isize> {
+    foreground.filter(|&h| trigger != Trigger::WindowNow || can_capture(h))
+}
+
 pub(super) fn sync(shared: &HookShared, delay: &AtomicBool) {
     static WINDOW_CONFLICT: Once = Once::new();
-    let target = if available(shared) {
-        admin_target(delay, usable_foreground_window, |hwnd| {
+    let admin = if available(shared) {
+        admin_target(delay, foreground_window, |hwnd| {
             window_elevation(HWND(hwnd as *mut _))
         })
     } else {
@@ -269,6 +277,7 @@ pub(super) fn sync(shared: &HookShared, delay: &AtomicBool) {
     HOOK.with_borrow_mut(|state| {
         let Some(state) = state else { return };
         for key in &mut state.window_keys {
+            let target = target_for(key.trigger, admin, can_capture_window);
             let shortcut = key.shortcut;
             let failure = std::cell::Cell::new(None);
             key.sync(
@@ -298,15 +307,21 @@ pub(super) fn dispatch(msg: &MSG) {
     let seen = Instant::now();
     HOOK.with_borrow_mut(|state| {
         let Some(state) = state else { return };
-        if available(&state.shared)
-            && let Some(key) = state
-                .window_keys
-                .iter_mut()
-                .find(|k| k.id as usize == msg.wParam.0)
-            && let Some(hwnd) = key.hotkey(msg, || {
-                window_target(&state.capture_delay, usable_foreground_window)
-            })
-        {
+        if !available(&state.shared) {
+            return;
+        }
+        let Some(key) = state
+            .window_keys
+            .iter_mut()
+            .find(|k| k.id as usize == msg.wParam.0)
+        else {
+            return;
+        };
+        let trigger = key.trigger;
+        if let Some(hwnd) = key.hotkey(msg, || {
+            let foreground = window_target(&state.capture_delay, foreground_window);
+            target_for(trigger, foreground, can_capture_window)
+        }) {
             (state.on_event)(event(key.trigger, hwnd, seen));
             tracing::info!("{}: administrator hotkey delivered", key.shortcut);
         }
@@ -581,5 +596,45 @@ mod tests {
         key.sync(Some(43), register, &once, || panic!());
         drop(key);
         assert_eq!(drops.get(), 3);
+    }
+
+    #[test]
+    fn protected_administrator_window_registers_and_fires_non_window_shortcuts_only() {
+        let delay = AtomicBool::new(false);
+        let admin = admin_target(&delay, || Some(42), |_| Some(true));
+        let mut keys = bindings(&[
+            ("Ctrl+Alt+V".parse().unwrap(), Trigger::PinClipboard),
+            ("Alt+PrtScn".parse().unwrap(), Trigger::WindowNow),
+        ]);
+        let mut registered = Vec::new();
+        for key in &mut keys {
+            key.sync(
+                target_for(key.trigger, admin, |_| false),
+                |id, _, vk| {
+                    registered.push((id, vk));
+                    Some(())
+                },
+                &Once::new(),
+                || panic!(),
+            );
+        }
+        assert_eq!(registered, [(1, u32::from(b'V'))]);
+        let mut msg = message(10);
+        msg.lParam = LPARAM((isize::from(b'V') << 16) | 3);
+        let mut deliver = |hwnd| {
+            keys[0].hotkey(&msg, || {
+                target_for(
+                    Trigger::PinClipboard,
+                    window_target(&delay, || Some(hwnd)),
+                    |_| false,
+                )
+            })
+        };
+        assert_eq!(deliver(42), Some(42));
+        assert_eq!(deliver(43), None);
+        delay.store(true, Ordering::Release);
+        assert_eq!(deliver(42), None);
+        // A window can become protected after registration.
+        assert_eq!(target_for(Trigger::WindowNow, admin, |_| false), None);
     }
 }

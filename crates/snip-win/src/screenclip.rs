@@ -36,9 +36,10 @@ const COMMAND: &str = r"HKCU\Software\Classes\Facet.screenclip\shell\open\comman
 const CAPABILITIES: &str = r"HKCU\Software\Facet\Capabilities";
 const URL_ASSOCIATIONS: &str = r"HKCU\Software\Facet\Capabilities\URLAssociations";
 const REGISTERED_APPS: &str = r"HKCU\Software\RegisteredApplications";
-/// Where Windows keeps the user's choice for the link type: the newer key first.
+const USER_CHOICE_LATEST: &str = r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\ms-screenclip\UserChoiceLatest";
+/// Windows keeps the newer ProgId in a child key, with the hash on its parent.
 const USER_CHOICE: [&str; 2] = [
-    r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\ms-screenclip\UserChoiceLatest",
+    r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\ms-screenclip\UserChoiceLatest\ProgId",
     r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\ms-screenclip\UserChoice",
 ];
 
@@ -152,8 +153,10 @@ pub(crate) fn footprint(fp: &mut crate::Footprint) {
     for key in USER_CHOICE {
         fp.key(key);
         fp.value(key, "ProgId");
-        fp.value(key, "Hash");
     }
+    fp.key(USER_CHOICE_LATEST);
+    fp.value(USER_CHOICE_LATEST, "Hash");
+    fp.value(USER_CHOICE[1], "Hash");
 }
 
 /// Registers snip (at `exe`) as a handler of `ms-screenclip:` links, through `journal`.
@@ -800,5 +803,40 @@ mod tests {
             status_toward(&store, true),
             AlwaysStatus::NeedsUserStep(CHOOSE_SNIP)
         );
+    }
+
+    #[test]
+    fn nested_user_choice_latest_progid_wins_over_legacy_and_is_in_footprint() {
+        const LATEST: &str = r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\ms-screenclip\UserChoiceLatest";
+        const LATEST_PROGID: &str = r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\ms-screenclip\UserChoiceLatest\ProgId";
+        const LEGACY: &str = r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\ms-screenclip\UserChoice";
+        const SNIP: &str = "AppXfeq5vwnakrw6cy02kzhq8ekhhsremh62";
+
+        let file = TempJournal::new("nested-latest");
+        let (mut store, mut journal) = (FakeStore::default(), file.open());
+        enable(&mut journal, &mut store, EXE);
+
+        // Nested UserChoiceLatest\ProgId wins over legacy in both directions.
+        store.write(LEGACY, "ProgId", Some(SNIP));
+        store.write(LATEST_PROGID, "ProgId", Some(PROGID));
+        assert_eq!(status_toward(&store, true), AlwaysStatus::Active);
+
+        store.write(LEGACY, "ProgId", Some(PROGID));
+        store.write(LATEST_PROGID, "ProgId", Some(SNIP));
+        assert_eq!(
+            status_toward(&store, true),
+            AlwaysStatus::NeedsUserStep(CHOOSE_SNIP)
+        );
+        assert_eq!(disable(&mut journal, &mut store), AlwaysStatus::Off);
+        assert_eq!(status_toward(&store, false), AlwaysStatus::Off);
+
+        // Footprint snapshots nested ProgId and parent Hash separately.
+        let mut fp = crate::Footprint::default();
+        footprint(&mut fp);
+        let (keys, values) = (fp.keys(), fp.values());
+        assert!(keys.contains(&LATEST) && keys.contains(&LATEST_PROGID) && keys.contains(&LEGACY));
+        assert!(values.contains(&(LATEST_PROGID, "ProgId")) && values.contains(&(LATEST, "Hash")));
+        assert!(!values.contains(&(LATEST, "ProgId")));
+        assert!(values.contains(&(LEGACY, "ProgId")) && values.contains(&(LEGACY, "Hash")));
     }
 }
