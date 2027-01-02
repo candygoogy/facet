@@ -1,7 +1,7 @@
 //! Keeps files, functions and copied blocks from growing. Library functions and constants
 //! need a use outside their library to be public. Ignored tests need a command in their
 //! reason and may only get fewer, with no slack. Test code may not become a bigger share of
-//! the code.
+//! the code, and the app's own code has one number for all of it.
 //!
 //! A Rust file may have [`FILE_LINES`] lines, a function [`FN_LINES`], and no block of
 //! [`REPEAT_LINES`] lines of code may exist twice. What was already over a limit is listed
@@ -61,18 +61,23 @@ pub enum Kind {
     Ignore,
     /// Lines of test code in every 1,000 lines of code.
     Tests,
+    /// All lines of the app's own code.
+    App,
 }
 
 /// What [`Kind::Tests`] counts, as the list says it after the number.
 const SHARE: &str = "of 1,000 lines of code";
+/// What [`Kind::App`] counts, as the list says it after the number.
+const APP: &str = "lines of app code";
 
 impl Kind {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::File,
         Self::Function,
         Self::Repeat,
         Self::Ignore,
         Self::Tests,
+        Self::App,
     ];
 
     fn word(self) -> &'static str {
@@ -82,6 +87,7 @@ impl Kind {
             Self::Repeat => "repeat",
             Self::Ignore => "ignore",
             Self::Tests => "tests",
+            Self::App => "app",
         }
     }
 
@@ -93,6 +99,8 @@ impl Kind {
             Self::Function | Self::Repeat => 5,
             Self::Tests => 2,
             Self::Ignore => 0,
+            // For the features of one release.
+            Self::App => 3_000,
         }
     }
 }
@@ -165,9 +173,11 @@ impl Sizes {
             ..Self::default()
         };
         let moved = ignored::moved(files, &tokens);
-        let tests = share::per_thousand(files, &tokens);
-        if tests > 0 {
-            sizes.add(Kind::Tests, SHARE.to_owned(), tests, String::new());
+        let (tests, app) = share::count(files, &tokens);
+        for (kind, what, lines) in [(Kind::Tests, SHARE, tests), (Kind::App, APP, app)] {
+            if lines > 0 {
+                sizes.add(kind, what.to_owned(), lines, String::new());
+            }
         }
         for (((path, _), text), tokens) in files.iter().zip(&texts).zip(&tokens) {
             let lines = text.lines().count();
@@ -219,6 +229,11 @@ impl Sizes {
                 Kind::Tests => format!(
                     "{lines} {SHARE} are test code{was}: trim the tests. Only a maintainer may raise the number"
                 ),
+                Kind::App => format!(
+                    "Facet has {lines} {APP}{was} (room for {} more): first look for code that can go. \
+                     If it is all needed, ask the maintainer to raise `app` in {LIST}",
+                    kind.slack()
+                ),
                 Kind::Ignore => format!(
                     "{} has {lines} ignored test(s){was}: {place}", name.1
                 ),
@@ -244,6 +259,7 @@ impl Sizes {
                     _ if kind == Kind::Tests => {
                         format!("test code went from {was} to {lines} {SHARE}")
                     }
+                    _ if kind == Kind::App => format!("{APP} went from {was} to {lines}"),
                     _ if kind == Kind::Ignore => {
                         format!("{name} went from {was} to {lines} ignored tests")
                     }
@@ -284,6 +300,8 @@ impl Sizes {
                 list.items.insert(name.clone(), Item { lines, places });
             } else if listed.is_some() && kind == Kind::Tests {
                 refused.push(format!("test code grew from {was} to {lines} {SHARE}"));
+            } else if listed.is_some() && kind == Kind::App {
+                refused.push(format!("{APP} grew from {was} to {lines}"));
             } else if listed.is_some() && matches!(kind, Kind::File | Kind::Function) {
                 refused.push(format!("{} grew from {was} to {lines} lines", name.1));
             } else if need > *all || was + need > *longest {

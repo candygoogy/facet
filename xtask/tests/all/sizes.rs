@@ -22,6 +22,9 @@ fn list(text: &str) -> Sizes {
     Sizes::parse(text).unwrap()
 }
 
+/// Lets in any amount of test code and the little app code a test needs.
+const NO_LIMIT: &str = "tests 999 of 1,000 lines of code\napp 9 lines of app code";
+
 /// The list's lines without its header.
 fn entries(sizes: &Sizes) -> Vec<String> {
     let text = sizes.to_string();
@@ -225,7 +228,9 @@ fn test_code_may_not_become_a_bigger_share() {
         let mut files = vec![("crates/a/src/lib.rs", app + lib)];
         files.extend(more.iter().map(|(path, text)| (*path, (*text).to_owned())));
         files.sort();
-        entries(&measure(&files))
+        let mut lines = entries(&measure(&files));
+        lines.retain(|line| line.starts_with("tests "));
+        lines
     };
     let ten = "line();\n".repeat(10);
     let (half, none) = (["tests 500 of 1,000 lines of code"], [""; 0]);
@@ -313,6 +318,49 @@ fn test_code_may_not_become_a_bigger_share() {
     );
 }
 
+/// Only the app's own code counts, and once it is over the room, only a person can let it in.
+#[test]
+fn app_code_has_one_number_for_all_of_it() {
+    let app = |lines: usize| {
+        let steps: Vec<_> = (0..lines).map(|n| format!("step({n});\n")).collect();
+        let mut files: Vec<_> = steps
+            .chunks(FILE_LINES / 2)
+            .enumerate()
+            .map(|(n, steps)| (format!("crates/a/src/f{n}.rs"), steps.concat()))
+            .collect();
+        files[0].1 += "// why\n\n#[cfg(test)]\nmod tests {\na();\n}\n";
+        for path in [
+            "crates/a/tests/all.rs",
+            "crates/snip-e2e/src/a.rs",
+            "xtask/src/a.rs",
+        ] {
+            files.push((path.to_owned(), "line();\n".to_owned()));
+        }
+        let files: Vec<_> = files
+            .iter()
+            .map(|(p, text)| (p.as_str(), text.clone()))
+            .collect();
+        measure(&files)
+    };
+    let ten = "app 10 lines of app code";
+    assert!(entries(&app(10)).contains(&ten.to_owned()));
+
+    let limit = list(&format!("tests 999 of 1,000 lines of code\n{ten}"));
+    assert!(limit.problems(&app(3010)).is_empty());
+    let over = limit.problems(&app(3011));
+    assert_eq!(over.len(), 1, "{over:?}");
+    assert!(over[0].starts_with("Facet has 3011 lines of app code, up from 10"));
+    assert!(over[0].contains("ask the maintainer to raise `app` in xtask/sizes.txt"));
+
+    assert_eq!(
+        update(ten, "app 3010 lines of app code"),
+        Ok(vec![ten.to_owned()])
+    );
+    assert_eq!(update(ten, "app 3011 lines of app code"), Err(1));
+    let nine = "app 9 lines of app code";
+    assert_eq!(update(ten, nine), Ok(vec![nine.to_owned()]));
+}
+
 /// A new copied block shows up, with its own place.
 #[test]
 fn a_new_copied_block_is_found() {
@@ -368,7 +416,7 @@ fn public_items_need_a_use_outside_the_library() {
             ),
             ("crates/app/src/main.rs", caller.to_owned()),
         ];
-        Sizes::default().problems(&measure(&files))
+        list(NO_LIMIT).problems(&measure(&files))
     };
     let both = collision(r#"println!("snip_video snip_ui {NOT_NOW}");"#);
     assert_eq!(both.len(), 2, "{both:?}");
@@ -402,7 +450,7 @@ fn public_items_need_a_use_outside_the_library() {
             ("crates/bridge/src/lib.rs", "use a::Example;".into()),
             ("crates/b/src/lib.rs", format!("use bridge::make; /* fetch */ // also_unused\nfn fetch_more() {{ {outside} }}")),
         ];
-        list("tests 999 of 1,000 lines of code").problems(&measure(&files))
+        list(NO_LIMIT).problems(&measure(&files))
     };
     let bad = check("");
     assert_eq!(bad.len(), 2, "{bad:?}");
@@ -464,7 +512,9 @@ fn ignored_tests_need_their_own_command() {
     );
     let files = [(format!("crates/paint/src/{program}.rs"), attribute)];
     let now = Sizes::measure(&files, (&[], ""));
-    let was = list(&format!("ignore 1 crates/paint/src/{program}.rs"));
+    let was = list(&format!(
+        "ignore 1 crates/paint/src/{program}.rs\n{NO_LIMIT}"
+    ));
     let problems = was.problems(&now);
     assert!(
         matches!(&problems[..], [one] if one.contains("not in a program")),
