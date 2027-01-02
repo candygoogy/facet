@@ -410,3 +410,135 @@ fn software_renderer_smoke_paint_start_live_and_saved_frames() {
         }
     }
 }
+
+// Keep text measurement out of the samples so installed fonts cannot change a frame.
+fn clock_sample(clock: &GameHudClock, m: &GameHudMetrics, origin: Instant, now: Instant) -> String {
+    let phase = clock.phase(now);
+    let due = clock
+        .next_due(now)
+        .map(|d| d.duration_since(origin).as_nanos());
+    let wake = clock.needs_frame(now);
+    let gone = clock.is_gone(now);
+    let frame = clock.snapshot(m, now).map(|f| {
+        let r = f.pill_rect;
+        (
+            [
+                r.left,
+                r.top,
+                r.right,
+                r.bottom,
+                f.offset_y,
+                f.opacity,
+                f.dot_alpha,
+                f.status_icon_alpha,
+                f.paused_blend,
+                f.icon_center_x_offset,
+                f.start_content_alpha,
+                f.outcome_content_alpha,
+            ],
+            f.outcome,
+            f.morphing,
+        )
+    });
+    format!("{phase:?} {wake} {gone} {due:?} {frame:?}")
+}
+
+#[test]
+fn interruptions_keep_the_visible_frame_and_wake_at_the_same_boundary() {
+    use GameHudOutcome::*;
+    let origin = Instant::now();
+    let mut m = measure_game_hud(monitor_1080p().translate(-1920, -120), 150, &[]);
+    m.anchor_right = 500.0;
+    m.start_width = 315.0;
+    m.outcome_widths = [219.0, 230.0, 341.0, 403.0, 248.0];
+    // Each row gives the run length, phase, wake flag, completion, deadline (ns)
+    // and all frame fields. Keep signed zeros to catch changes to the arithmetic too.
+    let mut expected = include_str!("clock.txt").lines().flat_map(|line| {
+        let (count, row) = line.split_once(' ').unwrap();
+        std::iter::repeat_n(row, count.parse().unwrap())
+    });
+    let mut check = |clock: GameHudClock, start: Instant, boundaries: &[u64]| {
+        for &us in boundaries {
+            let at = start + Duration::from_micros(us);
+            let tick = Duration::from_micros(1);
+            for now in [at - tick, at, at + tick] {
+                let sample = clock_sample(&clock, &m, origin, now);
+                let row = expected.next().unwrap();
+                assert_eq!(row, sample, "{clock:?} at {us} us");
+            }
+        }
+    };
+    for keep in [true, false] {
+        let mut start = GameHudClock::new(keep, true);
+        start.start(origin);
+        let exit = if keep { 2_000_000 } else { 1_917_000 };
+        check(
+            start,
+            origin,
+            &[0, 83_000, 250_000, 1_750_000, 1_833_000, exit],
+        );
+        let mut pause = start;
+        pause.set_paused(true, origin + ms(300));
+        check(pause, origin, &[383_000]);
+        pause.set_paused(false, origin + ms(340));
+        check(pause, origin, &[340_000, 423_000]);
+        for (at, after) in [(30, 1530), (600, 1750), (1875, 1895), (2100, 2120)] {
+            let mut toggle = start;
+            toggle.set_paused(true, origin + ms(at - 10));
+            toggle.set_animate(false, origin + ms(at));
+            check(toggle, origin, &[at * 1000]);
+            toggle.set_animate(true, origin + ms(at + 10));
+            check(toggle, origin, &[(at + 10) * 1000, after * 1000]);
+        }
+        for (at, outcome) in [
+            (30, TooShort),
+            (1875, SavedAndCopied),
+            (2100, Stopped),
+            (30, Discarded),
+            (1875, Discarded),
+            (2100, Discarded),
+        ] {
+            let mut end = start;
+            let stop = origin + ms(at);
+            end.set_paused(true, stop - ms(20));
+            end.finish(outcome, stop);
+            if outcome == Discarded {
+                check(end, stop, &[0, 167_000]);
+            } else {
+                let hold_end = match outcome {
+                    SavedAndCopied => 1_750_000,
+                    _ => 3_250_000,
+                };
+                check(
+                    end,
+                    stop,
+                    &[
+                        0,
+                        83_000,
+                        87_500,
+                        125_000,
+                        225_000,
+                        250_000,
+                        hold_end,
+                        hold_end + 167_000,
+                    ],
+                );
+            }
+            if at == 2100 || outcome == SavedAndCopied {
+                for off in [30, 500, 1800] {
+                    let mut toggle = end;
+                    toggle.set_animate(false, stop + ms(off));
+                    check(toggle, stop, &[off * 1000]);
+                    toggle.set_animate(true, stop + ms(off + 10));
+                    check(toggle, stop, &[(off + 10) * 1000]);
+                }
+            }
+        }
+        let mut still = GameHudClock::new(keep, false);
+        still.start(origin);
+        check(still, origin, &[1_500_000]);
+        still.finish(Copied, origin + ms(1700));
+        check(still, origin, &[3_200_000]);
+    }
+    assert_eq!(expected.next(), None);
+}

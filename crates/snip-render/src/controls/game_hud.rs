@@ -404,8 +404,6 @@ enum ShapeSource {
     Badge,
     /// Interpolated between Start (`0.0`) and Badge (`1.0`).
     CollapseBlend(f32),
-    /// A visible outcome pill (`outcome_width × pill_height`).
-    Outcome(GameHudOutcome),
 }
 
 impl ShapeSource {
@@ -418,9 +416,6 @@ impl ShapeSource {
                 lerp(m.pill_height, m.badge_size, e),
                 lerp(m.expanded_icon_offset(), m.badge_icon_offset(), e),
             ),
-            ShapeSource::Outcome(o) => {
-                (m.outcome_width(o), m.pill_height, m.expanded_icon_offset())
-            }
         }
     }
 }
@@ -457,6 +452,27 @@ enum ClockState {
         from: CapturedState,
     },
     Gone,
+}
+
+struct Stage {
+    phase: GameHudPhase,
+    elapsed: Duration,
+    needs_frame: bool,
+    next_due: Option<Instant>,
+}
+
+impl Stage {
+    fn entrance(&self) -> (f32, f32) {
+        let moved = decelerate(share(self.elapsed, TOAST_ENTER_MOVE));
+        (
+            share(self.elapsed, TOAST_ENTER_FADE),
+            landed_left(moved, ENTER_TRAVEL_DIP),
+        )
+    }
+
+    fn fade_out(&self) -> f32 {
+        1.0 - share(self.elapsed, LEAVE_DURATION)
+    }
 }
 
 /// Pure motion and lifecycle state machine for the fullscreen game recording HUD.
@@ -496,35 +512,29 @@ impl GameHudClock {
         if self.animate == on {
             return;
         }
+        let completed = on
+            && matches!(
+                self.phase(now),
+                GameHudPhase::Live | GameHudPhase::HiddenLive | GameHudPhase::Gone
+            );
         self.animate = on;
         self.pause_changed = None;
-        let (since, enter, hold, exit) = match &mut self.state {
+        let (_, enter, hold, exit) = self.timeline(now);
+        let since = match &mut self.state {
             ClockState::Idle | ClockState::Gone => return,
             ClockState::Discarding { .. } => {
                 self.state = ClockState::Gone;
                 return;
             }
-            ClockState::Started { since } => {
-                let exit = if self.keep_dot {
-                    COLLAPSE_DURATION
-                } else {
-                    LEAVE_DURATION
-                };
-                (since, ENTER_DURATION, START_HOLD, exit)
-            }
-            ClockState::FinishEnter { since, outcome } => {
-                (since, ENTER_DURATION, outcome.hold(), LEAVE_DURATION)
-            }
-            ClockState::FinishMorph { since, outcome, .. } => {
-                (since, MORPH_DURATION, outcome.hold(), LEAVE_DURATION)
-            }
+            ClockState::Started { since }
+            | ClockState::FinishEnter { since, .. }
+            | ClockState::FinishMorph { since, .. } => since,
         };
         // Only the animated timeline includes the entrance and exit. Keep the time
         // already spent holding, and skip an exit that has already happened.
-        if on {
-            if now >= *since + hold {
-                *since = now - hold - exit;
-            }
+        if completed {
+            *since = now - hold - exit - enter;
+        } else if on {
             *since -= enter;
         } else {
             *since = (*since + enter).min(now);
@@ -563,125 +573,107 @@ impl GameHudClock {
     ///   its current rect/opacity into the outcome pill, cross-fading the dot into the `Toast`
     ///   status icon over `83 ms` and fading the outcome text in cleanly.
     pub fn finish(&mut self, outcome: GameHudOutcome, now: Instant) {
-        if outcome == GameHudOutcome::Discarded {
-            if !self.animate {
-                self.state = ClockState::Gone;
-                return;
-            }
-            match self.capture_visible(now) {
-                Some(from) => {
-                    self.state = ClockState::Discarding { since: now, from };
-                }
-                None => {
-                    self.state = ClockState::Gone;
-                }
-            }
-            return;
-        }
-
-        if !self.animate {
-            self.state = ClockState::FinishEnter {
+        // A recording has one terminal outcome. Only its visible start can be interrupted.
+        let from = if self.animate {
+            self.start_pose(&self.stage(now), now)
+        } else {
+            None
+        };
+        self.state = match (outcome, from) {
+            (GameHudOutcome::Discarded, None) => ClockState::Gone,
+            (GameHudOutcome::Discarded, Some(from)) => ClockState::Discarding { since: now, from },
+            (_, None) => ClockState::FinishEnter {
                 since: now,
                 outcome,
-            };
-            return;
-        }
+            },
+            (_, Some(from)) => ClockState::FinishMorph {
+                since: now,
+                outcome,
+                from,
+            },
+        };
+    }
 
-        match self.capture_visible(now) {
-            Some(from) => {
-                self.state = ClockState::FinishMorph {
-                    since: now,
-                    outcome,
-                    from,
+    /// Keep the full spans so re-enabling motion can skip an already completed exit.
+    fn timeline(&self, now: Instant) -> (Instant, Duration, Duration, Duration) {
+        let zero = Duration::ZERO;
+        match self.state {
+            ClockState::Started { since } => {
+                let exit = if self.keep_dot {
+                    COLLAPSE_DURATION
+                } else {
+                    LEAVE_DURATION
                 };
+                (since, ENTER_DURATION, START_HOLD, exit)
             }
-            None => {
-                self.state = ClockState::FinishEnter {
-                    since: now,
-                    outcome,
-                };
+            ClockState::FinishEnter { since, outcome } => {
+                (since, ENTER_DURATION, outcome.hold(), LEAVE_DURATION)
             }
+            ClockState::FinishMorph { since, outcome, .. } => {
+                (since, MORPH_DURATION, outcome.hold(), LEAVE_DURATION)
+            }
+            ClockState::Discarding { since, .. } => (since, zero, zero, LEAVE_DURATION),
+            ClockState::Idle | ClockState::Gone => (now, zero, zero, zero),
+        }
+    }
+
+    fn stage(&self, now: Instant) -> Stage {
+        use GameHudPhase::*;
+        let (since, mut enter, hold, mut exit) = self.timeline(now);
+        if !self.animate {
+            enter = Duration::ZERO;
+            exit = Duration::ZERO;
+        }
+        let started = matches!(self.state, ClockState::Started { .. });
+        let elapsed = now.saturating_duration_since(since);
+        let (phase, elapsed) = if elapsed < enter {
+            let phase = match self.state {
+                ClockState::Started { .. } => Enter,
+                ClockState::FinishMorph { .. } => FinishMorph,
+                _ => FinishEnter,
+            };
+            (phase, elapsed)
+        } else if elapsed < enter + hold {
+            (
+                if started { StartHold } else { FinishHold },
+                elapsed - enter,
+            )
+        } else if elapsed < enter + hold + exit {
+            let phase = match (started, self.keep_dot) {
+                (true, true) => Collapse,
+                (true, false) => StartLeave,
+                _ => Leave,
+            };
+            (phase, elapsed - enter - hold)
+        } else {
+            let phase = match self.state {
+                ClockState::Idle => Idle,
+                ClockState::Started { .. } if self.keep_dot => Live,
+                ClockState::Started { .. } => HiddenLive,
+                _ => Gone,
+            };
+            (phase, elapsed - enter - hold - exit)
+        };
+        // The drop settles before its logical entrance ends. Sleep through the rest
+        // of the entrance and hold, except while a pause cross-fade is still visible.
+        let needs_frame = match phase {
+            Enter | FinishEnter => elapsed < TOAST_ENTER_MOTION || self.pause_animating(now),
+            StartHold | Live => self.pause_animating(now),
+            Collapse | StartLeave | FinishMorph | Leave => true,
+            Idle | HiddenLive | FinishHold | Gone => false,
+        };
+        let resting = !needs_frame && matches!(phase, Enter | StartHold | FinishEnter | FinishHold);
+        Stage {
+            phase,
+            elapsed,
+            needs_frame,
+            next_due: resting.then(|| since + hold + enter),
         }
     }
 
     /// Current logical phase at `now`.
     pub fn phase(&self, now: Instant) -> GameHudPhase {
-        match self.state {
-            ClockState::Idle => GameHudPhase::Idle,
-            ClockState::Gone => GameHudPhase::Gone,
-            ClockState::Started { since } => {
-                let elapsed = now.saturating_duration_since(since);
-                if !self.animate {
-                    if elapsed < START_HOLD {
-                        GameHudPhase::StartHold
-                    } else if self.keep_dot {
-                        GameHudPhase::Live
-                    } else {
-                        GameHudPhase::HiddenLive
-                    }
-                } else if elapsed < ENTER_DURATION {
-                    GameHudPhase::Enter
-                } else if elapsed < ENTER_DURATION + START_HOLD {
-                    GameHudPhase::StartHold
-                } else if self.keep_dot {
-                    if elapsed < ENTER_DURATION + START_HOLD + COLLAPSE_DURATION {
-                        GameHudPhase::Collapse
-                    } else {
-                        GameHudPhase::Live
-                    }
-                } else if elapsed < ENTER_DURATION + START_HOLD + LEAVE_DURATION {
-                    GameHudPhase::StartLeave
-                } else {
-                    GameHudPhase::HiddenLive
-                }
-            }
-            ClockState::Discarding { since, .. } => {
-                let elapsed = now.saturating_duration_since(since);
-                if elapsed < LEAVE_DURATION {
-                    GameHudPhase::Leave
-                } else {
-                    GameHudPhase::Gone
-                }
-            }
-            ClockState::FinishEnter { since, outcome } => {
-                let elapsed = now.saturating_duration_since(since);
-                let hold = outcome.hold();
-                if !self.animate {
-                    if elapsed < hold {
-                        GameHudPhase::FinishHold
-                    } else {
-                        GameHudPhase::Gone
-                    }
-                } else if elapsed < ENTER_DURATION {
-                    GameHudPhase::FinishEnter
-                } else if elapsed < ENTER_DURATION + hold {
-                    GameHudPhase::FinishHold
-                } else if elapsed < ENTER_DURATION + hold + LEAVE_DURATION {
-                    GameHudPhase::Leave
-                } else {
-                    GameHudPhase::Gone
-                }
-            }
-            ClockState::FinishMorph { since, outcome, .. } => {
-                let elapsed = now.saturating_duration_since(since);
-                let hold = outcome.hold();
-                if !self.animate {
-                    if elapsed < hold {
-                        GameHudPhase::FinishHold
-                    } else {
-                        GameHudPhase::Gone
-                    }
-                } else if elapsed < MORPH_DURATION {
-                    GameHudPhase::FinishMorph
-                } else if elapsed < MORPH_DURATION + hold {
-                    GameHudPhase::FinishHold
-                } else if elapsed < MORPH_DURATION + hold + LEAVE_DURATION {
-                    GameHudPhase::Leave
-                } else {
-                    GameHudPhase::Gone
-                }
-            }
-        }
+        self.stage(now).phase
     }
 
     /// Whether the HUD lifecycle is complete at `now` (`Gone`).
@@ -689,337 +681,122 @@ impl GameHudClock {
         self.phase(now) == GameHudPhase::Gone
     }
 
-    /// Whether the HUD is actively animating at `now` and needs per-refresh frames.
-    ///
-    /// Returns `false` (0 Hz) during `StartHold`, `Live`, `HiddenLive`, `FinishHold`, `Idle`,
-    /// and `Gone` (except during an `83 ms` pause/resume cross-fade while visible).
+    /// Whether the HUD needs per-refresh frames, including a visible pause cross-fade.
     pub fn needs_frame(&self, now: Instant) -> bool {
-        let phase = self.phase(now);
-        match phase {
-            // In place and faded in before the entrance's time is over: nothing moves on.
-            GameHudPhase::Enter | GameHudPhase::FinishEnter => {
-                self.entering(now) || self.pause_animating(now)
-            }
-            GameHudPhase::Collapse
-            | GameHudPhase::StartLeave
-            | GameHudPhase::FinishMorph
-            | GameHudPhase::Leave => true,
-            GameHudPhase::StartHold | GameHudPhase::Live => self.pause_animating(now),
-            GameHudPhase::Idle
-            | GameHudPhase::HiddenLive
-            | GameHudPhase::FinishHold
-            | GameHudPhase::Gone => false,
-        }
+        self.stage(now).needs_frame
     }
 
-    /// Whether a message coming in still fades or drops at `now` ([`TOAST_ENTER_MOTION`]).
-    fn entering(&self, now: Instant) -> bool {
-        match self.state {
-            ClockState::Started { since } | ClockState::FinishEnter { since, .. } => {
-                now.saturating_duration_since(since) < TOAST_ENTER_MOTION
-            }
-            _ => false,
-        }
-    }
-
-    /// Next scheduled wake-up instant when [`GameHudClock::needs_frame`] is `false`.
-    ///
-    /// Returns `Some(end)` during `StartHold` and `FinishHold`, and `None` when actively
-    /// animating, resting indefinitely in `Live` / `HiddenLive`, or `Idle` / `Gone`.
+    /// When to wake a resting pill. A live or hidden badge sleeps indefinitely.
     pub fn next_due(&self, now: Instant) -> Option<Instant> {
-        if self.needs_frame(now) {
+        self.stage(now).next_due
+    }
+
+    /// Computes the frame to paint, or `None` so the caller can hide the layer.
+    pub fn snapshot(&self, metrics: &GameHudMetrics, now: Instant) -> Option<GameHudFrame> {
+        use GameHudPhase::*;
+        let stage = self.stage(now);
+        if matches!(stage.phase, Idle | HiddenLive | Gone) {
             return None;
         }
-        let (since, enter, hold) = match self.state {
-            ClockState::Started { since } => (since, ENTER_DURATION, START_HOLD),
-            ClockState::FinishEnter { since, outcome } => (since, ENTER_DURATION, outcome.hold()),
-            ClockState::FinishMorph { since, outcome, .. } => {
-                (since, MORPH_DURATION, outcome.hold())
+        match self.state {
+            ClockState::FinishMorph { from, outcome, .. } if stage.phase == FinishMorph => {
+                return Some(Self::morph_frame(metrics, outcome, from, stage.elapsed));
             }
-            ClockState::Idle | ClockState::Discarding { .. } | ClockState::Gone => return None,
-        };
-        let hold_end = since + hold + if self.animate { enter } else { Duration::ZERO };
-        (now < hold_end).then_some(hold_end)
-    }
-
-    /// Computes the frame to paint at `now`, or `None` when hidden (`Idle`, `HiddenLive`,
-    /// or `Gone`) so the caller can hide the `Layer` window.
-    pub fn snapshot(&self, metrics: &GameHudMetrics, now: Instant) -> Option<GameHudFrame> {
-        if let ClockState::FinishMorph {
-            since,
-            outcome,
-            from,
-        } = self.state
-        {
-            return self.snapshot_finish_morph(metrics, since, outcome, from, now);
+            ClockState::FinishMorph { outcome, .. } | ClockState::FinishEnter { outcome, .. } => {
+                let (opacity, offset) = match stage.phase {
+                    FinishEnter => stage.entrance(),
+                    Leave => (stage.fade_out(), 0.0),
+                    _ => (1.0, 0.0),
+                };
+                let mut frame = outcome_rest_frame(metrics, outcome, opacity);
+                if matches!(self.state, ClockState::FinishEnter { .. }) {
+                    frame.offset_y = -metrics.enter_travel * offset;
+                }
+                return Some(frame);
+            }
+            _ => {}
         }
-        let outcome = match self.state {
-            ClockState::Discarding { .. } if !self.animate => return None,
-            ClockState::FinishEnter { outcome, .. } => Some(outcome),
-            _ => None,
-        };
-        let state = self.capture_visible(now)?;
+        let state = self.start_pose(&stage, now)?;
         let (w, h, icon_x) = state.shape.resolve(metrics);
-        let status = if outcome.is_some() { 1.0 } else { 0.0 };
         Some(GameHudFrame {
             pill_rect: metrics.pill_rect(w, h),
             offset_y: -metrics.enter_travel * state.offset_share,
             opacity: state.opacity,
-            dot_alpha: 1.0 - status,
-            status_icon_alpha: status,
+            dot_alpha: 1.0,
+            status_icon_alpha: 0.0,
             paused_blend: state.paused_blend,
             icon_center_x_offset: icon_x,
             start_content_alpha: state.start_content_alpha,
-            outcome_content_alpha: status,
-            outcome,
+            outcome_content_alpha: 0.0,
+            outcome: None,
             morphing: matches!(state.shape, ShapeSource::CollapseBlend(_)),
         })
     }
 
-    fn snapshot_finish_morph(
-        &self,
+    fn morph_frame(
         metrics: &GameHudMetrics,
-        since: Instant,
         outcome: GameHudOutcome,
         from: CapturedState,
-        now: Instant,
-    ) -> Option<GameHudFrame> {
-        let elapsed = now.saturating_duration_since(since);
-        let hold = outcome.hold();
+        elapsed: Duration,
+    ) -> GameHudFrame {
+        let t = share(elapsed, MORPH_DURATION);
+        let e = glide(t);
+        let (from_w, from_h, from_icon_x) = from.shape.resolve(metrics);
+        let to_w = metrics.outcome_width(outcome);
+        let to_h = metrics.pill_height;
+        let to_icon_x = metrics.expanded_icon_offset();
 
-        if !self.animate {
-            return (elapsed < hold).then(|| outcome_rest_frame(metrics, outcome, 1.0));
+        let icon_t = share(elapsed, FASTER_DURATION);
+        let outcome_text_alpha = ((t - OUTCOME_TEXT_IN_START)
+            / (OUTCOME_TEXT_IN_END - OUTCOME_TEXT_IN_START))
+            .clamp(0.0, 1.0);
+
+        GameHudFrame {
+            pill_rect: metrics.pill_rect(lerp(from_w, to_w, e), lerp(from_h, to_h, e)),
+            offset_y: -metrics.enter_travel * from.offset_share * (1.0 - e),
+            opacity: lerp(from.opacity, 1.0, e),
+            dot_alpha: (1.0 - icon_t).clamp(0.0, 1.0),
+            status_icon_alpha: icon_t,
+            paused_blend: from.paused_blend,
+            icon_center_x_offset: lerp(from_icon_x, to_icon_x, e),
+            start_content_alpha: from.start_content_alpha * (1.0 - icon_t).clamp(0.0, 1.0),
+            outcome_content_alpha: outcome_text_alpha,
+            outcome: Some(outcome),
+            morphing: true,
         }
-
-        if elapsed < MORPH_DURATION {
-            let t = share(elapsed, MORPH_DURATION);
-            let e = glide(t);
-            let (from_w, from_h, from_icon_x) = from.shape.resolve(metrics);
-            let to_w = metrics.outcome_width(outcome);
-            let to_h = metrics.pill_height;
-            let to_icon_x = metrics.expanded_icon_offset();
-
-            let icon_t = share(elapsed, FASTER_DURATION);
-            let outcome_text_alpha = ((t - OUTCOME_TEXT_IN_START)
-                / (OUTCOME_TEXT_IN_END - OUTCOME_TEXT_IN_START))
-                .clamp(0.0, 1.0);
-
-            return Some(GameHudFrame {
-                pill_rect: metrics.pill_rect(lerp(from_w, to_w, e), lerp(from_h, to_h, e)),
-                offset_y: -metrics.enter_travel * from.offset_share * (1.0 - e),
-                opacity: lerp(from.opacity, 1.0, e),
-                dot_alpha: (1.0 - icon_t).clamp(0.0, 1.0),
-                status_icon_alpha: icon_t,
-                paused_blend: from.paused_blend,
-                icon_center_x_offset: lerp(from_icon_x, to_icon_x, e),
-                start_content_alpha: from.start_content_alpha * (1.0 - icon_t).clamp(0.0, 1.0),
-                outcome_content_alpha: outcome_text_alpha,
-                outcome: Some(outcome),
-                morphing: true,
-            });
-        }
-
-        let after_morph = elapsed - MORPH_DURATION;
-        if after_morph < hold {
-            return Some(outcome_rest_frame(metrics, outcome, 1.0));
-        }
-
-        let after_hold = after_morph - hold;
-        if after_hold < LEAVE_DURATION {
-            let opacity = (1.0 - share(after_hold, LEAVE_DURATION)).clamp(0.0, 1.0);
-            return Some(outcome_rest_frame(metrics, outcome, opacity));
-        }
-
-        None
     }
 
-    /// Captures the currently visible shape/opacity/offset at `now` for a seamless hand-off
-    /// into `finish()`. Returns `None` if hidden (`Idle`, `HiddenLive`, or `Gone`).
-    fn capture_visible(&self, now: Instant) -> Option<CapturedState> {
-        let paused_blend = self.paused_blend(now);
-        match self.state {
-            ClockState::Idle | ClockState::Gone => None,
-            ClockState::Started { since } => {
-                let elapsed = now.saturating_duration_since(since);
-                if !self.animate {
-                    if elapsed < START_HOLD {
-                        return Some(CapturedState {
-                            shape: ShapeSource::Start,
-                            opacity: 1.0,
-                            offset_share: 0.0,
-                            start_content_alpha: 1.0,
-                            paused_blend,
-                        });
-                    }
-                    return self.keep_dot.then_some(CapturedState {
-                        shape: ShapeSource::Badge,
-                        opacity: GAME_HUD_LIVE_OPACITY,
-                        offset_share: 0.0,
-                        start_content_alpha: 0.0,
-                        paused_blend,
-                    });
-                }
-
-                if elapsed < ENTER_DURATION {
-                    let fade_t = share(elapsed, TOAST_ENTER_FADE);
-                    let move_t = decelerate(share(elapsed, TOAST_ENTER_MOVE));
-                    return Some(CapturedState {
-                        shape: ShapeSource::Start,
-                        opacity: fade_t,
-                        offset_share: landed_left(move_t, ENTER_TRAVEL_DIP),
-                        start_content_alpha: 1.0,
-                        paused_blend,
-                    });
-                }
-
-                let after_enter = elapsed - ENTER_DURATION;
-                if after_enter < START_HOLD {
-                    return Some(CapturedState {
-                        shape: ShapeSource::Start,
-                        opacity: 1.0,
-                        offset_share: 0.0,
-                        start_content_alpha: 1.0,
-                        paused_blend,
-                    });
-                }
-
-                let after_hold = after_enter - START_HOLD;
-                if self.keep_dot {
-                    if after_hold < COLLAPSE_DURATION {
-                        let e = glide(share(after_hold, COLLAPSE_DURATION));
-                        let content_alpha =
-                            (1.0 - share(after_hold, FASTER_DURATION)).clamp(0.0, 1.0);
-                        Some(CapturedState {
-                            shape: ShapeSource::CollapseBlend(e),
-                            opacity: lerp(1.0, GAME_HUD_LIVE_OPACITY, e),
-                            offset_share: 0.0,
-                            start_content_alpha: content_alpha,
-                            paused_blend,
-                        })
-                    } else {
-                        Some(CapturedState {
-                            shape: ShapeSource::Badge,
-                            opacity: GAME_HUD_LIVE_OPACITY,
-                            offset_share: 0.0,
-                            start_content_alpha: 0.0,
-                            paused_blend,
-                        })
-                    }
-                } else if after_hold < LEAVE_DURATION {
-                    let t = share(after_hold, LEAVE_DURATION);
-                    Some(CapturedState {
-                        shape: ShapeSource::Start,
-                        opacity: (1.0 - t).clamp(0.0, 1.0),
-                        offset_share: 0.0,
-                        start_content_alpha: 1.0,
-                        paused_blend,
-                    })
-                } else {
-                    None
-                }
+    fn start_pose(&self, stage: &Stage, now: Instant) -> Option<CapturedState> {
+        use GameHudPhase::*;
+        let mut pose = CapturedState {
+            shape: ShapeSource::Start,
+            opacity: 1.0,
+            offset_share: 0.0,
+            start_content_alpha: 1.0,
+            paused_blend: self.paused_blend(now),
+        };
+        match stage.phase {
+            Enter => (pose.opacity, pose.offset_share) = stage.entrance(),
+            StartHold => {}
+            StartLeave => pose.opacity = stage.fade_out(),
+            Collapse => {
+                let e = glide(share(stage.elapsed, COLLAPSE_DURATION));
+                pose.shape = ShapeSource::CollapseBlend(e);
+                pose.opacity = lerp(1.0, GAME_HUD_LIVE_OPACITY, e);
+                pose.start_content_alpha = 1.0 - share(stage.elapsed, FASTER_DURATION);
             }
-            ClockState::Discarding { since, from } => {
-                let elapsed = now.saturating_duration_since(since);
-                if elapsed >= LEAVE_DURATION {
-                    return None;
-                }
-                let t = share(elapsed, LEAVE_DURATION);
-                Some(CapturedState {
-                    opacity: from.opacity * (1.0 - t),
-                    ..from
-                })
+            Live => {
+                pose.shape = ShapeSource::Badge;
+                pose.opacity = GAME_HUD_LIVE_OPACITY;
+                pose.start_content_alpha = 0.0;
             }
-            ClockState::FinishEnter { since, outcome } => {
-                let elapsed = now.saturating_duration_since(since);
-                let hold = outcome.hold();
-                if !self.animate {
-                    return (elapsed < hold).then_some(CapturedState {
-                        shape: ShapeSource::Outcome(outcome),
-                        opacity: 1.0,
-                        offset_share: 0.0,
-                        start_content_alpha: 0.0,
-                        paused_blend: 0.0,
-                    });
-                }
-                let total = ENTER_DURATION + hold + LEAVE_DURATION;
-                if elapsed >= total {
-                    return None;
-                }
-                let (opacity, offset_share) = if elapsed < ENTER_DURATION {
-                    (
-                        share(elapsed, TOAST_ENTER_FADE),
-                        landed_left(
-                            decelerate(share(elapsed, TOAST_ENTER_MOVE)),
-                            ENTER_TRAVEL_DIP,
-                        ),
-                    )
-                } else if elapsed < ENTER_DURATION + hold {
-                    (1.0, 0.0)
-                } else {
-                    (
-                        (1.0 - share(elapsed - ENTER_DURATION - hold, LEAVE_DURATION))
-                            .clamp(0.0, 1.0),
-                        0.0,
-                    )
-                };
-                Some(CapturedState {
-                    shape: ShapeSource::Outcome(outcome),
-                    opacity,
-                    offset_share,
-                    start_content_alpha: 0.0,
-                    paused_blend: 0.0,
-                })
+            Leave if let ClockState::Discarding { from, .. } = self.state => {
+                pose = from;
+                pose.opacity *= stage.fade_out();
             }
-            ClockState::FinishMorph {
-                since,
-                outcome,
-                from,
-            } => {
-                let elapsed = now.saturating_duration_since(since);
-                let hold = outcome.hold();
-                if !self.animate {
-                    return (elapsed < hold).then_some(CapturedState {
-                        shape: ShapeSource::Outcome(outcome),
-                        opacity: 1.0,
-                        offset_share: 0.0,
-                        start_content_alpha: 0.0,
-                        paused_blend: 0.0,
-                    });
-                }
-                let total = MORPH_DURATION + hold + LEAVE_DURATION;
-                if elapsed >= total {
-                    return None;
-                }
-                if elapsed < MORPH_DURATION {
-                    let e = glide(share(elapsed, MORPH_DURATION));
-                    let icon_t = share(elapsed, FASTER_DURATION);
-                    Some(CapturedState {
-                        shape: ShapeSource::Outcome(outcome),
-                        opacity: lerp(from.opacity, 1.0, e),
-                        offset_share: from.offset_share * (1.0 - e),
-                        start_content_alpha: from.start_content_alpha * (1.0 - icon_t),
-                        paused_blend: from.paused_blend,
-                    })
-                } else if elapsed < MORPH_DURATION + hold {
-                    Some(CapturedState {
-                        shape: ShapeSource::Outcome(outcome),
-                        opacity: 1.0,
-                        offset_share: 0.0,
-                        start_content_alpha: 0.0,
-                        paused_blend: 0.0,
-                    })
-                } else {
-                    Some(CapturedState {
-                        shape: ShapeSource::Outcome(outcome),
-                        opacity: (1.0 - share(elapsed - MORPH_DURATION - hold, LEAVE_DURATION))
-                            .clamp(0.0, 1.0),
-                        offset_share: 0.0,
-                        start_content_alpha: 0.0,
-                        paused_blend: 0.0,
-                    })
-                }
-            }
+            _ => return None,
         }
+        Some(pose)
     }
 
     /// Current dot <-> pause mark cross-fade (`0.0` = recording dot, `1.0` = amber pause mark).
