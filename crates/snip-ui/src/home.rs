@@ -436,6 +436,21 @@ impl Choice {
     }
 }
 
+struct PendingSave(gpui::WeakEntity<Home>);
+
+impl gpui::Global for PendingSave {}
+
+/// Whether a choice that could not be saved shows its Try again. Behind another bar or
+/// Settings it doesn't wait: Facet would stay open for no reason anybody can see.
+pub(crate) fn save_waits(cx: &App) -> bool {
+    cx.try_global::<PendingSave>()
+        .and_then(|w| w.0.upgrade())
+        .is_some_and(|h| {
+            let home = h.read(cx);
+            home.shown && matches!(home.current_bar(), Some(Bar::NotSaved(_)))
+        })
+}
+
 /// The home window's content.
 pub struct Home {
     core: Arc<dyn CoreLink>,
@@ -849,6 +864,7 @@ impl Home {
                 .await;
             let saved = result.is_ok();
             home.update(cx, |home, cx| home.written(choice, result, cx));
+            drop(home);
             drop(written);
             cx.update(|cx| crate::app::write_finished(saved, cx));
         })
@@ -878,6 +894,8 @@ impl Home {
             Err(e) => {
                 warn!("home: {choice:?} not written: {e}");
                 let problem = settings_not_written(crate::settings::NOT_SAVED, &e);
+                let weak = cx.entity().downgrade();
+                cx.set_global(PendingSave(weak));
                 self.change(
                     |home| {
                         home.question |= choice == Choice::Online(true);
@@ -1498,8 +1516,8 @@ impl Home {
         });
         let new = self.new_button(window, cx);
         let delay = self.delay_combo(cx);
-        let open_btn = self.open_button(cx);
-        let gear = self.settings_button(cx);
+        let open_btn = self.open_button(window, cx);
+        let gear = self.settings_button(window, cx);
         div()
             .flex()
             .flex_none()
@@ -1541,12 +1559,12 @@ impl Home {
     }
 
     /// Subtle 32x32 "Open a picture" button left of the Settings gear.
-    fn open_button(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn open_button(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         div()
             .id("home-open-tip")
             .flex_none()
             .tooltip(tip(OPEN_PICTURE_TIP))
-            .tooltip_show_delay(tip_delay_in(cx))
+            .tooltip_show_delay(tip_delay_in(window, cx))
             .child(
                 PushButton::new(OPEN_PICTURE_SELECTOR)
                     .kind(ButtonKind::Subtle)
@@ -1559,13 +1577,13 @@ impl Home {
     }
 
     /// The subtle 32x32 gear beside Open is the only way to Settings from Home.
-    fn settings_button(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn settings_button(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let open = Rc::clone(&self.open_settings);
         div()
             .id("home-settings-tip")
             .flex_none()
             .tooltip(tip(SETTINGS))
-            .tooltip_show_delay(tip_delay_in(cx))
+            .tooltip_show_delay(tip_delay_in(window, cx))
             .child(
                 PushButton::new(SETTINGS_SELECTOR)
                     .focus(&self.settings_focus)
@@ -1587,7 +1605,7 @@ impl Home {
         let pressed_state = window.use_keyed_state("new-pressed", cx, |_, _| false);
         let pressed = *pressed_state.read(cx);
         let p_click = pressed_state.clone();
-        let delay = tip_delay_in(cx);
+        let delay = tip_delay_in(window, cx);
         // While Core starts slowly, "+ New" swaps to "Starting…" (a button's content swap).
         let busy = self.busy;
         let (first, second) = swap_strengths(&ElementId::from("new"), busy, window, cx);

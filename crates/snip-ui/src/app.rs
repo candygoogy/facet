@@ -518,6 +518,12 @@ pub(crate) fn write_finished(saved: bool, cx: &mut App) {
     }
 }
 
+fn save_waits(cx: &App) -> bool {
+    crate::settings::save_waits(cx)
+        || crate::home::save_waits(cx)
+        || crate::first_run::save_waits(cx)
+}
+
 /// Ends the program. The colour watch goes first, here on the UI thread while COM still
 /// runs: left to GPUI's teardown, its unsubscribe ran after COM had shut down on this
 /// thread, into a `UISettings` whose code Windows may have unloaded by then (an access
@@ -530,7 +536,7 @@ pub(crate) fn quit(cx: &mut App) {
     }
     // As when the write fails after the request: the window stays with its Try again, and
     // the next request finds it saved or closed. With no window left nothing holds this up.
-    if !cx.windows().is_empty() && crate::settings::save_waits(cx) {
+    if !cx.windows().is_empty() && save_waits(cx) {
         tracing::info!("staying open: a setting could not be saved yet");
         cx.global_mut::<State>().quit_after_writes = false;
         return;

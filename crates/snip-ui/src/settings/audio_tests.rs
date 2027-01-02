@@ -463,6 +463,97 @@ fn windows_switches_open_with_on_general(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn open_with_queries_when_status_arrives_before_general_draws(cx: &mut TestAppContext) {
+    use snip_ipc::OpenWithState;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountExplorer(Arc<AtomicUsize>);
+    impl CoreLink for CountExplorer {
+        fn send(&self, request: Request) -> Result<Reply, IpcError> {
+            if matches!(request, Request::OpenWithStatus { .. }) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                return Ok(Reply::OpenWith {
+                    state: OpenWithState::On,
+                });
+            }
+            Fake.send(request)
+        }
+        fn start_if_needed(&self) -> bool {
+            false
+        }
+    }
+
+    let (store, dir) = test_store("open-with-page-switch");
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let asks = Arc::new(AtomicUsize::new(0));
+    let (view, cx) = cx.add_window_view(|w, cx| {
+        SettingsWindow::new(
+            Arc::new(CountExplorer(Arc::clone(&asks))),
+            store,
+            Some(Page::Shortcuts),
+            w,
+            cx,
+        )
+    });
+    let model = cx.read(|cx| view.read(cx).model.clone());
+    cx.simulate_resize(size(px(1000.), px(1150.)));
+    crate::widgets::draw(cx);
+    assert_eq!(asks.load(Ordering::Relaxed), 0);
+
+    for (ix, via_entered) in [(1, false), (2, true)] {
+        if via_entered {
+            view.update(cx, |v, cx| {
+                model.update(cx, |m, _| m.held_replies = None);
+                v.show_page(Page::Shortcuts, cx);
+            });
+            crate::widgets::draw(cx);
+            view.update(cx, |v, cx| {
+                v.left(cx);
+                v.show_page(Page::General, cx);
+            });
+        }
+        cx.update(|window, cx| {
+            model.update(cx, |m, _| {
+                m.open_with = Some(OpenWithState::Pending);
+                m.held_replies = Some(vec![]);
+            });
+            view.update(cx, |v, cx| {
+                if via_entered {
+                    v.entered(window, cx)
+                } else {
+                    v.show_page(Page::General, cx)
+                }
+            });
+            model.update(cx, |m, cx| {
+                m.held_replies = None;
+                let req = m.audio_request;
+                let reply = Fake.send(Request::Status).unwrap();
+                m.receive_status(
+                    req,
+                    Some(SettingsStatus {
+                        reply,
+                        deferred: false,
+                    }),
+                    cx,
+                );
+                m.held_replies = Some(vec![]);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            asks.load(Ordering::Relaxed),
+            ix,
+            "via_entered={via_entered}"
+        );
+        assert_eq!(
+            cx.read(|cx| model.read(cx).open_with),
+            Some(OpenWithState::On)
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
 fn audio_switches_animate_the_click_then_the_slow_reply(cx: &mut TestAppContext) {
     let (model, dir, cx) = open(cx, "click");
     model.update(cx, |m, cx| m.ask_status(false, cx));

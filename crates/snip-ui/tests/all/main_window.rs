@@ -179,6 +179,26 @@ fn escape_closes_an_open_list_before_going_back(cx: &mut TestAppContext) {
     assert_eq!(view(cx, &main), View::Home);
 }
 
+#[gpui::test]
+fn alt_left_closes_an_open_list_at_once_while_going_home(cx: &mut TestAppContext) {
+    let (main, cx, _core) = open(cx, "alt-left-list", Open::Settings(Some(Page::Screenshots)));
+    let list = format!("{}-list", setting_selector("screenshots.mode"));
+    click(cx, setting_selector("screenshots.mode"));
+    settle(cx);
+    assert!(present(cx, list.clone()));
+
+    cx.simulate_keystrokes("alt-left");
+    cx.executor().advance_clock(Duration::from_millis(40));
+    draw(cx);
+    assert_eq!(view(cx, &main), View::Home);
+    assert!(!present(cx, list.clone()), "list closed at once");
+
+    settle(cx);
+    show(cx, &main, View::Settings);
+    settle(cx);
+    assert!(!present(cx, list));
+}
+
 /// The tray's or Start menu's words with the window open turn it, never open another; with
 /// nothing open, `settings` opens the window on Settings, and back shows Home in it.
 #[gpui::test]

@@ -22,10 +22,10 @@ use crate::widgets::icon::glyph;
 use crate::widgets::motion::{Channel, Easing, FAST, HOVER_FADE, decelerate};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Bounds, DispatchPhase, ElementId, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, RenderOnce,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, canvas,
-    div, px,
+    App, Bounds, Context, DispatchPhase, ElementId, InteractiveElement as _, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels,
+    RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, canvas, div, px,
 };
 
 /// Full width of the expanded scrollbar track and hit target (`ScrollBarSize`).
@@ -425,10 +425,20 @@ struct ScrollBarModel {
     timer_deadline: Option<Instant>,
     timer_task: Option<Task<()>>,
     repeat_task: Option<Task<()>>,
+    _activation: Subscription,
 }
 
 impl ScrollBarModel {
-    fn new() -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let _activation = cx.observe_window_activation(window, |m, window, cx| {
+            if !window.is_window_active() {
+                let now = cx.background_executor().now();
+                let reduced = cx.reduce_motion();
+                if m.finish_interaction(false, now, reduced) {
+                    window.refresh();
+                }
+            }
+        });
         Self {
             state: ScrollBarState::new(),
             epoch: 0,
@@ -439,6 +449,27 @@ impl ScrollBarModel {
             timer_deadline: None,
             timer_task: None,
             repeat_task: None,
+            _activation,
+        }
+    }
+
+    fn finish_interaction(&mut self, inside: bool, now: Instant, reduced: bool) -> bool {
+        if self.interaction.is_none() {
+            return false;
+        }
+        self.interaction = None;
+        self.repeat_task = None;
+        if !inside {
+            self.hover_part = None;
+        }
+        self.state.end_interaction(inside, now, reduced);
+        true
+    }
+
+    fn release(model: &gpui::Entity<Self>, inside: bool, window: &mut Window, cx: &mut App) {
+        let (now, reduced) = (cx.background_executor().now(), cx.reduce_motion());
+        if model.update(cx, |m, _| m.finish_interaction(inside, now, reduced)) {
+            window.refresh();
         }
     }
 
@@ -530,7 +561,7 @@ impl RenderOnce for ScrollBar {
         let model = window.use_keyed_state(
             ElementId::from((self.id.clone(), "winui-scrollbar")),
             cx,
-            |_, _| ScrollBarModel::new(),
+            ScrollBarModel::new,
         );
 
         let max_scroll = self.handle.max_offset().y.as_f32().max(0.0);
@@ -669,12 +700,29 @@ impl RenderOnce for ScrollBar {
         let handle_drag = self.handle.clone();
         let active_interaction = interaction.is_some();
         let bounds_and_drag = canvas(
-            move |bounds, _, cx| {
-                if model_bounds.read(cx).bounds != bounds {
+            move |bounds, window, cx| {
+                let prev = model_bounds.read(cx).bounds;
+                if prev != bounds {
                     model_bounds.update(cx, |m, _| m.bounds = bounds);
+                    if prev.size.height != bounds.size.height {
+                        window.request_animation_frame();
+                    }
                 }
             },
             move |bounds, _, window, _| {
+                // Always: a quick release can come before the press is drawn.
+                let model_up = model_global.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                        return;
+                    }
+                    ScrollBarModel::release(
+                        &model_up,
+                        bounds.contains(&event.position),
+                        window,
+                        cx,
+                    );
+                });
                 if !active_interaction {
                     return;
                 }
@@ -682,6 +730,15 @@ impl RenderOnce for ScrollBar {
                 let handle_move = handle_drag.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        ScrollBarModel::release(
+                            &model_move,
+                            bounds.contains(&event.position),
+                            window,
+                            cx,
+                        );
                         return;
                     }
                     let drag = model_move.read(cx).interaction;
@@ -709,27 +766,6 @@ impl RenderOnce for ScrollBar {
                             window.refresh();
                         }
                     }
-                });
-
-                let model_up = model_global.clone();
-                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
-                        return;
-                    }
-                    let now = cx.background_executor().now();
-                    let reduced = cx.reduce_motion();
-                    let inside = bounds.contains(&event.position);
-                    model_up.update(cx, |m, _| {
-                        if m.interaction.is_some() {
-                            m.interaction = None;
-                            m.repeat_task = None;
-                            if !inside {
-                                m.hover_part = None;
-                            }
-                            m.state.end_interaction(inside, now, reduced);
-                        }
-                    });
-                    window.refresh();
                 });
             },
         )
@@ -944,33 +980,32 @@ impl RenderOnce for ScrollBar {
 mod tests {
     use super::*;
     use crate::widgets::draw;
+    use gpui::{Context, Modifiers, Render, size};
+
+    struct ScrollHost {
+        handle: ScrollHandle,
+    }
+
+    impl Render for ScrollHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .w(px(300.0))
+                .h_full()
+                .child(
+                    div()
+                        .id("scroll-host-body")
+                        .size_full()
+                        .track_scroll(&self.handle)
+                        .overflow_y_scroll()
+                        .child(div().w_full().h(px(1200.0))),
+                )
+                .child(ScrollBar::vertical("host-sb", &self.handle).test_selector("host-sb"))
+        }
+    }
 
     #[gpui::test]
     fn scrollbar_drag_arrow_and_track_clicks_move_scroll_handle(cx: &mut gpui::TestAppContext) {
-        use gpui::{Context, Modifiers, Render, prelude::*, size};
-
-        struct ScrollHost {
-            handle: ScrollHandle,
-        }
-
-        impl Render for ScrollHost {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                div()
-                    .relative()
-                    .w(px(300.0))
-                    .h(px(200.0))
-                    .child(
-                        div()
-                            .id("scroll-host-body")
-                            .size_full()
-                            .track_scroll(&self.handle)
-                            .overflow_y_scroll()
-                            .child(div().w_full().h(px(1200.0))),
-                    )
-                    .child(ScrollBar::vertical("host-sb", &self.handle).test_selector("host-sb"))
-            }
-        }
-
         cx.update(|cx| cx.set_reduce_motion(false));
         let (host, cx) = cx.add_window_view(|_, _| ScrollHost {
             handle: ScrollHandle::new(),
@@ -1063,5 +1098,122 @@ mod tests {
             0,
             "zero frames at rest after drag"
         );
+    }
+
+    #[gpui::test]
+    fn scrollbar_releases_interaction_on_deactivation_and_buttonless_move(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (host, cx) = cx.add_window_view(|_, _| ScrollHost {
+            handle: ScrollHandle::new(),
+        });
+        let y = |cx: &mut gpui::VisualTestContext| {
+            cx.read(|cx| host.read(cx).handle.offset().y.as_f32())
+        };
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(300.0), px(200.0)));
+        draw(cx);
+        draw(cx);
+
+        let bar = cx.debug_bounds("host-sb").expect("bar");
+        cx.simulate_mouse_move(bar.center(), None, Modifiers::default());
+        draw(cx);
+        // Hold down-arrow, deactivate without MouseUp: 50 ms repeat must stop.
+        let down_pt = gpui::point(bar.center().x, bar.bottom() - px(6.0));
+        cx.simulate_mouse_down(down_pt, MouseButton::Left, Modifiers::default());
+        draw(cx);
+        let after_click = y(cx);
+        assert!(after_click < 0.0, "initial arrow step ran");
+        cx.deactivate_window();
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+        draw(cx);
+        assert_eq!(y(cx), after_click, "arrow repeat must stop on deactivation");
+
+        // A click whose release comes before the press was drawn.
+        cx.update(|window, _| window.activate_window());
+        cx.update(|window, cx| {
+            let (position, button) = (down_pt, MouseButton::Left);
+            let down = MouseDownEvent {
+                position,
+                button,
+                click_count: 1,
+                ..Default::default()
+            };
+            let up = MouseUpEvent {
+                position,
+                button,
+                click_count: 1,
+                ..Default::default()
+            };
+            window.dispatch_event(gpui::PlatformInput::MouseDown(down), cx);
+            window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+        });
+        let after_click = y(cx);
+        cx.executor().advance_clock(Duration::from_millis(650));
+        draw(cx);
+        assert_eq!(y(cx), after_click, "arrow repeat must stop on release");
+
+        // Hold thumb, then either deactivate or stay active before moving without a button.
+        cx.update(|window, _| window.activate_window());
+        draw(cx);
+        for deactivate in [true, false] {
+            let thumb = cx.debug_bounds("host-sb.thumb").expect("thumb");
+            cx.simulate_mouse_down(thumb.center(), MouseButton::Left, Modifiers::default());
+            draw(cx);
+            if deactivate {
+                cx.deactivate_window();
+                cx.update(|window, _| window.activate_window());
+                draw(cx);
+            }
+            let before = y(cx);
+            cx.simulate_mouse_move(
+                gpui::point(bar.center().x, thumb.center().y + px(80.0)),
+                None,
+                Modifiers::default(),
+            );
+            draw(cx);
+            assert_eq!(
+                y(cx),
+                before,
+                "deactivate={deactivate}: buttonless move dragged thumb"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn scrollbar_updates_track_and_thumb_after_one_step_vertical_resize(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (host, cx) = cx.add_window_view(|_, _| ScrollHost {
+            handle: ScrollHandle::new(),
+        });
+        cx.simulate_resize(size(px(300.0), px(200.0)));
+        draw(cx);
+        draw(cx);
+        host.update(cx, |h, cx| {
+            h.handle.set_offset(gpui::point(px(0.0), px(-40.0)));
+            cx.notify();
+        });
+        draw(cx);
+        while cx.update(|window, cx| window.simulate_next_frame(cx)) > 0 {
+            draw(cx);
+        }
+
+        // Resize vertically in one step and process only frames the app itself schedules.
+        cx.simulate_resize(size(px(300.0), px(400.0)));
+        while cx.update(|window, cx| window.simulate_next_frame(cx)) > 0 {
+            draw(cx);
+        }
+        let (_, _, lane_top, lane_h) = track_layout(400.0);
+        let (_, expected) = thumb_geometry(400.0, 800.0, -40.0, lane_top, lane_h).expect("thumb");
+        let thumb_h = f32::from(cx.debug_bounds("host-sb.thumb").expect("thumb").size.height);
+        assert!(
+            (thumb_h - expected).abs() < 1.0,
+            "thumb {thumb_h} != {expected}"
+        );
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
     }
 }

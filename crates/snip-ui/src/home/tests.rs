@@ -118,3 +118,32 @@ fn check_update_notice(cx: &mut gpui::TestAppContext, paused: bool) {
         cx.update(|_, cx| assert_eq!(super::Pauses::current(cx).generation, 0));
     }
 }
+
+/// A failed choice may hold Facet open only while its Try again can be seen.
+#[gpui::test]
+fn a_failed_choice_waits_only_while_its_bar_shows(cx: &mut gpui::TestAppContext) {
+    use super::{Choice, Home, OpenProblem, SettingsStore, save_waits};
+    use crate::client::{CoreClient, tests::status};
+    use std::sync::Arc;
+
+    let client = CoreClient::on_pipe("unused".into());
+    let store = SettingsStore::open(None, Box::new(client.clone()));
+    let (home, cx) =
+        cx.add_window_view(move |w, cx| Home::new(Arc::new(client), store, |_, _| {}, w, cx));
+    home.update(cx, |home, cx| {
+        home.show_status(Some(status(None)), cx);
+        home.written(
+            Choice::Online(false),
+            Err(crate::client::unknown_folder()),
+            cx,
+        );
+    });
+    assert!(cx.read(save_waits));
+    home.update(cx, |home, _| {
+        home.open_problem = Some(OpenProblem::ManyFiles)
+    });
+    assert!(!cx.read(save_waits));
+    home.update(cx, |home, _| home.open_problem = None);
+    cx.update(|w, cx| home.update(cx, |home, cx| home.set_shown(false, w, cx)));
+    assert!(!cx.read(save_waits));
+}

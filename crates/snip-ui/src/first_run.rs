@@ -142,6 +142,16 @@ fn key_description(which: Which, s: &Settings) -> &'static str {
     }
 }
 
+struct PendingSave(gpui::WeakEntity<FirstRunPage>);
+
+impl gpui::Global for PendingSave {}
+
+pub(crate) fn save_waits(cx: &gpui::App) -> bool {
+    cx.try_global::<PendingSave>()
+        .and_then(|w| w.0.upgrade())
+        .is_some_and(|p| p.read(cx).problem.is_some())
+}
+
 /// The first-run page's content.
 pub struct FirstRunPage {
     store: SettingsStore,
@@ -206,6 +216,7 @@ impl FirstRunPage {
     /// The window closes without "Done": the choices as they stand are written, as "Done"
     /// writes them. The window closes even when they can't be.
     fn write_on_close(&mut self) {
+        self.problem = None;
         if self.written || self.writing {
             return;
         }
@@ -258,6 +269,8 @@ impl FirstRunPage {
             let e = unknown_folder();
             warn!("first run: choices not written: {e}");
             self.problem = Some(settings_not_written(NOT_SAVED, &e));
+            let weak = cx.entity().downgrade();
+            cx.set_global(PendingSave(weak));
             cx.notify();
             return;
         };
@@ -290,12 +303,15 @@ impl FirstRunPage {
                     Ok(written) => {
                         p.store.settle(Some(written), &[]);
                         p.store.tell_changed();
+                        p.problem = None;
                         p.written = true;
                         window.remove_window();
                     }
                     Err(e) => {
                         warn!("first run: choices not written: {e}");
                         p.problem = Some(settings_not_written(NOT_SAVED, &e));
+                        let weak = cx.entity().downgrade();
+                        cx.set_global(PendingSave(weak));
                         cx.notify();
                     }
                 }

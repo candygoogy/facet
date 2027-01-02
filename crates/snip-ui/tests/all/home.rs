@@ -772,3 +772,40 @@ fn adjacent_toolbar_hover_opens_warm_tooltip_immediately(cx: &mut TestAppContext
         "gap crossing within TIP_WARM_WINDOW opens warm tooltip under reduced motion too"
     );
 }
+
+#[gpui::test]
+fn idle_window_cools_tooltip_delay_after_handoff_expires_without_extra_draw(
+    app: &mut TestAppContext,
+) {
+    let core = FakeCore::start();
+    for reduced in [false, true] {
+        let cx = open(
+            app,
+            core.link(),
+            settings(&format!("tip-cool-{reduced}"), false),
+        );
+        cx.update(|_, cx| cx.set_reduce_motion(reduced));
+        rest_on_new_then_leave(cx);
+        if !reduced {
+            cx.executor().advance_clock(tooltip::TIP_FADE);
+            draw(cx);
+            assert_eq!(tip_opacity(cx), None);
+            while cx.update(|w, cx| w.simulate_next_frame(cx)) > 0 {
+                draw(cx);
+            }
+        }
+        // Advance past the 320 ms warm window and pump only frames the app itself scheduled.
+        cx.executor().advance_clock(tooltip::TIP_WARM_WINDOW);
+        cx.run_until_parked();
+        while cx.update(|w, cx| w.simulate_next_frame(cx)) > 0 {
+            draw(cx);
+        }
+        let full = cx
+            .debug_bounds(home::mode_selector(ModeName::FullScreen))
+            .unwrap();
+        cx.simulate_mouse_move(full.center(), None, Modifiers::default());
+        cx.executor().advance_clock(tooltip::TIP_WARM_DELAY);
+        draw(cx);
+        assert_eq!(tip_opacity(cx), None, "reduced={reduced}");
+    }
+}

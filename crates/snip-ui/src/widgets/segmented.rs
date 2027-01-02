@@ -270,7 +270,7 @@ impl Segmented {
                     }),
             )
             .children({
-                let delay = tip_delay_in(cx);
+                let delay = tip_delay_in(window, cx);
                 self.segments.into_iter().enumerate().map(move |(ix, s)| {
                     render_segment(
                         ix,

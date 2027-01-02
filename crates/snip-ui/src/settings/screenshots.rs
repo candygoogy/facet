@@ -470,6 +470,35 @@ fn folder_more(
         .into_any_element()
 }
 
+fn apply_folder_result(model: &Entity<Model>, created: &std::io::Result<()>, cx: &mut App) {
+    match created {
+        Ok(()) => model.update(cx, |m, cx| {
+            m.clear_action_problem(super::shortcuts::ActionError::Folder, cx);
+        }),
+        Err(e) => {
+            tracing::warn!(
+                code = e.raw_os_error(),
+                "settings: cannot create screenshots folder"
+            );
+            let message = match Cause::of(e) {
+                Cause::NoAccess => "Facet can\u{2019}t create it there. Choose another folder.",
+                Cause::DiskFull => DISK_FULL,
+                Cause::InUse | Cause::Unknown => SEE_THE_LOG,
+            };
+            model.update(cx, |m, cx| {
+                m.action_problem = Some((
+                    super::shortcuts::ActionError::Folder,
+                    Problem {
+                        title: "Couldn\u{2019}t open the folder",
+                        message,
+                    },
+                ));
+                cx.notify();
+            });
+        }
+    }
+}
+
 /// Opens the save folder in Explorer, making it first off the UI thread if it isn't there yet
 /// (Facet would at the first save); one that can't be made says so.
 fn open_folder(model: &Entity<Model>, path: &Path, cx: &mut App) {
@@ -481,28 +510,11 @@ fn open_folder(model: &Entity<Model>, path: &Path, cx: &mut App) {
             .background_executor()
             .spawn(async move { std::fs::create_dir_all(&dir) })
             .await;
-        match created {
-            Ok(()) => {
-                cx.update(|cx| cx.open_with_system(&path));
-            }
-            Err(e) => {
-                tracing::warn!(
-                    code = e.raw_os_error(),
-                    "settings: cannot create screenshots folder"
-                );
-                let message = match Cause::of(&e) {
-                    Cause::NoAccess => "Facet can\u{2019}t create it there. Choose another folder.",
-                    Cause::DiskFull => DISK_FULL,
-                    Cause::InUse | Cause::Unknown => SEE_THE_LOG,
-                };
-                let _ = model.update(cx, |m, cx| {
-                    m.action_problem = Some(Problem {
-                        title: "Couldn\u{2019}t open the folder",
-                        message,
-                    });
-                    cx.notify();
-                });
-            }
+        if let Some(model) = model.upgrade() {
+            cx.update(|cx| apply_folder_result(&model, &created, cx));
+        }
+        if created.is_ok() {
+            cx.update(|cx| cx.open_with_system(&path));
         }
     })
     .detach();
@@ -528,6 +540,12 @@ fn a_folder_error_leaves_try_again_for_an_unsaved_change(cx: &mut gpui::TestAppC
     draw(cx);
     assert!(cx.debug_bounds(RETRY_SELECTOR).is_some());
     assert!(cx.debug_bounds("settings-action").is_some());
+
+    // Succeeding on folder retry clears only the folder bar, preserving the unsaved-change retry.
+    cx.update(|_, cx| apply_folder_result(&model, &Ok(()), cx));
+    draw(cx);
+    assert!(cx.debug_bounds("settings-action").is_none());
+    assert!(cx.debug_bounds(RETRY_SELECTOR).is_some());
 
     model.update(cx, |m, cx| m.retry_write(cx));
     draw(cx);

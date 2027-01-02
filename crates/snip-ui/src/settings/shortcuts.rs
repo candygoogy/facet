@@ -361,6 +361,13 @@ pub(crate) struct Recording {
     listening: Box<dyn Listening>,
 }
 
+/// What failed, so that only its own success takes the message away.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ActionError {
+    Folder,
+    Keyboard,
+}
+
 impl Model {
     /// A click on a shortcut: starts recording it, or stops if it was recording.
     fn toggle_recording(&mut self, which: Which, cx: &mut Context<Self>) {
@@ -374,13 +381,19 @@ impl Model {
     fn start_recording(&mut self, which: Which, cx: &mut Context<Self>) {
         let (keys, events) = unbounded();
         let listening = match (self.key_source)(keys) {
-            Ok(l) => l,
+            Ok(l) => {
+                self.clear_action_problem(ActionError::Keyboard, cx);
+                l
+            }
             Err(e) => {
                 warn!("settings: cannot listen to the keyboard: {e}");
-                self.action_problem = Some(Problem {
-                    title: "Couldn\u{2019}t listen to the keyboard",
-                    message: "Select the shortcut again to try once more.",
-                });
+                self.action_problem = Some((
+                    ActionError::Keyboard,
+                    Problem {
+                        title: "Couldn\u{2019}t listen to the keyboard",
+                        message: "Select the shortcut again to try once more.",
+                    },
+                ));
                 cx.notify();
                 return;
             }
@@ -614,12 +627,15 @@ pub(super) fn key_status(
 ) -> (Option<HeroState>, &'static str) {
     use HeroState::{Active, Attention, Off, Paused};
     let shortcut = s.shortcuts.screenshot;
+    let always_active = Some(shortcut) == Which::Screenshot.default_shortcut()
+        && s.shortcuts.always_win_shift_s
+        && always_on
+        && setup_done == Some(true);
     if core_down {
         return (Some(Attention), NOT_RUNNING_TITLE);
     }
     if !s.shortcuts.take_screenshot_key {
-        // Windows then opens the key's link, which "Always use this tool" sends to Facet.
-        let line = if s.shortcuts.always_win_shift_s {
+        let line = if always_active {
             "Still opens Facet via Always use this tool"
         } else {
             "Left to Windows (switch below is off)"
@@ -640,16 +656,10 @@ pub(super) fn key_status(
     match paused {
         None => (None, "Checking\u{2026}"),
         Some(true) => (Some(Paused), "Paused"),
-        Some(false)
-            if Some(shortcut) == Which::Screenshot.default_shortcut()
-                && s.shortcuts.always_win_shift_s
-                && always_on =>
-        {
-            (
-                Some(Active),
-                "Active everywhere, including administrator windows",
-            )
-        }
+        Some(false) if always_active => (
+            Some(Active),
+            "Active everywhere, including administrator windows",
+        ),
         Some(false) if Some(shortcut) == Which::Screenshot.default_shortcut() => {
             (Some(Active), "Active, except over administrator windows")
         }
@@ -681,6 +691,7 @@ fn shortcut_actions(
     which: Which,
     recording: bool,
     changed: bool,
+    window: &Window,
     cx: &App,
 ) -> (InlineReveal, InlineReveal) {
     let stop = model.clone();
@@ -698,7 +709,7 @@ fn shortcut_actions(
     let reset = div()
         .id(ElementId::from((ElementId::from(which.key()), "reset-tip")))
         .tooltip(crate::widgets::tooltip::tip(tip))
-        .tooltip_show_delay(crate::widgets::tooltip::tip_delay_in(cx))
+        .tooltip_show_delay(crate::widgets::tooltip::tip_delay_in(window, cx))
         .child(
             PushButton::new(ElementId::from((ElementId::from(which.key()), "reset")))
                 .kind(ButtonKind::Subtle)
@@ -727,7 +738,7 @@ fn shortcut_actions(
 
 /// The summary card: "Screenshot shortcut", where it stands, its clickable big keycaps
 /// (rebind inline, cancel, reset to default), and the switch that takes it over from Windows.
-fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
+fn summary(model: &Entity<Model>, m: &Model, window: &Window, cx: &App) -> AnyElement {
     let s = m.settings();
     let which = Which::Screenshot;
     let rec_state = m.recording_state(which);
@@ -785,7 +796,7 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
             animated_caps(m, which, caps)
         }
     };
-    let (cancel, reset) = shortcut_actions(model, which, recording, value != default, cx);
+    let (cancel, reset) = shortcut_actions(model, which, recording, value != default, window, cx);
     let take_model = model.clone();
     let take_on = s.shortcuts.take_screenshot_key;
     let keys_value = keys_spoken_value(value, rec_state);
@@ -980,7 +991,7 @@ impl RenderOnce for KeysButton {
         } else {
             self.inner
         };
-        let delay = crate::widgets::tooltip::tip_delay_in(cx);
+        let delay = crate::widgets::tooltip::tip_delay_in(window, cx);
         let listening = self.listening;
         div()
             .id(id)
@@ -1013,7 +1024,13 @@ impl RenderOnce for KeysButton {
 
 /// A shortcut's card: its keys (click to record), Reset once they differ from the default,
 /// and the switch that takes the key from Windows.
-fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which, cx: &App) -> AnyElement {
+fn shortcut_card(
+    model: &Entity<Model>,
+    m: &Model,
+    which: Which,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
     let s = m.settings();
     let state = m.recording_state(which);
     let description: SharedString = match state {
@@ -1074,7 +1091,7 @@ fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which, cx: &App) -> An
         }
     };
 
-    let (cancel, reset) = shortcut_actions(model, which, recording, value != default, cx);
+    let (cancel, reset) = shortcut_actions(model, which, recording, value != default, window, cx);
     let mut card = SettingsCard::new(
         ElementId::from((ElementId::from(which.key()), "card")),
         which.title(),
@@ -1169,7 +1186,7 @@ fn always_card(model: &Entity<Model>, m: &Model) -> AnyElement {
         .into_any_element()
 }
 
-pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
+pub(super) fn page(model: &Entity<Model>, window: &Window, cx: &App) -> Vec<AnyElement> {
     let m = model.read(cx);
     let s = m.settings();
     let mut out = Vec::new();
@@ -1180,11 +1197,11 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         }
         .into_any_element(),
     );
-    out.push(summary(model, m, cx));
+    out.push(summary(model, m, window, cx));
 
     out.push(section_header("Other shortcuts", false, cx));
     for which in Which::shown(s).filter(|w| *w != Which::Screenshot) {
-        out.push(shortcut_card(model, m, which, cx));
+        out.push(shortcut_card(model, m, which, window, cx));
         if which == Which::ColorPicker {
             out.push(
                 PowerToysNote {
@@ -1308,6 +1325,58 @@ mod tests {
         window.update(|w, _| w.remove_window());
         assert!(stopped.get());
         assert!(cx.read(|cx| model.read(cx).recording.is_none()));
+    }
+
+    #[gpui::test]
+    fn retrying_keyboard_capture_clears_only_its_own_action_error(cx: &mut gpui::TestAppContext) {
+        use super::super::{Change, unknown_folder};
+        use crate::client::{CoreClient, SettingsStore};
+        use gpui::AppContext as _;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        struct Dummy(Sender<RecorderEvent>);
+        impl Listening for Dummy {
+            fn end(self: Box<Self>) {
+                drop(self.0);
+            }
+        }
+
+        let client = CoreClient::on_pipe("unused".into());
+        let store = SettingsStore::open(None, Box::new(client.clone()));
+        let model = cx.new(|_| Model::new(Arc::new(client), store));
+        let fail_once = Arc::new(AtomicBool::new(true));
+        model.update(cx, |m, cx| {
+            let change = Change::Other(Arc::new(|s| s.general.tray_icon = true));
+            m.not_written(&unknown_folder(), Some(vec![change]));
+            m.key_source = Rc::new(move |keys| {
+                if fail_once.swap(false, Ordering::Relaxed) {
+                    Err("hook failed".into())
+                } else {
+                    Ok(Box::new(Dummy(keys)))
+                }
+            });
+            m.start_recording(Which::Screenshot, cx);
+            assert!(m.action_problem.is_some() && m.retry.is_some());
+            // Retry succeeds and Esc cancels: keyboard error clears, write retry stays.
+            m.start_recording(Which::Screenshot, cx);
+            m.stop_recording(cx);
+            assert!(m.action_problem.is_none());
+            assert!(m.retry.is_some());
+            // A folder error is unaffected by a later keyboard capture success.
+            m.action_problem = Some((
+                ActionError::Folder,
+                Problem {
+                    title: "f",
+                    message: "m",
+                },
+            ));
+            m.start_recording(Which::Screenshot, cx);
+            m.stop_recording(cx);
+            assert!(matches!(m.action_problem, Some((ActionError::Folder, _))));
+        });
     }
 
     #[test]

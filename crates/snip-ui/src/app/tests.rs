@@ -1,4 +1,4 @@
-use gpui::{Context, IntoElement, Render, TestAppContext, div};
+use gpui::{Context, IntoElement, Render, TestAppContext, VisualContext as _, div};
 
 use super::*;
 
@@ -284,6 +284,150 @@ fn quitting_keeps_a_failed_save_for_its_retry(cx: &mut TestAppContext) {
             assert!(state(cx).2);
         }
         drop(model);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+struct OnlineCore;
+impl crate::client::CoreLink for OnlineCore {
+    fn send(&self, _: snip_ipc::Request) -> Result<snip_ipc::Reply, snip_ipc::IpcError> {
+        Ok(crate::client::tests::status(None))
+    }
+    fn start_if_needed(&self) -> bool {
+        false
+    }
+}
+
+/// Clicking without running the background executor lets a test send Uninstall mid-write.
+fn click_now(view: &mut gpui::VisualTestContext, at: gpui::Point<gpui::Pixels>) {
+    view.update(|window, cx| {
+        let _ = window.dispatch_event(
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                position: at,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        let _ = window.dispatch_event(
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                position: at,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+    });
+}
+
+fn open_save_window(
+    cx: &mut TestAppContext,
+    is_home: bool,
+    store: SettingsStore,
+) -> (gpui::AnyWindowHandle, &mut gpui::VisualTestContext) {
+    let view = if is_home {
+        let (_, v) = cx.add_window_view(|w, cx| {
+            crate::home::Home::new(Arc::new(OnlineCore), store, |_, _| {}, w, cx)
+                .clipboard_with(|| false)
+        });
+        v.simulate_resize(gpui::size(gpui::px(600.), gpui::px(520.)));
+        v
+    } else {
+        let (_, v) = cx.add_window_view(|w, cx| crate::first_run::FirstRunPage::new(store, w, cx));
+        v.simulate_resize(gpui::size(gpui::px(660.), gpui::px(820.)));
+        v
+    };
+    crate::widgets::draw(view);
+    crate::widgets::draw(view);
+    (view.window_handle(), view)
+}
+
+#[gpui::test]
+fn quitting_keeps_home_and_welcome_failed_saves_for_retry(cx: &mut TestAppContext) {
+    let dir = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join(format!("quit-home-welcome-save-{}", std::process::id()));
+    let path = dir.join("settings.toml");
+    for (is_home, quit_first) in [(true, true), (true, false), (false, true), (false, false)] {
+        std::fs::create_dir_all(&path).unwrap();
+        let store = SettingsStore::open(Some(path.clone()), Box::new((*test_core()).clone()));
+        cx.update(|cx| {
+            install(
+                Theme::standard(false, [0; 3]),
+                test_core(),
+                STAY,
+                false,
+                false,
+                cx,
+            );
+            cx.set_reduce_motion(true);
+        });
+        let extra = cx.add_window(|_, _| Blank);
+        let (handle, view) = open_save_window(cx, is_home, store);
+        let (trigger, bar, retry) = if is_home {
+            (
+                crate::home::BAR_SECOND_SELECTOR,
+                crate::home::NOT_SAVED_SELECTOR,
+                crate::home::BAR_FIRST_SELECTOR,
+            )
+        } else {
+            (
+                crate::first_run::DONE_SELECTOR,
+                crate::first_run::PROBLEM_SELECTOR,
+                crate::first_run::DONE_SELECTOR,
+            )
+        };
+        let at = view.debug_bounds(trigger).expect(trigger).center();
+        let hold = (is_home && quit_first)
+            .then(|| view.update(|_, cx| crate::home::OnlineWrite::begin(cx)));
+        if quit_first {
+            click_now(view, at);
+            view.update(|_, cx| take_ask(Ask::Uninstall, cx));
+            drop(hold);
+        } else {
+            view.simulate_click(at, gpui::Modifiers::default());
+        }
+        crate::widgets::draw(view);
+        for _ in 0..2 {
+            view.update(|_, cx| {
+                take_ask(Ask::Uninstall, cx);
+                assert!(!cx.global::<State>().ending, "home={is_home} {quit_first}");
+                assert!(can_launch(cx));
+            });
+        }
+        assert!(view.debug_bounds(bar).is_some());
+        if is_home {
+            assert!(view.debug_bounds(crate::home::ONLINE_SELECTOR).is_none());
+        }
+        if quit_first {
+            std::fs::remove_dir(&path).unwrap();
+            let again = view.debug_bounds(retry).expect(retry).center();
+            view.simulate_click(again, gpui::Modifiers::default());
+            cx.run_until_parked();
+            let saved = snip_settings::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert!(if is_home {
+                saved.general.online == snip_settings::Online::Off
+            } else {
+                saved.general.first_run_done
+            });
+            std::fs::remove_file(&path).unwrap();
+            cx.update(|cx| take_ask(Ask::Uninstall, cx));
+            assert!(state(cx).2);
+            if is_home {
+                handle.update(cx, |_, w, _| w.remove_window()).unwrap();
+            }
+        } else {
+            if !is_home {
+                assert!(view.simulate_close());
+            }
+            handle.update(cx, |_, w, _| w.remove_window()).unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| take_ask(Ask::Uninstall, cx));
+            assert!(state(cx).2);
+        }
+        close(cx, extra);
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

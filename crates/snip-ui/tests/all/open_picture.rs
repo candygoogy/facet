@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gpui::{
     Entity, ExternalPaths, FileDropEvent, InputEvent as _, KeyDownEvent, Keystroke, Modifiers,
-    TestAppContext, VisualTestContext, point, px,
+    TestAppContext, VisualContext as _, VisualTestContext, point, px,
 };
 use snip_ipc::{IpcError, OpenFailure, Reply, Request};
 use snip_ui::client::{CoreLink, SettingsStore};
@@ -621,4 +621,77 @@ fn timeout_and_busy_do_not_report_file_as_damaged(cx: &mut TestAppContext) {
     draw(cx);
     assert!(there(cx, home::OPEN_PROBLEM_SELECTOR));
     assert!(!there(cx, home::TRY_AGAIN_SELECTOR));
+}
+
+fn tooltip_home<'a>(
+    app: &'a mut TestAppContext,
+    core: &Arc<ScriptCore>,
+    path: &std::path::Path,
+    wait: Option<async_channel::Receiver<()>>,
+) -> &'a mut gpui::VisualTestContext {
+    let store = SettingsStore::open(Some(path.to_path_buf()), Box::new(Quiet));
+    let core = Arc::clone(core) as Arc<dyn CoreLink>;
+    let (_, cx) = app.add_window_view(move |w, cx| {
+        let h = Home::new(core, store, |_, _| {}, w, cx)
+            .clipboard_with(|| false)
+            .pick_file_with(|_| Some(PathBuf::from(r"D:\Photos\Shot.png")));
+        if let Some(rx) = wait {
+            h.open_wait_with(rx)
+        } else {
+            h
+        }
+    });
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    draw(cx);
+    cx
+}
+
+#[gpui::test]
+fn closing_home_with_an_open_tooltip_does_not_leave_later_windows_warm(app: &mut TestAppContext) {
+    use snip_ui::widgets::tooltip;
+
+    let (tx, rx) = async_channel::bounded(1);
+    let core = ScriptCore::new(Reply::Ok);
+    let (_dir, path) = common::scratch(
+        "open-picture",
+        "tip-close",
+        Some("[general]\nonline = \"off\"\n"),
+    );
+    app.update(snip_ui::init_keyboard);
+    let first = tooltip_home(app, &core, &path, Some(rx));
+    first.update(|w, _| w.activate_window());
+    draw(first);
+    click(first, home::OPEN_PICTURE_SELECTOR);
+    let gear = first.debug_bounds(home::SETTINGS_SELECTOR).expect("gear");
+    first.simulate_mouse_move(gear.center(), None, Modifiers::default());
+    first.executor().advance_clock(tooltip::tip_delay());
+    draw(first);
+    first.executor().advance_clock(tooltip::TIP_FADE);
+    draw(first);
+    assert_eq!(first.update(|w, cx| tooltip::tip_opacity(w, cx)), Some(1.0));
+
+    // A second window must not start tooltips at 16 ms while the first window's tooltip is open.
+    let other = tooltip_home(app, &core, &path, None);
+    let pt = other.debug_bounds(home::NEW_SELECTOR).unwrap().center();
+    other.simulate_mouse_move(pt, None, Modifiers::default());
+    other.executor().advance_clock(tooltip::TIP_WARM_DELAY);
+    draw(other);
+    assert_eq!(other.update(|w, cx| tooltip::tip_opacity(w, cx)), None);
+    other
+        .window_handle()
+        .update(app, |_, w, _| w.remove_window())
+        .unwrap();
+    app.run_until_parked();
+
+    // Release slow open so the first Home closes with its tooltip open; a reopened one stays cold.
+    tx.try_send(()).unwrap();
+    app.run_until_parked();
+    assert!(app.windows().is_empty());
+    app.executor().advance_clock(tooltip::TIP_WARM_WINDOW);
+    let reopened = tooltip_home(app, &core, &path, None);
+    let pt = reopened.debug_bounds(home::NEW_SELECTOR).unwrap().center();
+    reopened.simulate_mouse_move(pt, None, Modifiers::default());
+    reopened.executor().advance_clock(tooltip::TIP_WARM_DELAY);
+    draw(reopened);
+    assert_eq!(reopened.update(|w, cx| tooltip::tip_opacity(w, cx)), None);
 }

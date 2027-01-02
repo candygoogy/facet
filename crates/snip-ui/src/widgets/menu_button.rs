@@ -172,7 +172,7 @@ impl MenuButton {
         } else {
             0.
         };
-        let delay = tip_delay_in(cx);
+        let delay = tip_delay_in(window, cx);
         let fg = if split || p.high_contrast && (hovered || is_pressed || (standard && open)) {
             p.on_accent
         } else if is_pressed {
@@ -426,5 +426,45 @@ mod tests {
         cx.simulate_keystrokes("up");
         draw(cx);
         assert!(cx.debug_bounds("capture").is_some());
+    }
+
+    #[gpui::test]
+    fn alt_space_propagates_past_focused_menu_button_and_open_menu(cx: &mut TestAppContext) {
+        struct KeyHost(gpui::Entity<MenuBtnHost>, Rc<Cell<u32>>);
+        impl Render for KeyHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let alt_spaces = Rc::clone(&self.1);
+                div()
+                    .on_key_down(move |e: &gpui::KeyDownEvent, _, _| {
+                        if e.keystroke.key == "space" && e.keystroke.modifiers.alt {
+                            alt_spaces.set(alt_spaces.get() + 1);
+                        }
+                    })
+                    .child(self.0.clone())
+            }
+        }
+        cx.update(|cx| {
+            crate::app::init_keyboard(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (picked, alt_spaces) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let inner = cx.new(|_| MenuBtnHost {
+                picked: Rc::clone(&picked),
+            });
+            KeyHost(inner, Rc::clone(&alt_spaces))
+        });
+        draw(cx);
+        cx.simulate_keystrokes("tab alt-space");
+        draw(cx);
+        assert!(cx.debug_bounds("run").is_none());
+        assert_eq!(alt_spaces.get(), 1);
+        cx.simulate_keystrokes("space alt-space");
+        draw(cx);
+        assert!(cx.debug_bounds("run").is_some());
+        assert_eq!((picked.get(), alt_spaces.get()), (0, 2));
+        cx.simulate_keystrokes("space");
+        draw(cx);
+        assert_eq!(picked.get(), 1);
     }
 }

@@ -192,6 +192,7 @@ pub(super) struct PopupSlot {
     // A closed popup can still be fading. Keep its motion here so a new press can reverse it.
     motion: MenuMotion,
     bounds: Rc<Cell<Bounds<Pixels>>>,
+    popup_bounds: Rc<Cell<Bounds<Pixels>>>,
     hovered_ix: Option<usize>,
     focused_ix: Option<usize>,
     menu_focus: FocusHandle,
@@ -208,6 +209,7 @@ impl PopupSlot {
             open: None,
             motion: MenuMotion::GONE,
             bounds: Rc::default(),
+            popup_bounds: Rc::default(),
             hovered_ix: None,
             focused_ix: None,
             menu_focus: cx.focus_handle(),
@@ -430,6 +432,9 @@ fn menu_key(
     let key = e.keystroke.key.as_str();
     let focused = slot.read(cx).focused_ix;
     match key {
+        "left" if e.keystroke.modifiers == gpui::Modifiers::alt() => {
+            dismiss(slot, true, window, cx);
+        }
         "escape" | "tab" => {
             if key == "escape" {
                 cx.stop_propagation();
@@ -443,6 +448,9 @@ fn menu_key(
             dismiss(slot, false, window, cx);
         }
         "enter" | "space" => {
+            if key == "space" && e.keystroke.modifiers.alt {
+                return;
+            }
             cx.stop_propagation();
             if let Some(Some(pick)) = focused.and_then(|ix| items.get(ix)) {
                 pick.run(slot, window, cx);
@@ -747,6 +755,9 @@ impl Popup {
                 window.refresh();
             })
             .on_key_down(move |e, window, cx| {
+                if e.keystroke.key == "space" && e.keystroke.modifiers.alt {
+                    return;
+                }
                 let last = match e.keystroke.key.as_str() {
                     "enter" | "space" | "down" => false,
                     "up" => true,
@@ -799,9 +810,37 @@ impl Popup {
             this.child(focus_ring(RADIUS_CONTROL, &palette(cx)))
         });
         let bounds = slot.bounds.clone();
-        let measure = canvas(move |b, _, _| bounds.set(b), |_, (), _, _| {})
-            .absolute()
-            .inset_0();
+        let popup_bounds = slot.popup_bounds.clone();
+        let open = slot.open.is_some();
+        let gone = slot.motion.gone(cx.background_executor().now());
+        let closing = !open && slot.motion != MenuMotion::GONE && !gone;
+        let scroll_slot = self.slot.clone();
+        let on_scroll = move |e: &gpui::ScrollEvent, phase, window: &mut Window, cx: &mut App| {
+            let d = e.delta.pixel_delta(window.line_height());
+            if phase == gpui::DispatchPhase::Capture
+                && d.y != px(0.)
+                && (!e.delta.precise() || d.x.abs() <= d.y.abs())
+                && !window.has_active_prompt()
+                && !popup_bounds.get().contains(&e.position)
+            {
+                dismiss(&scroll_slot, false, window, cx);
+                window.refresh();
+            }
+        };
+        let measure = canvas(
+            move |b, _, _| {
+                if !closing {
+                    bounds.set(b)
+                }
+            },
+            move |_, (), window, _| {
+                if open {
+                    window.on_mouse_event(on_scroll);
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
         let base = if self.opening == Opening::Command {
             div().child(trigger.child(measure))
         } else {
@@ -1042,11 +1081,21 @@ impl Popup {
                     .border_color(surface_stroke),
             );
 
+        let popup_bounds = snap.popup_bounds.clone();
+        let track_popup = canvas(
+            // Only what shows while the list still unrolls.
+            move |b, w, _| popup_bounds.set(b.intersect(&w.content_mask().bounds)),
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0();
         let body = if scrollable {
             // The overlay scrollbar is a sibling. A press on it is still inside the menu.
             div()
                 .relative()
-                .when(!leaving, |this| this.on_mouse_down_out(close_outside))
+                .when(!leaving, |this| {
+                    this.on_mouse_down_out(close_outside).child(track_popup)
+                })
                 .child(SmoothScroll::new(
                     ElementId::from((id.clone(), "scroll")),
                     menu_scroll,
@@ -1058,8 +1107,10 @@ impl Popup {
                 ))
                 .into_any_element()
         } else {
-            body.when(!leaving, |this| this.on_mouse_down_out(close_outside))
-                .into_any_element()
+            body.when(!leaving, |this| {
+                this.on_mouse_down_out(close_outside).child(track_popup)
+            })
+            .into_any_element()
         };
 
         (body, height)
@@ -1269,22 +1320,13 @@ impl FacetSelect {
         };
         // The bevel, ink and fill grey together over 167 ms, as on a push button.
         let grey = amount("greyed", self.disabled);
-        let (mut fill, pressed) = self.fill(hovered, is_pressed, &p, window, cx);
-        if !quiet {
-            fill = mix(fill, p.ctrl_disabled, grey);
-        }
-        fill = fill.blend(p.accent.opacity(p.accent_soft.a * armed_mix));
-        let highlighted = p.high_contrast && (hovered || is_pressed);
-        let label_live = if highlighted {
-            p.on_accent
-        } else if is_pressed {
-            p.text_secondary
-        } else if armed {
-            p.accent_text
-        } else {
-            p.text
-        };
-        let label_colour = mix(label_live, p.text_disabled, grey);
+        let (base_fill, pressed) = self.fill(hovered, is_pressed, &p, window, cx);
+        let (fill, label_colour, chevron_colour) = self.field_colours(
+            &p,
+            base_fill,
+            (hovered, is_pressed, armed),
+            (armed_mix, grey),
+        );
         let raised = 1.0 - grey;
         let chevron_y = chevron_dip(id, is_pressed, window, cx);
 
@@ -1322,16 +1364,35 @@ impl FacetSelect {
                     .relative()
                     .top(px(chevron_y))
                     .when(quiet, |this| this.ml(px(2.0)))
-                    .text_color(mix(
-                        if highlighted {
-                            p.on_accent
-                        } else {
-                            p.text_secondary
-                        },
-                        p.text_disabled,
-                        grey,
-                    )),
+                    .text_color(chevron_colour),
             )
+    }
+
+    fn field_colours(
+        &self,
+        p: &Palette,
+        mut fill: Hsla,
+        (hovered, is_pressed, armed): (bool, bool, bool),
+        (armed_mix, grey): (f32, f32),
+    ) -> (Hsla, Hsla, Hsla) {
+        if self.dial_fraction.is_none() {
+            fill = mix(fill, p.ctrl_disabled, grey);
+        }
+        let lit = p.high_contrast && !self.disabled && (hovered || is_pressed || armed);
+        fill = match (p.high_contrast, armed && !self.disabled) {
+            (true, true) => p.accent,
+            (true, false) => fill,
+            (false, _) => fill.blend(p.accent.opacity(p.accent_soft.a * armed_mix)),
+        };
+        let label = match (lit, is_pressed, armed) {
+            (true, _, _) => p.on_accent,
+            (false, true, _) => p.text_secondary,
+            (false, false, true) => p.accent_text,
+            (false, false, false) => p.text,
+        };
+        let chev = if lit { p.on_accent } else { p.text_secondary };
+        let greyed = |ink| mix(ink, p.text_disabled, grey);
+        (fill, greyed(label), greyed(chev))
     }
 
     fn frame(

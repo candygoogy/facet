@@ -420,3 +420,163 @@ fn menu_trigger_exposes_click_expand_and_collapse(cx: &mut gpui::TestAppContext)
         assert!(node.supports_action(action), "{action:?}");
     }
 }
+
+#[gpui::test]
+fn high_contrast_armed_delay_keeps_contrast_at_rest_and_hover(cx: &mut gpui::TestAppContext) {
+    use crate::widgets::a11y::{capture_in_render, contrast_ratio, windows_contrast_themes};
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    capture_in_render(cx, |window, cx| {
+        for (name, hc) in windows_contrast_themes() {
+            let p = Palette::high_contrast(&hc);
+            let delay = FacetSelect::new(name, "Delay").delay(0.3);
+            for hovered in [false, true] {
+                let (base, _) = delay.fill(hovered, false, &p, window, cx);
+                let (bg, label, chev) =
+                    delay.field_colours(&p, base, (hovered, false, true), (1.0, 0.0));
+                assert!(contrast_ratio(label, bg.into()) >= 4.5, "{name} {hovered}");
+                assert!(contrast_ratio(chev, bg.into()) >= 4.5, "{name} {hovered}");
+            }
+        }
+    });
+}
+
+#[gpui::test]
+fn alt_space_propagates_past_focused_select_and_open_list(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext as _;
+
+    struct KeyHost(Entity<ScrollSelectHost>, Rc<Cell<usize>>);
+    impl gpui::Render for KeyHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let alt_spaces = Rc::clone(&self.1);
+            div()
+                .size_full()
+                .on_key_down(move |e: &KeyDownEvent, _, _| {
+                    if e.keystroke.key == "space" && e.keystroke.modifiers.alt {
+                        alt_spaces.set(alt_spaces.get() + 1);
+                    }
+                })
+                .child(self.0.clone())
+        }
+    }
+
+    cx.update(|cx| {
+        crate::app::init_keyboard(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (picks, alt_spaces) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let (_, cx) = cx.add_window_view(|_, cx| {
+        let inner = cx.new(|_| ScrollSelectHost {
+            count: 4,
+            selected: 0,
+            picks: Rc::clone(&picks),
+        });
+        KeyHost(inner, Rc::clone(&alt_spaces))
+    });
+    draw(cx);
+    cx.simulate_keystrokes("tab alt-space");
+    draw(cx);
+    assert!(cx.debug_bounds("scroll-combo-list").is_none());
+    assert_eq!(alt_spaces.get(), 1);
+    cx.simulate_keystrokes("space down alt-space");
+    draw(cx);
+    assert!(cx.debug_bounds("scroll-combo-list").is_some());
+    assert_eq!((picks.get(), alt_spaces.get()), (0, 2));
+    cx.simulate_keystrokes("space");
+    draw(cx);
+    assert!(cx.debug_bounds("scroll-combo-list").is_none());
+    assert_eq!(picks.get(), 1);
+}
+
+#[gpui::test]
+fn outside_page_scroll_closes_list_returns_focus_and_scrolls_page(cx: &mut gpui::TestAppContext) {
+    use gpui::{
+        AppContext as _, Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, size,
+    };
+
+    struct ScrollPageHost(ScrollHandle, Entity<ScrollSelectHost>);
+    impl gpui::Render for ScrollPageHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .w(px(420.))
+                .h_full()
+                .child(SmoothScroll::new(
+                    "page-scroll",
+                    &self.0,
+                    div()
+                        .id("page-body")
+                        .size_full()
+                        .track_scroll(&self.0)
+                        .overflow_y_scroll()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(1200.))
+                                .pt(px(40.))
+                                .child(self.1.clone()),
+                        ),
+                ))
+        }
+    }
+
+    cx.update(|cx| {
+        crate::app::init_keyboard(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (host, cx) = cx.add_window_view(|_, cx| {
+        let inner = cx.new(|_| ScrollSelectHost {
+            count: 18,
+            selected: 0,
+            picks: Rc::default(),
+        });
+        ScrollPageHost(ScrollHandle::new(), inner)
+    });
+    cx.simulate_resize(size(px(420.), px(260.)));
+    draw(cx);
+    draw(cx);
+
+    let scroll = |cx: &mut gpui::VisualTestContext, pos, dy| {
+        cx.simulate_mouse_move(pos, None, Modifiers::default());
+        cx.simulate_event(ScrollEvent {
+            position: pos,
+            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        draw(cx);
+    };
+
+    let field = cx.debug_bounds("scroll-combo").expect("field");
+    // While the list still unrolls, only its visible part is the list.
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    cx.simulate_click(field.center(), Modifiers::default());
+    draw(cx);
+    let below = point(field.center().x, field.bottom() + px(60.));
+    scroll(cx, below, -40.);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    draw(cx);
+    assert!(cx.debug_bounds("scroll-combo-list").is_none());
+    host.update(cx, |h, _| h.0.set_offset(Default::default()));
+    draw(cx);
+
+    cx.simulate_click(field.center(), Modifiers::default());
+    draw(cx);
+    let list = cx.debug_bounds("scroll-combo-list").expect("list open");
+
+    // Scrolling inside the long list scrolls the list and leaves it open and the page still.
+    let last_before = cx.debug_bounds("last-option").expect("last").top();
+    scroll(cx, list.center(), -40.);
+    assert!(cx.debug_bounds("scroll-combo-list").is_some());
+    assert!(cx.debug_bounds("last-option").expect("last").top() < last_before);
+    assert_eq!(cx.read(|cx| host.read(cx).0.offset().y), px(0.));
+
+    // Scrolling outside closes the list, scrolls the page past the trigger, and returns focus.
+    scroll(cx, point(list.left() - px(8.), px(120.)), -120.);
+    assert!(cx.debug_bounds("scroll-combo-list").is_none());
+    assert!(cx.read(|cx| host.read(cx).0.offset().y) < px(0.));
+    cx.simulate_keystrokes("space");
+    draw(cx);
+    assert!(cx.debug_bounds("scroll-combo-list").is_some());
+}

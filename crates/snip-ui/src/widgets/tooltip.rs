@@ -20,7 +20,7 @@ use gpui::{
     Animation, AnimationExt as _, AnyElement, AnyView, App, AppContext as _, AvailableSpace,
     Bounds, BoxShadow, Context, Div, Element, ElementId, Global, GlobalElementId, Hsla,
     InspectorElementId, IntoElement, LayoutId, ParentElement as _, Pixels, Point, Position, Render,
-    SharedString, Style, Styled as _, Window, WindowId, deferred, div, px,
+    SharedString, Style, Styled as _, Task, Window, WindowId, deferred, div, px,
 };
 
 use crate::theme::{RADIUS_INNER, TypeRamp as _, palette};
@@ -59,12 +59,14 @@ pub const TIP_WARM_WINDOW: Duration = Duration::from_millis(320);
 /// Near-instant show delay while another tooltip in the same window is warm.
 pub const TIP_WARM_DELAY: Duration = Duration::from_millis(16);
 
-/// Context-aware tooltip show delay: [`TIP_WARM_DELAY`] while a tooltip is currently open or just
-/// dismissed within [`TIP_WARM_WINDOW`], otherwise [`tip_delay`].
-pub(crate) fn tip_delay_in(cx: &App) -> Duration {
-    let now = cx.background_executor().now();
-    let warm = cx.try_global::<Trail>().is_some_and(|t| t.is_warm(now));
-    if warm { TIP_WARM_DELAY } else { tip_delay() }
+/// Context-aware tooltip show delay: [`TIP_WARM_DELAY`] while a tooltip in `window` is
+/// currently open or just dismissed within [`TIP_WARM_WINDOW`], otherwise [`tip_delay`].
+pub(crate) fn tip_delay_in(window: &Window, cx: &App) -> Duration {
+    if is_warm_in(window, cx) {
+        TIP_WARM_DELAY
+    } else {
+        tip_delay()
+    }
 }
 
 /// Above every other deferred layer of a window (menus, pop-ups), as GPUI's own tooltip.
@@ -210,16 +212,17 @@ struct Trail {
     last: Option<Last>,
     painted: Option<(WindowId, f32)>,
     warm_until: Option<(WindowId, Instant)>,
+    cool_task: Option<Task<()>>,
 }
 
 impl Trail {
-    fn is_warm(&self, now: Instant) -> bool {
-        self.last.as_ref().is_some_and(|l| l.gone_at.is_none())
-            || self.warm_until.is_some_and(|(_, until)| now < until)
-    }
-
     fn is_warm_in(&self, window: WindowId, now: Instant) -> bool {
-        self.warm_until.is_some_and(|(w, _)| w == window) && self.is_warm(now)
+        self.last
+            .as_ref()
+            .is_some_and(|l| l.window == window && l.gone_at.is_none() && l.alive.get())
+            || self
+                .warm_until
+                .is_some_and(|(w, until)| w == window && now < until)
     }
 }
 
@@ -246,6 +249,7 @@ fn note_drawn(
         gone_at: None,
     });
     trail.warm_until = Some((id, now + TIP_WARM_WINDOW));
+    trail.cool_task = None;
 }
 
 /// How strongly a tooltip shows in `window`, as last drawn (GPUI's own, or its copy fading
@@ -349,8 +353,25 @@ impl Element for TipTrail {
         let last = trail.last.as_ref().filter(|l| l.window == *id);
         let (drawn, opacity) = (last.map(|l| l.drawn), last.map_or(0.0, |l| l.opacity));
         if *was_open && drawn != Some(true) {
-            trail.warm_until = Some((*id, now + TIP_WARM_WINDOW));
+            let window_id = *id;
+            trail.warm_until = Some((window_id, now + TIP_WARM_WINDOW));
+            let task = window.spawn(cx, async move |cx| {
+                cx.background_executor().timer(TIP_WARM_WINDOW).await;
+                let _ = cx.update(|window, cx| {
+                    let now = cx.background_executor().now();
+                    let trail = cx.default_global::<Trail>();
+                    if trail
+                        .warm_until
+                        .is_some_and(|(w, until)| w == window_id && now >= until)
+                    {
+                        trail.warm_until = None;
+                        window.refresh();
+                    }
+                });
+            });
+            cx.default_global::<Trail>().cool_task = Some(task);
         }
+        let trail = cx.default_global::<Trail>();
         let painted = match (drawn, copy.take()) {
             (Some(true), _) => Some(opacity),
             (Some(false), copy) if !reduced => {

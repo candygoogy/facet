@@ -264,6 +264,7 @@ pub(crate) struct Model {
     /// A reply explicitly lacked audio. Before any reply or when offline, use the file.
     audio_unavailable: bool,
     recording_page: bool,
+    selected_page: Page,
     /// The last frame's page. Before the first frame and while two pages share
     /// the window, any change may need a redraw.
     drawn_page: Cell<Option<Page>>,
@@ -290,7 +291,7 @@ pub(crate) struct Model {
     problem: Option<(Problem, bool)>,
     /// Why the save folder did not open or the keyboard could not be listened to. Apart,
     /// so it never takes the place of a Try again.
-    action_problem: Option<Problem>,
+    action_problem: Option<(shortcuts::ActionError, Problem)>,
     /// The changes the last failed write held, which Try again writes again.
     retry: Option<Vec<Change>>,
     /// Changes shown but not yet handed to a write.
@@ -353,6 +354,7 @@ impl Model {
             held_write: None,
             audio_unavailable: false,
             recording_page: false,
+            selected_page: Page::General,
             drawn_page: Cell::new(None),
             paused: None,
             answered: false,
@@ -628,6 +630,12 @@ impl Model {
         self.follow_updates(cx);
     }
 
+    fn clear_action_problem(&mut self, kind: shortcuts::ActionError, cx: &mut Context<Self>) {
+        if self.action_problem.take_if(|(k, _)| *k == kind).is_some() {
+            cx.notify();
+        }
+    }
+
     // A queued click can be ahead of the file. Retry can write without a click.
     fn open_with_saved(&mut self, before: bool) {
         if self.store.saved().general.open_with != before {
@@ -666,7 +674,7 @@ impl Model {
         }
         self.show_status(reply, cx);
         if !self.core_down
-            && matches!(self.drawn_page.get(), None | Some(Page::General))
+            && self.selected_page == Page::General
             && std::mem::take(&mut self.refresh_open_with)
         {
             self.ask_open_with(cx);
@@ -1201,9 +1209,11 @@ impl SettingsWindow {
                 });
             }
         });
+        let current = shown_pages().nth(page_index(page)).unwrap_or(Page::General);
         model.update(cx, |m, cx| {
+            m.selected_page = current;
             if shown {
-                m.recording_page = page == Some(Page::Recording);
+                m.recording_page = current == Page::Recording;
                 m.follow_updates(cx);
                 m.ask_status(true, cx);
                 m.check_notified(cx);
@@ -1243,9 +1253,11 @@ impl SettingsWindow {
     pub(crate) fn entered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shown = true;
         let first = !std::mem::replace(&mut self.asked, true);
+        let page = shown_pages().nth(self.page_ix).unwrap_or(Page::General);
         self.model.update(cx, |m, cx| {
             m.reload(cx);
-            m.recording_page = shown_pages().nth(self.page_ix) == Some(Page::Recording);
+            m.selected_page = page;
+            m.recording_page = page == Page::Recording;
             m.refresh_open_with = true;
             m.ask_status(first, cx);
             m.check_notified(cx);
@@ -1344,10 +1356,12 @@ impl SettingsWindow {
             self.page_switches += 1;
             self.page_scroll.set_offset(gpui::point(px(0.0), top));
             // A shortcut being recorded belongs to the page left (an open menu goes with it).
+            let page = shown_pages().nth(ix).unwrap_or(Page::General);
             self.model.update(cx, |m, cx| {
                 m.stop_recording(cx);
-                m.recording_page = self.shown && shown_pages().nth(ix) == Some(Page::Recording);
-                m.refresh_open_with = self.shown && shown_pages().nth(ix) == Some(Page::General);
+                m.selected_page = page;
+                m.recording_page = self.shown && page == Page::Recording;
+                m.refresh_open_with = self.shown && page == Page::General;
                 if m.recording_page || m.refresh_open_with {
                     m.ask_status(false, cx);
                 }
@@ -1378,10 +1392,10 @@ impl SettingsWindow {
     }
 
     /// The cards of `page`, under its title.
-    fn body(&self, page: Page, cx: &mut App) -> Vec<AnyElement> {
+    fn body(&self, page: Page, window: &Window, cx: &mut App) -> Vec<AnyElement> {
         match page {
             Page::General => general::page(&self.model, cx),
-            Page::Shortcuts => shortcuts::page(&self.model, cx),
+            Page::Shortcuts => shortcuts::page(&self.model, window, cx),
             Page::Screenshots => screenshots::page(&self.model, cx),
             Page::Recording => recording::page(&self.model, cx),
             Page::Text => text::page(&self.model, cx),
@@ -1391,7 +1405,14 @@ impl SettingsWindow {
 
     /// The page at `ix` going, at `pose`, scrolled by `scroll_y` as it was: drawn under the
     /// new page and deaf to the pointer.
-    fn leaving_page(&self, ix: usize, scroll_y: Pixels, pose: Pose, cx: &mut App) -> AnyElement {
+    fn leaving_page(
+        &self,
+        ix: usize,
+        scroll_y: Pixels,
+        pose: Pose,
+        window: &Window,
+        cx: &mut App,
+    ) -> AnyElement {
         let page = shown_pages().nth(ix).unwrap_or(Page::General);
         div()
             .flex()
@@ -1404,7 +1425,7 @@ impl SettingsWindow {
             .child(lowered(title_block(page, false, cx), pose.offset_y))
             .child(
                 div().flex_1().min_h_0().w_full().overflow_hidden().child(
-                    cards_column(self.body(page, cx))
+                    cards_column(self.body(page, window, cx))
                         .relative()
                         .top(scroll_y + px(pose.offset_y)),
                 ),
@@ -1416,7 +1437,7 @@ impl SettingsWindow {
     /// The bars of what went wrong, each folding in and out on its own.
     fn problems(&self, window: &mut Window, cx: &mut App) -> [Fold; 2] {
         let m = self.model.read(cx);
-        let action = m.action_problem.map(|problem| (problem, false));
+        let action = m.action_problem.map(|(_, problem)| (problem, false));
         [("settings-action", action), (PROBLEM_SELECTOR, m.problem)].map(|(id, problem)| {
             let showing = problem.is_some();
             // The bar keeps its words while it folds away.
@@ -1557,7 +1578,7 @@ impl Render for SettingsWindow {
             },
             |(pose, _)| pose.coming,
         );
-        let body: Vec<AnyElement> = self.body(page, cx);
+        let body: Vec<AnyElement> = self.body(page, window, cx);
         let setup_due = self.model.read(cx).setup_done == Some(false);
         let p = palette(cx);
         let nav = self.nav(rise, cx);
@@ -1614,7 +1635,7 @@ impl Render for SettingsWindow {
         let page_area = posed(page_area, page_pose);
         let leaving = turn.and_then(|(pose, scroll)| {
             pose.going
-                .map(|(ix, going)| self.leaving_page(ix, scroll, going, cx))
+                .map(|(ix, going)| self.leaving_page(ix, scroll, going, window, cx))
         });
         // Plane 2: elevated content layer (`LayerOnMicaBaseAltFillColorDefault`) lifting cleanly
         // off the transparent Mica Alt title bar + sidebar with an 8 px top-left corner and a

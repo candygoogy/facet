@@ -221,7 +221,7 @@ fn render_nav_button(
     let selector = btn.selector;
     let label = btn.label;
     let tip_label = label.clone();
-    let delay = tip_delay_in(cx);
+    let delay = tip_delay_in(window, cx);
     let p_click = pressed_state.clone();
     div()
         .id(id)
@@ -309,7 +309,7 @@ fn render_caption_button(
     bar_id: &ElementId,
     kind: CaptionKind,
     active_alpha: f32,
-    maximized: bool,
+    window_hovered: bool,
     p: &Palette,
     window: &mut Window,
     cx: &mut App,
@@ -317,6 +317,7 @@ fn render_caption_button(
     let scale = window.scale_factor();
     let w = snap_px(CAPTION_BUTTON_WIDTH, scale);
     let h = snap_px(CAPTION_BUTTON_HEIGHT, scale);
+    let maximized = kind == CaptionKind::Maximize && window.is_maximized();
     let (suffix, area, code, name, selector) = match kind {
         CaptionKind::Minimize => (
             "cap-min",
@@ -351,9 +352,13 @@ fn render_caption_button(
     };
     let slot = window.use_keyed_state(id.clone(), cx, |_, _| CaptionSlot::new(rest_bg));
     let snap = *slot.read(cx);
-    let hovered = snap.hovered;
-    let pressed = snap.pressed;
-
+    // A nonclient leave refreshes the window without a final move or button up.
+    let hovered = window_hovered && snap.hovered;
+    let held = snap.pressed && window_hovered && window.is_window_active();
+    if snap.pressed && !held {
+        slot.update(cx, |s, _| s.pressed = false);
+    }
+    let pressed = hovered && held;
     let (target_bg, fg) = match kind {
         CaptionKind::Close => {
             if p.high_contrast {
@@ -480,7 +485,7 @@ impl RenderOnce for TitleBar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = palette(cx);
         let active = window.is_window_active();
-        let maximized = window.is_maximized();
+        let window_hovered = window.is_window_hovered();
         let active_alpha = inactive_alpha(active, &p);
         let has_back = self.back.is_some();
         let scale = window.scale_factor();
@@ -496,7 +501,7 @@ impl RenderOnce for TitleBar {
                 &self.id,
                 CaptionKind::Minimize,
                 active_alpha,
-                maximized,
+                window_hovered,
                 &p,
                 window,
                 cx,
@@ -506,7 +511,7 @@ impl RenderOnce for TitleBar {
                     &self.id,
                     CaptionKind::Maximize,
                     active_alpha,
-                    maximized,
+                    window_hovered,
                     &p,
                     window,
                     cx,
@@ -516,7 +521,7 @@ impl RenderOnce for TitleBar {
                 &self.id,
                 CaptionKind::Close,
                 active_alpha,
-                maximized,
+                window_hovered,
                 &p,
                 window,
                 cx,
@@ -732,6 +737,51 @@ impl RenderOnce for TitleBar {
 
 #[cfg(test)]
 mod tests {
+    #[gpui::test]
+    fn cancelled_close_returns_to_its_idle_colour(cx: &mut gpui::TestAppContext) {
+        use super::{CaptionKind::Close, *};
+        use crate::widgets::draw;
+        use gpui::{Context, Modifiers, MouseButton::Left, Render, VisualTestContext, point};
+        // GPUI's test platform has no window hover events.
+        struct Host(bool);
+        impl Render for Host {
+            fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let id = "bar".into();
+                let close = render_caption_button(&id, Close, 1., self.0, &palette(cx), w, cx);
+                div().pl(px(60.)).child(close)
+            }
+        }
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (host, cx) = cx.add_window_view(|_, _| Host(true));
+        cx.update(|w, _| w.activate_window());
+        draw(cx);
+        let at = cx.debug_bounds(CAPTION_CLOSE_SELECTOR).unwrap().center();
+        let fill = |cx: &mut VisualTestContext| {
+            draw(cx);
+            let quads = cx.update(|w, _| w.painted_quads());
+            quads.first()?.background.as_solid()
+        };
+        let mods = Modifiers::default();
+        cx.simulate_mouse_move(at, None, mods);
+        cx.simulate_mouse_down(at, Left, mods);
+        assert_eq!(fill(cx), Some(close_red(0.9)));
+        host.update(cx, |h, _| h.0 = false);
+        assert_eq!(fill(cx), None, "left the window without a final move or up");
+        host.update(cx, |h, _| h.0 = true);
+        assert_eq!(fill(cx), Some(close_red(1.)));
+        cx.simulate_mouse_down(at, Left, mods);
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, mods);
+        assert_eq!(fill(cx), None);
+        cx.simulate_mouse_move(at, None, mods);
+        assert_eq!(fill(cx), Some(close_red(0.9)));
+        cx.simulate_mouse_up(at, Left, mods);
+        assert_eq!(fill(cx), Some(close_red(1.)));
+        cx.simulate_click(at, mods);
+        assert_eq!(fill(cx), Some(close_red(1.)));
+        cx.simulate_mouse_down(at, Left, mods);
+        cx.deactivate_window();
+        assert_eq!(fill(cx), None);
+    }
 
     #[test]
     fn a11y_high_contrast_inactive_title_bar_keeps_full_opacity() {

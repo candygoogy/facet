@@ -641,7 +641,7 @@ fn read_with_fallback(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
@@ -665,6 +665,20 @@ mod tests {
         dir
     }
 
+    /// Core running, set up, with every shortcut working.
+    pub(crate) fn status(audio: Option<snip_ipc::RecordingAudio>) -> Reply {
+        Reply::Status {
+            audio,
+            paused: false,
+            recording: false,
+            hook_alive: true,
+            version: "test".into(),
+            always: snip_ipc::Always::Off,
+            failed_shortcuts: vec![],
+            first_run_done: true,
+        }
+    }
+
     impl CoreLink for FakeCore {
         fn send(&self, request: Request) -> Result<Reply, IpcError> {
             let click = matches!(request, Request::SettingsStatus(_));
@@ -672,19 +686,10 @@ mod tests {
             if click && let Some(error) = self.1 {
                 return Err(error);
             }
-            Ok(Reply::Status {
-                audio: Some(snip_ipc::RecordingAudio {
-                    microphone: false,
-                    system_sound: true,
-                }),
-                paused: false,
-                recording: false,
-                hook_alive: true,
-                version: "test".into(),
-                always: snip_ipc::Always::Off,
-                failed_shortcuts: vec![],
-                first_run_done: true,
-            })
+            Ok(status(Some(snip_ipc::RecordingAudio {
+                microphone: false,
+                system_sound: true,
+            })))
         }
         fn start_if_needed(&self) -> bool {
             false
