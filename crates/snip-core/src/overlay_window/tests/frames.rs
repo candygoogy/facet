@@ -722,8 +722,7 @@ fn highlight_change_releases_armed_hover_latch_and_paints_immediately() {
         .session
         .as_ref()
         .unwrap()
-        .highlight_timing
-        .summary();
+        .highlight_timing;
     POINTER.with(|p| p.set(Some(at(900, 100))));
     overlay.state.borrow_mut().on_move(at(900, 100), false);
     assert_eq!(paints(&overlay), before);
@@ -733,7 +732,7 @@ fn highlight_change_releases_armed_hover_latch_and_paints_immediately() {
     assert!(w.signal_taken);
     let s = state.session.as_ref().unwrap();
     assert_eq!(s.highlight_shown, Some(Some(rect(640, 0, 1280, 720))));
-    let timing_after = s.highlight_timing.summary();
+    let timing_after = s.highlight_timing;
     assert_eq!(timing_after.at_once, timing_before.at_once + 1);
     assert_eq!(timing_after.deferred, timing_before.deferred);
     assert!(state.hover_latches());

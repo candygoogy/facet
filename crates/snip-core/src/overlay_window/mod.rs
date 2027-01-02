@@ -403,86 +403,12 @@ struct PendingRestore {
     reply: snip_win::RestoreReplySlot,
 }
 
-/// Where one show of the overlay spent its time, from [`State::show`]'s start to its end,
-/// in ms: for the log line "overlay: shown, step by step".
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// Distinguishes direct `SetWindowPos` activation from a helper-thread handoff;
+/// a fast handoff to the helper does not prove Windows has activated us yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ShowSteps {
-    /// The pictures, the session and the first frame painted while hidden.
-    pub(crate) setup_ms: f64,
-    /// Showing the windows (`SetWindowPos`).
-    pub(crate) show_windows_ms: f64,
-    /// With an early frame this measures only the handoff to the helper.
-    /// Its completion is timed separately in the log entry
-    /// "overlay: foreground taken on the helper thread".
-    pub(crate) take_foreground_ms: f64,
-    /// Painting the first visible frame (with the selection placed at the pointer), its
-    /// presents left out.
-    pub(crate) paint_ms: f64,
-    /// The first visible frame's presents.
-    pub(crate) present_ms: f64,
-    /// Of `present_ms`, the wait for the graphics card before the marks come
-    /// ([`Window::veiled`]).
-    pub(crate) unveil_wait_ms: f64,
-    /// That wait ran out (or failed): the marks are still held back, and wait for the
-    /// frame on the next turns ("overlay: the marks came late").
-    pub(crate) unveil_pending: bool,
-    /// Of `paint_ms`, the parts of the frame that brings the marks ([`FirstParts`]).
-    pub(crate) parts: FirstParts,
-    /// After it: the pointer's shape set, and the bars made ahead ([`State::prepare_bars`]).
-    pub(crate) bars_ms: f64,
-    /// From the show's start to the first visible frame presented.
-    pub(crate) first_frame_ms: f64,
-    /// That frame was painted before the foreground switch: a focused open with no shell
-    /// surface in front paints it right after the windows show, then takes the foreground
-    /// ([`snip_win::take_foreground`], which waits for the program in front to let go).
-    pub(crate) first_frame_early: bool,
-    /// Windows activated the focus window inside the show's `SetWindowPos`: it was in front
-    /// when the switch began. Read so, not from `take_foreground_ms`, which is short too
-    /// when the switch only goes to the helper thread.
     pub(crate) activated_in_show: bool,
-    /// A fast handoff to the helper need not mean Windows has activated us yet.
     pub(crate) foreground_on_helper: bool,
-    /// The whole show.
-    pub(crate) total_ms: f64,
-}
-
-/// Where the first visible frame's paint (`paint_ms`, presents left out) goes, on the
-/// screen split between the entrance's start, the marks' frame and the commit that unveils
-/// them: which call meets the wait of about 1 ms for the graphics card or the compositor
-/// that lands in `paint_ms` or in `unveil_wait_ms` from one open to the next. In ms.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(crate) struct FirstParts {
-    /// The entrance begun ([`State::begin_entrance`]), when the frame comes early.
-    pub(crate) entrance_ms: f64,
-    /// The marks' target made ready to paint into ([`Target::begin`]).
-    pub(crate) begin_ms: f64,
-    /// The marks drawn.
-    pub(crate) draw_ms: f64,
-    /// Their drawing ended ([`snip_render::Painter::finish`]).
-    pub(crate) finish_ms: f64,
-    /// The commit that brings them, with the dim's entrance.
-    pub(crate) commit_ms: f64,
-    /// The selection told where the pointer is ([`State::first_outcome`]).
-    pub(crate) outcome_ms: f64,
-    /// From the paint's start to the marks' target made ready: the frame's state worked out.
-    pub(crate) prepare_ms: f64,
-    /// The mark of their drawing's end left on the graphics card ([`Target::mark_drawn`]).
-    pub(crate) mark_ms: f64,
-    /// From their present's return to the commit, the wait for the card left out: the
-    /// dim's bands, the marks' opacity and the dim's fade set.
-    pub(crate) layers_ms: f64,
-    /// Of `layers_ms`, the dim's fade set ([`snip_render::Layers::fade_dim_begun`], which
-    /// asks the compositor for its frame statistics).
-    pub(crate) fade_ms: f64,
-    /// From the commit to the paint's end.
-    pub(crate) tail_ms: f64,
-}
-
-impl FirstParts {
-    /// Adds `d` to the part `part` picks.
-    fn add(&mut self, part: fn(&mut FirstParts) -> &mut f64, d: Duration) {
-        *part(self) += d.as_secs_f64() * 1000.0;
-    }
 }
 
 /// The modifiers held with a key.
@@ -2464,17 +2390,14 @@ struct State {
     /// Whether a window is shown ([`window_shown`]; tests replace it, their windows never
     /// show): a frame it presents while hidden is never seen.
     shown_check: fn(HWND) -> bool,
-    /// The time spent in presents since [`State::show`] last reset it, for
-    /// [`ShowSteps::present_ms`].
+    /// The time spent in presents since [`State::show`] last reset it, for `present_ms`.
     presenting: Duration,
     /// [`State::paint_hidden`] runs: only the picture layers that keep what is painted while
     /// hidden are painted (surfaces), and the dim's bands set; no marks.
     pictures_only: bool,
     /// Of `presenting`, the waits for the graphics card before the marks came, for
-    /// [`ShowSteps::unveil_wait_ms`].
+    /// `unveil_wait_ms`.
     unveil_wait: Duration,
-    /// Of the first visible frame's paint, its parts ([`ShowSteps::parts`]).
-    first_parts: FirstParts,
     /// Waits for the graphics card to finish the frame that brings the marks, for at most
     /// [`paint::UNVEIL_WAIT`]: true when it has ([`frame_drawn`]; tests replace it).
     frame_drawn: fn(&mut Target) -> bool,
@@ -2913,7 +2836,6 @@ impl Overlay {
             presenting: Duration::ZERO,
             pictures_only: false,
             unveil_wait: Duration::ZERO,
-            first_parts: FirstParts::default(),
             frame_drawn,
             clear_wait: fade::clear_wait_gpu,
             dwm_flush: fade::dwm_flush_win32,
@@ -4999,10 +4921,7 @@ impl State {
                 let outcome = self.first_outcome(cursor, mode);
                 if matches!(outcome, Outcome::None | Outcome::Redraw) {
                     let from = foreground_at;
-                    let entering = Instant::now();
                     self.begin_entrance(now)?;
-                    self.first_parts
-                        .add(|p| &mut p.entrance_ms, entering.elapsed());
                     self.first_visible_frame(outcome, true)?;
                     painted_at = Some((from, Instant::now()));
                 } else {
@@ -5149,60 +5068,33 @@ impl State {
             self.schedule_prepare_bars();
             let ms =
                 |from: Instant, to: Instant| snip_capture::ms(to.saturating_duration_since(from));
-            let steps = ShowSteps {
-                setup_ms: ms(started, showing),
-                show_windows_ms: ms(showing, foreground_at),
-                take_foreground_ms: ms(switch_at, foreground_done),
-                paint_ms: snip_capture::ms(painted.saturating_sub(present)),
-                present_ms: snip_capture::ms(present),
-                unveil_wait_ms: snip_capture::ms(self.unveil_wait),
-                unveil_pending: self.windows.iter().any(|w| w.veiled && w.unveil_tries > 0),
-                parts: self.first_parts,
-                bars_ms: snip_capture::ms(bars_at.elapsed()),
-                total_ms: snip_capture::ms(started.elapsed()),
-                first_frame_ms: ms(started, presented),
-                first_frame_early: early,
-                activated_in_show,
-                foreground_on_helper: fg_on_helper,
-            };
-            // Where the key-to-overlay time goes once the freeze is in (review C): the
-            // windows shown (with `set_cursor_ms` priming the thread cursor while hidden),
-            // the foreground taken, then the first visible frame; after it, `bars_ms` posts
-            // bar warm-up (the pointer's log line comes later, with its own `read_ms`).
-            // Keep the summary stable for uselog. Expand substeps only when
-            // this show used at least a full frame on a 120 Hz display.
             let rounded = |ms: f64| (ms * 10_000.0).round() / 10_000.0;
-            let detail = |ms| (steps.total_ms >= 1000.0 / 120.0).then(|| rounded(ms));
+            let unveil_pending = self.windows.iter().any(|w| w.veiled && w.unveil_tries > 0);
+            let bars_ms = snip_capture::ms(bars_at.elapsed());
+            let total_ms = snip_capture::ms(started.elapsed());
+            // Keep the summary fields and order stable for uselog and probes.
             info!(
-                setup_ms = rounded(steps.setup_ms),
-                show_windows_ms = rounded(steps.show_windows_ms),
-                take_foreground_ms = rounded(steps.take_foreground_ms),
-                paint_ms = rounded(steps.paint_ms),
-                present_ms = rounded(steps.present_ms),
-                unveil_wait_ms = rounded(steps.unveil_wait_ms),
-                unveil_pending = steps.unveil_pending,
-                entrance_ms = detail(steps.parts.entrance_ms),
-                begin_ms = detail(steps.parts.begin_ms),
-                draw_ms = detail(steps.parts.draw_ms),
-                finish_ms = detail(steps.parts.finish_ms),
-                commit_ms = detail(steps.parts.commit_ms),
-                outcome_ms = detail(steps.parts.outcome_ms),
-                prepare_ms = detail(steps.parts.prepare_ms),
-                mark_ms = detail(steps.parts.mark_ms),
-                layers_ms = detail(steps.parts.layers_ms),
-                fade_ms = detail(steps.parts.fade_ms),
-                tail_ms = detail(steps.parts.tail_ms),
-                bars_ms = rounded(steps.bars_ms),
+                setup_ms = rounded(ms(started, showing)),
+                show_windows_ms = rounded(ms(showing, foreground_at)),
+                take_foreground_ms = rounded(ms(switch_at, foreground_done)),
+                paint_ms = rounded(snip_capture::ms(painted.saturating_sub(present))),
+                present_ms = rounded(snip_capture::ms(present)),
+                unveil_wait_ms = rounded(snip_capture::ms(self.unveil_wait)),
+                unveil_pending,
+                bars_ms = rounded(bars_ms),
                 set_cursor_ms = rounded(set_cursor_ms),
-                total_ms = rounded(steps.total_ms),
-                first_frame_ms = rounded(steps.first_frame_ms),
-                first_frame_early = steps.first_frame_early,
-                activated_in_show = steps.activated_in_show,
-                foreground_on_helper = steps.foreground_on_helper,
+                total_ms = rounded(total_ms),
+                first_frame_ms = rounded(ms(started, presented)),
+                first_frame_early = early,
+                activated_in_show,
+                foreground_on_helper = fg_on_helper,
                 ?activation,
                 "overlay: shown, step by step"
             );
-            self.show_steps = Some(steps);
+            self.show_steps = Some(ShowSteps {
+                activated_in_show,
+                foreground_on_helper: fg_on_helper,
+            });
             log_open_diag();
             // Raw input once the first frame is up: `RIDEV_INPUTSINK` while unfocused to
             // catch a foreground game pinning the cursor, otherwise foreground-only for the
@@ -5250,8 +5142,6 @@ impl State {
     fn first_outcome(&mut self, cursor: Option<Point>, mode: Mode) -> Outcome {
         self.presenting = Duration::ZERO;
         self.unveil_wait = Duration::ZERO;
-        self.first_parts = FirstParts::default();
-        let started = Instant::now();
         // `Outcome::Redraw` needs no extra `redraw()`: the first frame's paint paints it.
         let mut outcome = Outcome::Redraw;
         if let (Some(p), Some(s)) = (cursor, self.session.as_mut()) {
@@ -5261,8 +5151,6 @@ impl State {
                 outcome = s.selection.set_mode(Mode::FullScreen);
             }
         }
-        self.first_parts
-            .add(|p| &mut p.outcome_ms, started.elapsed());
         outcome
     }
 

@@ -169,3 +169,246 @@ fn a_window_hiding_itself_is_named_under_the_capture_bar_and_takes_no_clicks() {
     // The pixel under the pointer at the release is in.
     assert_eq!(captured, Some(rect(on.x, on.y, to.x + 1, to.y + 1)));
 }
+
+fn log_tail<'a>(line: &'a str, marker: &str) -> &'a str {
+    line.split_once(marker)
+        .map(|(_, r)| r.trim())
+        .expect("marker not found in captured log")
+}
+
+#[test]
+fn log_fade_keeps_first_present_first_gap_and_longest_gap() {
+    use crate::frame_pacing::FrameTimes;
+    use crate::turn_watch::Activity;
+    use windows::Win32::UI::WindowsAndMessaging::WM_SETCURSOR;
+
+    let t0 = Instant::now();
+    let at = |ms| t0 + Duration::from_millis(ms);
+    let times = |sig_ms: u64, paint_us: u64, pres_us: u64, com_us: u64| FrameTimes {
+        signal: Some(at(sig_ms)),
+        messages: 3,
+        handling: Duration::from_micros(500),
+        paint: Duration::from_micros(paint_us),
+        present: Duration::from_micros(pres_us),
+        commit: Duration::from_micros(com_us),
+    };
+    let freq = crate::vblank_guard::qpc_freq();
+    let swap = |p, r, secs: i64| crate::fixtures::sample(p, r, secs * freq);
+
+    let mut fade = FadeFrames::shown_at(t0);
+    fade.started(
+        at(10),
+        times(8, 1200, 800, 300),
+        Duration::from_millis(3),
+        10 * freq,
+        13 * freq,
+        Some(42),
+    );
+    fade.observe_first_sync(swap(42, 100, 20));
+    let mut act1 = Activity::ZERO;
+    act1.waited = Duration::from_millis(12);
+    act1.message(WM_SETCURSOR, Duration::from_millis(4));
+    act1.drain = Duration::from_millis(1);
+    fade.record(at(35), act1, swap(43, 101, 25), true);
+    let mut act2 = Activity::ZERO;
+    act2.waited = Duration::from_millis(50);
+    fade.record(at(95), act2, swap(44, 104, 38), false);
+
+    let raw = crate::logging::events(|| {
+        super::super::logging::log_fade("entrance", Duration::from_millis(250), &fade, true);
+    });
+    let line = raw
+        .lines()
+        .find(|l| l.contains("overlay animation"))
+        .expect("overlay animation line");
+    assert_eq!(
+        log_tail(line, "overlay animation"),
+        "phase=\"entrance\" compositor_ms=250.0 frames=2 ms=60.0 longest_gap_ms=60.0 \
+         complete=true dxgi_refreshes=3 dxgi_missed=2 dxgi_worst_gap=3 \
+         first_present_at_ms=10.0 first_present_busy_ms=3.0 first_present_paint_ms=1.2 \
+         first_present_call_ms=0.8 first_present_commit_ms=0.3 first_present_sync_ms=10000.0 \
+         first_present_commit_to_sync_ms=7000.0 first_repaint_highlight=true first_gap_ms=25.0 \
+         first_gap_at_ms=35.0 first_gap_prev_busy_ms=3.0 first_gap_waited_ms=12.0 \
+         first_gap_procs_ms=4.0 first_gap_drain_ms=1.0 first_gap_other_ms=5.0 \
+         first_gap_msgs=WM_SETCURSOR*1:4.00"
+    );
+}
+
+#[test]
+fn log_drag_keeps_reader_and_compositor_fields_in_order() {
+    use crate::compositor_stats::{CompositorSample, DetailedCounts};
+    use crate::frame_pacing::FrameTimes;
+
+    let t0 = Instant::now();
+    let at = |ms| t0 + Duration::from_millis(ms);
+    let times = |sig_ms: u64, paint_us: u64, pres_us: u64, com_us: u64| FrameTimes {
+        signal: Some(at(sig_ms)),
+        messages: 2,
+        handling: Duration::from_micros(400),
+        paint: Duration::from_micros(paint_us),
+        present: Duration::from_micros(pres_us),
+        commit: Duration::from_micros(com_us),
+    };
+    let freq = crate::vblank_guard::qpc_freq();
+    let swap = |p, r, secs: i64| crate::fixtures::sample(p, r, secs * freq);
+
+    let mut drag = DragFrames::default();
+    drag.compositor_start = Some(CompositorSample {
+        qpc: snip_ipc::update::counter(),
+        counts: Some(DetailedCounts {
+            frame: 100,
+            presents: 50,
+            refreshes: 200,
+            ..DetailedCounts::default()
+        }),
+    });
+    drag.record_timed(
+        at(0),
+        Duration::from_millis(1),
+        1000,
+        times(0, 600, 300, 100),
+    );
+    drag.record_swap(0, swap(10, 100, 100));
+    drag.pointer_still(at(15));
+    drag.record_timed(
+        at(20),
+        Duration::from_millis(2),
+        2000,
+        times(18, 900, 400, 200),
+    );
+    drag.record_swap(0, swap(11, 103, 106));
+    drag.waited_for_vblank();
+    drag.paced_by_input();
+
+    let raw = crate::logging::events(|| super::super::logging::log_drag(Some(drag)));
+    let line = raw
+        .lines()
+        .find(|l| l.contains("overlay drag"))
+        .expect("overlay drag line");
+    let (prefix, comp_tail) = log_tail(line, "overlay drag")
+        .split_once(" comp_ms=")
+        .expect("detailed drag emits comp_ms");
+    assert_eq!(
+        prefix,
+        "frames=2 ms=20.0 longest_gap_ms=20.0 paint_ms_p50=1.0 paint_ms_p95=2.0 \
+         dirty_px_p95=2000 dxgi_refreshes=3 dxgi_new_frames=1 dxgi_missed=2 dxgi_worst_gap=3 \
+         dxgi_pauses=0 dxgi_unavailable=0 dxgi_resets=0 dxgi_refresh_ms_first=2000.0 \
+         dxgi_refresh_ms_mean=2000.0 dxgi_active_refresh_ms_mean=2000.0 \
+         worst_gap_signal_ms=18.0 worst_gap_wait_ms=2.0 worst_gap_prev_wait_ms=0.0 \
+         worst_gap_handling_ms=0.4 worst_gap_messages=2 worst_gap_paint_ms=0.9 \
+         worst_gap_present_ms=0.4 worst_gap_commit_ms=0.2 worst_gap_prev_present_ms=0.4 \
+         worst_gap_still_looks=1 worst_gap_since_still_ms=5.0 vblank_waits=1 vrr_frames=1"
+    );
+    let comp_keys: Vec<&str> = std::iter::once("comp_ms")
+        .chain(
+            comp_tail
+                .split_whitespace()
+                .skip(1)
+                .filter_map(|t| t.split_once('=').map(|(k, _)| k)),
+        )
+        .collect();
+    if comp_keys.len() > 1 {
+        assert_eq!(
+            comp_keys,
+            [
+                "comp_ms",
+                "comp_frames",
+                "display_presents",
+                "display_refreshes"
+            ]
+        );
+    } else {
+        assert_eq!(comp_keys, ["comp_ms"]);
+    }
+}
+
+#[test]
+fn show_step_by_step_keeps_required_fields_in_order() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let show_raw = crate::logging::events(|| {
+        overlay
+            .show(frozen, Vec::new(), Mode::Rectangle, false)
+            .unwrap();
+    });
+    let step_line = show_raw
+        .lines()
+        .find(|l| l.contains("overlay: shown, step by step"))
+        .expect("step by step log");
+    let keys: Vec<&str> = log_tail(step_line, "overlay: shown, step by step")
+        .split_whitespace()
+        .filter_map(|t| t.split_once('=').map(|(k, _)| k))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "setup_ms",
+            "show_windows_ms",
+            "take_foreground_ms",
+            "paint_ms",
+            "present_ms",
+            "unveil_wait_ms",
+            "unveil_pending",
+            "bars_ms",
+            "set_cursor_ms",
+            "total_ms",
+            "first_frame_ms",
+            "first_frame_early",
+            "activated_in_show",
+            "foreground_on_helper",
+            "activation",
+        ]
+    );
+}
+
+#[test]
+fn log_highlight_keeps_required_fields_in_order() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    let t0 = Instant::now();
+    let at = |ms| t0 + Duration::from_millis(ms);
+    {
+        let mut st = overlay.state.borrow_mut();
+        st.shown_pointer_ms = Some(1.5);
+        let s = st.session.as_mut().unwrap();
+        s.zone_log.attempt = 7;
+        s.zone_log.trigger = Some(t0);
+        s.zone_log.moved = Some(at(5));
+        s.zone_log.eligible = Some(at(10));
+        s.zone_log.hit = Some(at(12));
+        s.zone_log.lit = Some(at(15));
+        s.zone_log.submitted = Some(at(20));
+        s.zone_log.outcome = Some("copy");
+        s.zone_log.flight_steps = 3;
+        s.zone_log.flight_gap = Some(Duration::from_millis(8));
+        s.highlight.record(at(20), Duration::from_millis(1), 500);
+        s.highlight_whole = 1;
+        s.highlight_timing.record(true, true);
+        s.highlight_timing.record(false, false);
+        s.hover_latched = 4;
+    }
+    let hl_raw = crate::logging::events(|| {
+        let st = overlay.state.borrow();
+        let s = st.session.as_ref().unwrap();
+        super::super::logging::log_highlight(s, &st);
+    });
+    let hl_line = hl_raw
+        .lines()
+        .find(|l| l.contains("overlay highlight"))
+        .expect("overlay highlight line");
+    let expected_run = format!("run={}", crate::app::run_token());
+    assert_eq!(
+        log_tail(hl_line, "overlay highlight"),
+        format!(
+            "{expected_run} attempt=7 mode=Rectangle zones=Parts light=Settled \
+             progress=source=off list=off wake_failed=false move_ms=5 eligible_ms=10 \
+             hit_ms=12 light_ms=15 submitted_ms=20 reason=\"submitted\" outcome=\"copy\" \
+             frames=1 flight_steps=3 flight_worst_gap_ms=8.0 shown_pointer_ms=1.5 whole=1 \
+             paint_ms_p50=1.0 paint_ms_p95=1.0 dirty_px_p95=500 at_once=1 deferred=1 \
+             by_clock=1 by_message=1 hover_latched=4"
+        )
+    );
+}

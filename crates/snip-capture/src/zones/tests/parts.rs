@@ -187,6 +187,7 @@ fn only_a_running_parts_read_can_refine_a_lone_native_child() {
     let child = child_zone(rect(250, 0, 1000, 800));
     let (mut source, children, done, jobs) = source_with_parts();
     source.begin_session(Arc::new(|| {}));
+    // Unhovered request: refining_child must not require last_hover.
     source.request(1, w);
     let native = children.try_recv().unwrap();
     let job = jobs.try_recv().unwrap();
@@ -207,6 +208,27 @@ fn only_a_running_parts_read_can_refine_a_lone_native_child() {
     finish(&done, &job, Outcome::Tree(ZoneTree::new(w, [child, next])));
     assert!(source.poll());
     assert!(!source.refining_child(1), "the tree is complete");
+
+    // Hovered request: report reflects queued -> pending transition on last_hover.
+    source.request_at(2, w, Point { x: 100, y: 100 });
+    let job2 = jobs.try_recv().unwrap();
+    assert_eq!(
+        source
+            .report(Instant::now(), Instant::now())
+            .hover
+            .unwrap()
+            .status,
+        "queued"
+    );
+    job2.reads.started.fetch_add(1, Ordering::Relaxed);
+    assert_eq!(
+        source
+            .report(Instant::now(), Instant::now())
+            .hover
+            .unwrap()
+            .status,
+        "pending"
+    );
 }
 
 #[test]

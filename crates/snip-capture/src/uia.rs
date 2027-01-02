@@ -7,6 +7,7 @@
 //! Walking the cached tree preserves exact parent-child links so every part is clipped to
 //! every ancestor's bounding rectangle.
 
+use crate::zone_progress::Reads;
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
@@ -231,72 +232,68 @@ impl Client {
         page: Option<Rect>,
         deadline: Instant,
     ) -> Result<Snapshot<RawPart>, ReadError> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let start = Instant::now();
-        let stats = self.reads.as_deref();
-        if let Some(r) = stats {
-            r.started.fetch_add(1, Relaxed);
-        }
-        let result = (|| {
-            let Some(ms) = remaining_timeout_ms(start, deadline) else {
-                if let Some(r) = stats {
-                    r.expired.fetch_add(1, Relaxed);
-                }
-                return Err(ReadError::TimedOut);
-            };
-            self.set_timeout_ms(ms);
-            if let Some(r) = stats {
-                r.configured
-                    .store(self.timeout_ms.0.get() == Some(ms), Relaxed);
-            }
-            // SAFETY: plain COM call on the thread that made the client; the handle is only
-            // passed on, and a closed window makes the call fail.
-            let root =
-                unsafe { self.uia.ElementFromHandleBuildCache(hwnd, cache) }.map_err(|e| {
-                    let code = e.code();
-                    if let Some(r) = stats {
-                        let _ = r.hr.compare_exchange(0, code.0, Relaxed, Relaxed);
-                        if code.0 as u32 == UIA_E_TIMEOUT {
-                            r.timeout.fetch_add(1, Relaxed);
-                        } else {
-                            r.failed.fetch_add(1, Relaxed);
-                        }
-                    }
-                    if code == E_ACCESSDENIED || code.0 as u32 == UIA_E_ELEMENTNOTAVAILABLE {
-                        ReadError::Inaccessible
-                    } else if code.0 as u32 == UIA_E_TIMEOUT || Instant::now() >= deadline {
-                        ReadError::TimedOut
-                    } else {
-                        ReadError::Unavailable
-                    }
-                })?;
-            let groups = std::ptr::eq(cache, &self.page_cache);
-            walk(
-                &root,
-                page,
-                cached_children,
-                |e, check_offscreen_group| cached_part(e, groups, check_offscreen_group),
-                on_screen,
-                || Instant::now() >= deadline,
-            )
-        })();
-        if let Some(r) = stats {
-            let end = Instant::now();
-            if start < deadline && end >= deadline {
-                r.late.fetch_add(1, Relaxed);
-            }
-            if let Ok(snapshot) = &result {
-                if snapshot.truncated {
-                    r.capped.fetch_add(1, Relaxed);
-                }
-                r.empty.store(snapshot.parts.is_empty(), Relaxed);
-            }
-            r.max_ms
-                .fetch_max(end.duration_since(start).as_millis() as u64, Relaxed);
-            r.finished.fetch_add(1, Relaxed);
-        }
-        result
+        let groups = std::ptr::eq(cache, &self.page_cache);
+        timed_read(
+            self.reads.as_deref(),
+            Instant::now(),
+            deadline,
+            |ms| {
+                self.set_timeout_ms(ms);
+                // SAFETY: plain COM call on the thread that made the client; the handle is only
+                // passed on, and a closed window makes the call fail.
+                unsafe { self.uia.ElementFromHandleBuildCache(hwnd, cache) }.map_err(|e| e.code().0)
+            },
+            |root| {
+                walk(
+                    &root,
+                    page,
+                    cached_children,
+                    |e, check_offscreen_group| cached_part(e, groups, check_offscreen_group),
+                    on_screen,
+                    || Instant::now() >= deadline,
+                )
+            },
+        )
     }
+}
+
+fn timed_read<T, U>(
+    reads: Option<&Reads>,
+    start: Instant,
+    deadline: Instant,
+    fetch: impl FnOnce(u32) -> Result<T, i32>,
+    finish: impl FnOnce(T) -> Result<U, ReadError>,
+) -> Result<U, ReadError> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some(r) = reads {
+        r.started.fetch_add(1, Relaxed);
+    }
+    let result = (|| {
+        let ms = remaining_timeout_ms(start, deadline).ok_or(ReadError::TimedOut)?;
+        let root = fetch(ms).map_err(|code| {
+            if let Some(r) = reads {
+                if code as u32 == UIA_E_TIMEOUT {
+                    r.timeout.fetch_add(1, Relaxed);
+                } else {
+                    r.failed.fetch_add(1, Relaxed);
+                }
+            }
+            if code == E_ACCESSDENIED.0 || code as u32 == UIA_E_ELEMENTNOTAVAILABLE {
+                ReadError::Inaccessible
+            } else if code as u32 == UIA_E_TIMEOUT || Instant::now() >= deadline {
+                ReadError::TimedOut
+            } else {
+                ReadError::Unavailable
+            }
+        })?;
+        finish(root)
+    })();
+    if let Some(r) = reads {
+        r.max_ms
+            .fetch_max(start.elapsed().as_millis() as u64, Relaxed);
+        r.finished.fetch_add(1, Relaxed);
+    }
+    result
 }
 
 /// Outcome of reading one cached UIA element in a single `CachedIsOffscreen` query.
@@ -1259,5 +1256,84 @@ mod tests {
         let mut raw = [pane, content];
         correct_host_bounds(&mut raw, frame, &[], 150);
         assert_eq!(raw[0].rect, logical);
+    }
+
+    #[test]
+    fn only_an_explicit_provider_timeout_counts_as_timeout() {
+        let now = Instant::now();
+        let future = now + Duration::from_secs(5);
+        let generic_err = -2_147_467_259_i32; // E_FAIL
+
+        // 1. Deadline already passed before any COM call: TimedOut, 0 calls, timeout=0, failed=0.
+        let r_expired = Reads::default();
+        let mut called = false;
+        let res = timed_read(
+            Some(&r_expired),
+            now,
+            now,
+            |_| {
+                called = true;
+                Ok(())
+            },
+            |()| Ok(()),
+        );
+        assert_eq!(res, Err(ReadError::TimedOut));
+        assert!(!called);
+        let s = r_expired.snapshot(false);
+        assert_eq!((s.started, s.finished, s.timeout, s.failed), (1, 1, 0, 0));
+
+        // 2. Generic COM error after the deadline passed: TimedOut to caller, failed=1 timeout=0.
+        let r_late_err = Reads::default();
+        let start = now - Duration::from_millis(200);
+        let past_deadline = now - Duration::from_millis(50);
+        let res = timed_read(
+            Some(&r_late_err),
+            start,
+            past_deadline,
+            |_| Err::<(), i32>(generic_err),
+            |()| Ok(()),
+        );
+        assert_eq!(res, Err(ReadError::TimedOut));
+        let s = r_late_err.snapshot(false);
+        assert_eq!((s.started, s.finished, s.timeout, s.failed), (1, 1, 0, 1));
+
+        // 3. Explicit UIA_E_TIMEOUT: TimedOut, timeout=1, failed=0.
+        let r_timeout = Reads::default();
+        let res = timed_read(
+            Some(&r_timeout),
+            now,
+            future,
+            |_| Err::<(), i32>(UIA_E_TIMEOUT as i32),
+            |()| Ok(()),
+        );
+        assert_eq!(res, Err(ReadError::TimedOut));
+        let s = r_timeout.snapshot(false);
+        assert_eq!((s.started, s.finished, s.timeout, s.failed), (1, 1, 1, 0));
+
+        // 4. Walk timeout after a successful COM call: TimedOut, timeout=0, failed=0.
+        let r_walk = Reads::default();
+        let res = timed_read(
+            Some(&r_walk),
+            now,
+            future,
+            |_| Ok(()),
+            |()| Err::<(), ReadError>(ReadError::TimedOut),
+        );
+        assert_eq!(res, Err(ReadError::TimedOut));
+        let s = r_walk.snapshot(false);
+        assert_eq!((s.started, s.finished, s.timeout, s.failed), (1, 1, 0, 0));
+
+        // 5. E_ACCESSDENIED: Inaccessible, failed=1, timeout=0.
+        let r_denied = Reads::default();
+        let res = timed_read(
+            Some(&r_denied),
+            now,
+            future,
+            |_| Err::<(), i32>(E_ACCESSDENIED.0),
+            |()| Ok(()),
+        );
+        assert_eq!(res, Err(ReadError::Inaccessible));
+        let s = r_denied.snapshot(false);
+        assert_eq!((s.started, s.finished, s.timeout, s.failed), (1, 1, 0, 1));
     }
 }

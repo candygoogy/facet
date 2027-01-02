@@ -178,11 +178,7 @@ impl State {
         pick: &mut dyn FnMut(&mut Window) -> bool,
         ready: &mut dyn FnMut(&mut Target, bool, bool, bool) -> Go,
     ) -> Result<(), WinError> {
-        // The paint's start, for the first frame's parts ([`super::FirstParts::prepare_ms`]).
-        let mut entered = Some(Instant::now());
         self.refresh_screenshot_pointer()?;
-        // The end of the commit that brought the marks ([`super::FirstParts::tail_ms`]).
-        let mut tail_from: Option<Instant> = None;
         if let Some(s) = &mut self.session
             && s.markup
                 .place_caption_controls(snip_render::ViewTransform::IDENTITY, Some(s.bar.rect))
@@ -224,7 +220,7 @@ impl State {
             };
             let delay = at.saturating_duration_since(from);
             let by_clock = deferred.map_or(by_clock, |d| d.by_clock);
-            timing.record(how, deferred.is_none(), by_clock, delay);
+            timing.record(deferred.is_none(), by_clock);
             (how, by_clock, delay)
         };
         let turn = self.turn;
@@ -752,10 +748,6 @@ impl State {
             let mut presented_marks = false;
             // Whether a highlight change was already recorded for this window in the marks pass.
             let mut highlight_recorded = false;
-            // For the frame that brings the marks: when its present returned, and its wait
-            // for the graphics card on this pass ([`super::FirstParts::layers_ms`]).
-            let mut unveil_returned: Option<Instant> = None;
-            let mut unveil_waited = Duration::ZERO;
             // A frame the marks layer presents now brings the marks ([`Window::veiled`]);
             // not at the exit, whose fade takes them from where they are, and not while
             // [`Stage::Before`] holds the entrance back for a shell surface to disappear.
@@ -1033,12 +1025,10 @@ impl State {
                         // A signal left from an earlier frame must not start the next one
                         // early.
                         layer.target.frame_ready();
-                        let beginning = Instant::now();
                         let mut p = layer.target.begin()?;
                         if let Some(t) = &mut traced {
                             t.marks_begun_qpc = Some(vblank_guard::qpc_now());
                         }
-                        let drawing = Instant::now();
                         p.translate(
                             -origin.left as f32,
                             -origin.top as f32,
@@ -1047,24 +1037,11 @@ impl State {
                                 Changed::Parts(parts) => paint_marks_parts(p, image, &view, parts),
                             },
                         );
-                        let finishing = Instant::now();
                         p.finish()?;
-                        let marking = Instant::now();
                         // The frame that brings the marks waits for its drawing alone, not
                         // for what its present queues ([`Target::mark_drawn`]).
                         if unveiling && matches!(changed, Changed::Whole) {
                             layer.target.mark_drawn();
-                        }
-                        // The frame that brings the marks: where its paint went, for the log.
-                        if unveiling {
-                            let parts = &mut self.first_parts;
-                            if let Some(from) = entered.take() {
-                                parts.add(|p| &mut p.prepare_ms, beginning - from);
-                            }
-                            parts.add(|p| &mut p.begin_ms, drawing - beginning);
-                            parts.add(|p| &mut p.draw_ms, finishing - drawing);
-                            parts.add(|p| &mut p.finish_ms, marking - finishing);
-                            parts.add(|p| &mut p.mark_ms, marking.elapsed());
                         }
                         if let Some(t) = &mut traced {
                             t.marks_painted_qpc = Some(vblank_guard::qpc_now());
@@ -1108,9 +1085,6 @@ impl State {
                             }
                         }
                         let returned = Instant::now();
-                        if unveiling {
-                            unveil_returned = Some(returned);
-                        }
                         if let Some(t) = &mut traced {
                             t.present_done_qpc = Some(vblank_guard::qpc_now());
                             t.sync_interval = Some(u8::from(!immediate));
@@ -1307,7 +1281,6 @@ impl State {
                 let waiting = Instant::now();
                 let done = frame_drawn_now(&mut w.marks.target);
                 let waited = waiting.elapsed();
-                unveil_waited = waited;
                 self.presenting = self.presenting.saturating_add(waited);
                 self.unveil_wait = self.unveil_wait.saturating_add(waited);
                 w.unveil_waited = w.unveil_waited.saturating_add(waited);
@@ -1430,11 +1403,7 @@ impl State {
                 } else {
                     // The entrance: begun a frame back, so the dim's first visible step
                     // comes with the capture bar's first frame.
-                    let fading = Instant::now();
                     w.stack.fade_dim_begun(curve, ENTRANCE_HEAD_START_FRAMES)?;
-                    if unveil_returned.is_some() {
-                        self.first_parts.add(|p| &mut p.fade_ms, fading.elapsed());
-                    }
                 }
                 commit = true;
                 let started = Instant::now();
@@ -1442,10 +1411,6 @@ impl State {
                 fades_started = Some(started);
             }
             let mut commit_took = Duration::ZERO;
-            if let Some(returned) = unveil_returned {
-                let layers = returned.elapsed().saturating_sub(unveil_waited);
-                self.first_parts.add(|p| &mut p.layers_ms, layers);
-            }
             if commit {
                 // A frame of the compositor's layers alone (no layer was due): traced too, so
                 // a crossing the line and bands show is in the trace ([`frame_trace`]).
@@ -1468,10 +1433,6 @@ impl State {
                         ms = since.elapsed().as_secs_f64() * 1000.0,
                         "overlay: a held-back press's hint presented"
                     );
-                }
-                if unveiling {
-                    self.first_parts.add(|p| &mut p.commit_ms, commit_took);
-                    tail_from = Some(Instant::now());
                 }
                 if let Some((_, _, times)) = &mut drag_frame {
                     times.commit = commit_took;
@@ -1497,21 +1458,22 @@ impl State {
                 && (counted || w.fade.is_some())
                 && let Some(pacing) = &mut s.pacing
             {
-                times.commit = commit_took;
-                let busy = now.elapsed();
                 if counted {
                     let sample = w.marks.target.swap_sample();
                     fade_sample = Some(sample);
-                    pacing.record(now, times, busy, activity, sample, changes_highlight);
+                    pacing.record(now, activity, sample, changes_highlight);
+                    crate::turn_watch::stop();
                 } else {
+                    times.commit = commit_took;
+                    let busy = now.elapsed();
                     let (commit_qpc, present_id) = if trace_on {
                         (vblank_guard::qpc_now(), w.marks.target.last_present_count())
                     } else {
                         (0, None)
                     };
                     pacing.started(now, times, busy, first_paint_qpc, commit_qpc, present_id);
+                    crate::turn_watch::reset();
                 }
-                crate::turn_watch::reset();
             }
             // A drag of the selection's frame, and any frame traced.
             let drag = drag_frame.zip(s.drag.as_mut());
@@ -1585,9 +1547,6 @@ impl State {
             }
             if let Some(drag) = drag {
                 drag.record_swap(index, sample);
-                if trace_on || drag.should_sample_mode() {
-                    drag.record_mode(w.marks.target.presentation_mode());
-                }
             }
         }
         if highlight_painted {
@@ -1632,9 +1591,6 @@ impl State {
         }
         if latch_cleared || cooldown_armed {
             self.arm_latch_timer();
-        }
-        if let Some(from) = tail_from {
-            self.first_parts.add(|p| &mut p.tail_ms, from.elapsed());
         }
         Ok(())
     }

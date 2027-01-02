@@ -1,9 +1,6 @@
-//! What the UI thread does between two frames of the overlay's entrance, for the breakdown
-//! of its longest gap in the log (`overlay animation phase="entrance"`): the time it sat
-//! blocked in the loop's wait, the time in the overlay's window procedure (by message,
-//! `DefWindowProcW` and messages sent from other threads included), and the time in Core's
-//! drain of its events. On only while an entrance is counted ([`start`] to [`stop`]);
-//! otherwise each hook reads one thread-local flag. Nothing allocates.
+//! What the UI thread does between the entrance's first presentation and first repaint,
+//! for the breakdown of `first_gap_*` in `overlay animation phase="entrance"`.
+//! On only until the first repaint or entrance end; otherwise each hook reads one flag.
 
 use std::cell::Cell;
 use std::fmt::Write as _;
@@ -42,30 +39,24 @@ pub(crate) struct Activity {
     pub waited: Duration,
     /// In the overlay's window procedure (the outermost call; what it sent itself included).
     pub procs: Duration,
-    /// The messages that took it.
-    pub messages: u32,
     /// The costliest kinds of them; slots with a `count` of 0 are empty.
     pub kinds: [MsgKind; KINDS],
-    /// In Core's drain of its events, and how many times.
+    /// In Core's drain of its events.
     pub drain: Duration,
-    pub drains: u32,
 }
 
 impl Activity {
     pub(crate) const ZERO: Activity = Activity {
         waited: Duration::ZERO,
         procs: Duration::ZERO,
-        messages: 0,
         kinds: [MsgKind::NONE; KINDS],
         drain: Duration::ZERO,
-        drains: 0,
     };
 
     /// Counts a message of `key` that took `time`: in its kind's slot, an empty one, or in
     /// place of the cheapest kind when it cost more.
     pub(crate) fn message(&mut self, key: u32, time: Duration) {
         self.procs = self.procs.saturating_add(time);
-        self.messages = self.messages.saturating_add(1);
         self.nested(key, time);
     }
 
@@ -176,10 +167,7 @@ pub(crate) fn wait_ends(began: Option<Instant>) {
 /// After the drain that [`wait_begins`] began.
 pub(crate) fn drain_ends(began: Option<Instant>) {
     if let Some(b) = began {
-        add(|a| {
-            a.drain = a.drain.saturating_add(b.elapsed());
-            a.drains = a.drains.saturating_add(1);
-        });
+        add(|a| a.drain = a.drain.saturating_add(b.elapsed()));
     }
 }
 

@@ -3,7 +3,7 @@
 use crate::Wake;
 use std::fmt;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 #[derive(Default)]
@@ -12,44 +12,27 @@ pub(crate) struct Reads {
     pub finished: AtomicU32,
     pub failed: AtomicU32,
     pub timeout: AtomicU32,
-    pub late: AtomicU32,
-    pub expired: AtomicU32,
-    pub capped: AtomicU32,
     pub retries: AtomicU32,
     pub no_client: AtomicBool,
-    pub configured: AtomicBool,
-    pub hr: AtomicI32,
     pub max_ms: AtomicU64,
-    pub empty: AtomicBool,
 }
 
 impl Reads {
-    pub fn snapshot(&self) -> ReadSummary {
+    pub fn snapshot(&self, queued: bool) -> ReadSummary {
+        // Read finished before started so a concurrent read never reports done > reads.
         let finished = self.finished.load(Relaxed);
         let started = self.started.load(Relaxed);
-        let failed = self.failed.load(Relaxed);
-        let timeout = self.timeout.load(Relaxed);
-        let late = self.late.load(Relaxed);
-        let expired = self.expired.load(Relaxed);
-        let capped = self.capped.load(Relaxed);
+        let (failed, timeout) = (self.failed.load(Relaxed), self.timeout.load(Relaxed));
         let status = if self.no_client.load(Relaxed) {
             "no_client"
         } else if started > finished {
             "pending"
         } else if started == 0 {
-            "none"
+            if queued { "queued" } else { "none" }
         } else if timeout > 0 {
             "timeout"
-        } else if late > 0 {
-            "late"
-        } else if expired > 0 {
-            "expired_before"
         } else if failed > 0 {
             "com_error"
-        } else if capped > 0 {
-            "capped"
-        } else if self.empty.load(Relaxed) {
-            "empty"
         } else {
             "ok"
         };
@@ -59,12 +42,7 @@ impl Reads {
             finished,
             failed,
             timeout,
-            late,
-            expired,
-            capped,
             retries: self.retries.load(Relaxed),
-            configured: self.configured.load(Relaxed),
-            hr: self.hr.load(Relaxed),
             max_ms: self.max_ms.load(Relaxed),
         }
     }
@@ -77,60 +55,21 @@ pub(crate) struct ReadSummary {
     pub finished: u32,
     pub failed: u32,
     pub timeout: u32,
-    pub late: u32,
-    pub expired: u32,
-    pub capped: u32,
     pub retries: u32,
-    pub configured: bool,
-    pub hr: i32,
     pub max_ms: u64,
-}
-
-impl ReadSummary {
-    // Only never-hovered prefetches are combined. A demand window has its own record.
-    pub fn combine(mut self, other: Self) -> Self {
-        if self.started == 0 && self.status == "none" {
-            return other;
-        }
-        if other.started == 0 && other.status == "none" {
-            return self;
-        }
-        self.started += other.started;
-        self.finished += other.finished;
-        self.failed += other.failed;
-        self.timeout += other.timeout;
-        self.late += other.late;
-        self.expired += other.expired;
-        self.capped += other.capped;
-        self.retries += other.retries;
-        self.configured &= other.configured;
-        if self.hr == 0 {
-            self.hr = other.hr;
-        }
-        self.max_ms = self.max_ms.max(other.max_ms);
-        if self.status != other.status {
-            self.status = "mixed";
-        }
-        self
-    }
 }
 
 impl fmt::Display for ReadSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} reads={} done={} failed={} timeout={} late={} expired={} capped={} retries={} timeout_configured={} hr={} max_read_ms={}",
+            "{} reads={} done={} failed={} timeout={} retries={} max_read_ms={}",
             self.status,
             self.started,
             self.finished,
             self.failed,
             self.timeout,
-            self.late,
-            self.expired,
-            self.capped,
             self.retries,
-            self.configured,
-            self.hr,
             self.max_ms
         )
     }
@@ -141,7 +80,7 @@ pub(crate) struct Progress {
     pub wake: OnceLock<Wake>,
     pub requested: OnceLock<Instant>,
     pub started: OnceLock<Instant>,
-    pub ready: OnceLock<(Instant, usize, bool, usize, usize)>,
+    pub ready: OnceLock<(usize, bool, usize)>,
     pub sent: OnceLock<Instant>,
     pub failed: AtomicBool,
     pub worker_lost: AtomicBool,
@@ -159,28 +98,24 @@ pub(crate) struct Progress {
 }
 
 impl Progress {
-    pub fn summary(&self, trigger: Instant, now: Instant) -> ZoneReport {
+    pub fn summary(&self, trigger: Instant) -> ZoneReport {
         let offset = |t: Instant| t.saturating_duration_since(trigger).as_millis();
-        let delta = |a: Instant, b: Instant| b.saturating_duration_since(a).as_millis();
-        let request = self.requested.get().copied();
-        let start = self.started.get().copied();
         let ready = self.ready.get().copied();
-        let sent = self.sent.get().copied();
         let accepted = self.accepted.get().copied();
         let cards = self.cards.get().copied();
-        let popup_start = self.popup_start.get().copied();
         let popup_end = self.popup_end.get().copied();
+        let requested = self.requested.get().is_some();
         let phase = if accepted.is_some() {
             "accepted"
         } else if self.failed.load(Relaxed) {
             "send_failed"
-        } else if sent.is_some() {
+        } else if self.sent.get().is_some() {
             "sent"
         } else if ready.is_some() {
             "ready"
-        } else if start.is_some() {
+        } else if self.started.get().is_some() {
             "enum"
-        } else if request.is_some() {
+        } else if requested {
             "queued"
         } else {
             "off"
@@ -188,39 +123,24 @@ impl Progress {
         ZoneReport {
             source: if self.ahead {
                 "ahead"
-            } else if request.is_some() {
+            } else if requested {
                 "late"
             } else {
                 "off"
             },
             phase,
             old_active: self.old_active,
-            age: accepted
-                .or(sent)
-                .or(ready.map(|r| r.0))
-                .or(start)
-                .or(request)
-                .map(|t| delta(t, now)),
-            requested: request.map(offset),
-            started: start.map(offset),
-            queue: request.zip(start).map(|(a, b)| delta(a, b)),
-            enumeration: start.zip(ready).map(|(a, b)| delta(a, b.0)),
-            ready: ready.map(|r| offset(r.0)),
-            sent: sent.map(offset),
             accepted: accepted.map(offset),
-            windows: ready.map(|r| r.1),
-            enum_ok: ready.map(|r| r.2),
-            popups: ready.map(|r| r.3),
-            bands: ready.map(|r| r.4),
-            popup_start: popup_start.map(offset),
+            windows: ready.map(|r| r.0),
+            enum_ok: ready.map(|r| r.1),
+            bands: ready.map(|r| r.2),
+            popup_start: self.popup_start.get().copied().map(offset),
             popup_end: popup_end.map(|p| offset(p.0)),
             narrowed: popup_end.map(|p| p.1),
-            popup_ms: popup_start.map(|s| delta(s, popup_end.map_or(now, |p| p.0))),
             worker_lost: self.worker_lost.load(Relaxed)
                 || self.failed.load(Relaxed)
                 || self.popup_failed.load(Relaxed),
-            popup_failed: self.popup_failed.load(Relaxed),
-            popup: Some(self.popup.snapshot()),
+            popup: Some(self.popup.snapshot(false)),
             cards: cards.map(|c| offset(c.0)),
             cards_ok: cards.map(|c| c.1),
             card_rects: self.card_rects.get().copied(),
@@ -239,23 +159,13 @@ pub struct ZoneReport {
     pub(crate) source: &'static str,
     pub(crate) phase: &'static str,
     pub(crate) old_active: bool,
-    pub(crate) requested: Option<u128>,
-    pub(crate) started: Option<u128>,
-    pub(crate) queue: Option<u128>,
-    pub(crate) enumeration: Option<u128>,
-    pub(crate) ready: Option<u128>,
-    pub(crate) sent: Option<u128>,
     pub(crate) accepted: Option<u128>,
-    pub(crate) age: Option<u128>,
     pub(crate) windows: Option<usize>,
     pub(crate) enum_ok: Option<bool>,
-    pub(crate) popups: Option<usize>,
     pub(crate) bands: Option<usize>,
     pub(crate) popup_start: Option<u128>,
     pub(crate) popup_end: Option<u128>,
     pub(crate) narrowed: Option<usize>,
-    pub(crate) popup_ms: Option<u128>,
-    pub(crate) popup_failed: bool,
     pub(crate) cards: Option<u128>,
     pub(crate) cards_ok: Option<usize>,
     pub(crate) card_rects: Option<usize>,
@@ -264,7 +174,6 @@ pub struct ZoneReport {
     pub(crate) readback_failed: bool,
     pub(crate) popup: Option<ReadSummary>,
     pub(crate) hover: Option<ReadSummary>,
-    pub(crate) prefetch: Option<ReadSummary>,
     pub(crate) children: usize,
     pub(crate) parts: usize,
     pub(crate) panels: usize,
@@ -284,20 +193,11 @@ impl fmt::Display for ZoneReport {
                 }
             };
         }
-        field!("request_ms", self.requested);
-        field!("start_ms", self.started);
-        field!("queue_ms", self.queue);
-        field!("enum_ms", self.enumeration);
-        field!("ready_ms", self.ready);
-        field!("sent_ms", self.sent);
         field!("accepted_ms", self.accepted);
-        field!("phase_age_ms", self.age);
         field!("windows", self.windows);
         field!("enum_ok", self.enum_ok);
-        field!("popups", self.popups);
         field!("popup_start_ms", self.popup_start);
         field!("popup_end_ms", self.popup_end);
-        field!("popup_ms", self.popup_ms);
         field!("narrowed", self.narrowed);
         field!("bands", self.bands);
         field!("cards_ms", self.cards);
@@ -307,19 +207,10 @@ impl fmt::Display for ZoneReport {
         field!("cards_rejected", self.rejected);
         write!(
             f,
-            " worker_lost={} readback_failed={} popup_send_failed={} children={} parts={} panels={}",
-            self.worker_lost,
-            self.readback_failed,
-            self.popup_failed,
-            self.children,
-            self.parts,
-            self.panels
+            " worker_lost={} readback_failed={} children={} parts={} panels={}",
+            self.worker_lost, self.readback_failed, self.children, self.parts, self.panels
         )?;
-        for (name, reads) in [
-            ("popup", &self.popup),
-            ("uia", &self.hover),
-            ("prefetch", &self.prefetch),
-        ] {
+        for (name, reads) in [("popup", &self.popup), ("uia", &self.hover)] {
             if let Some(reads) = reads {
                 if reads.started > 0 || reads.status != "none" {
                     write!(f, " {name}=[{reads}]")?;
@@ -345,13 +236,10 @@ impl WindowProgress {
         let _ = self.0.started.set(start);
         let (windows, hug, ok, _) = crate::windows::enumerate_windows(false);
         let now = Instant::now();
-        let _ = self.0.ready.set((
-            now,
-            windows.len(),
-            ok,
-            hug.as_ref().map_or(0, |h| h.asked.len()),
-            hug.as_ref().map_or(0, |h| h.cards.len()),
-        ));
+        let _ = self
+            .0
+            .ready
+            .set((windows.len(), ok, hug.as_ref().map_or(0, |h| h.cards.len())));
         let _ = self.0.accepted.set(now);
         (windows, hug)
     }
@@ -412,8 +300,8 @@ impl WindowProgress {
     }
 
     /// Snapshot without waiting for the popup worker.
-    pub fn report(&self, trigger: Instant, now: Instant) -> ZoneReport {
-        let mut report = self.0.summary(trigger, now);
+    pub fn report(&self, trigger: Instant, _now: Instant) -> ZoneReport {
+        let mut report = self.0.summary(trigger);
         report.source = "window";
         report
     }
@@ -452,5 +340,120 @@ mod tests {
         assert!(look.0.contains(&(1, start.union(&phone))));
         assert!(look.0.contains(&(2, other)));
         assert!(look.0.contains(&(3, start)));
+    }
+
+    #[test]
+    fn zone_report_keeps_required_fields_order_and_failures() {
+        let trigger = Instant::now();
+        let at = |ms| trigger + std::time::Duration::from_millis(ms);
+
+        let p = Progress {
+            old_active: true,
+            ahead: true,
+            ..Default::default()
+        };
+        let _ = p.requested.set(at(5));
+        let _ = p.started.set(at(10));
+        let _ = p.ready.set((12, true, 1));
+        let _ = p.sent.set(at(35));
+        let _ = p.accepted.set(at(40));
+        let _ = p.popup_start.set(at(45));
+        let _ = p.popup_end.set((at(70), 1));
+        let _ = p.cards.set((at(80), 2, 1));
+        let _ = p.card_rects.set(3);
+        p.readback_failed.store(true, Relaxed);
+        p.popup.started.store(2, Relaxed);
+        p.popup.finished.store(2, Relaxed);
+        p.popup.failed.store(1, Relaxed);
+        p.popup.timeout.store(1, Relaxed);
+        p.popup.retries.store(1, Relaxed);
+        p.popup.max_ms.store(18, Relaxed);
+
+        let hover_reads = Reads::default();
+        hover_reads.started.store(3, Relaxed);
+        hover_reads.finished.store(3, Relaxed);
+        hover_reads.retries.store(2, Relaxed);
+        hover_reads.max_ms.store(27, Relaxed);
+
+        let mut report = p.summary(trigger);
+        report.hover_band = Some(true);
+        report.hover = Some(hover_reads.snapshot(false));
+        report.children = 4;
+        report.parts = 9;
+        report.panels = 2;
+
+        assert_eq!(
+            report.to_string(),
+            "source=ahead list=accepted older_active=true accepted_ms=40 windows=12 enum_ok=true \
+             popup_start_ms=45 popup_end_ms=70 narrowed=1 bands=1 cards_ms=80 cards_ok=2 \
+             card_rects=3 hover_band=true cards_rejected=1 worker_lost=false readback_failed=true \
+             children=4 parts=9 panels=2 \
+             popup=[timeout reads=2 done=2 failed=1 timeout=1 retries=1 max_read_ms=18] \
+             uia=[ok reads=3 done=3 failed=0 timeout=0 retries=2 max_read_ms=27]"
+        );
+
+        let p_popup_fail = Progress::default();
+        let _ = p_popup_fail.requested.set(at(1));
+        p_popup_fail.popup_failed.store(true, Relaxed);
+        let r_popup_fail = p_popup_fail.summary(trigger);
+        assert!(r_popup_fail.worker_lost);
+        assert_eq!(
+            r_popup_fail.to_string(),
+            "source=late list=queued older_active=false worker_lost=true readback_failed=false \
+             children=0 parts=0 panels=0 popup=none"
+        );
+
+        let p_send_fail = Progress {
+            ahead: true,
+            ..Default::default()
+        };
+        p_send_fail.failed.store(true, Relaxed);
+        let r_send_fail = p_send_fail.summary(trigger);
+        assert!(r_send_fail.worker_lost);
+        assert_eq!(r_send_fail.phase, "send_failed");
+        assert_eq!(
+            r_send_fail.to_string(),
+            "source=ahead list=send_failed older_active=false worker_lost=true \
+             readback_failed=false children=0 parts=0 panels=0 popup=none"
+        );
+
+        let wp = WindowProgress::default();
+        wp.failed_readback();
+        let wr = wp.report(trigger, at(5));
+        assert_eq!(
+            wr.to_string(),
+            "source=window list=off older_active=false worker_lost=false readback_failed=true \
+             children=0 parts=0 panels=0 popup=none"
+        );
+    }
+
+    #[test]
+    fn reads_snapshot_status_precedence() {
+        let r_nc = Reads::default();
+        r_nc.no_client.store(true, Relaxed);
+        r_nc.started.store(1, Relaxed);
+        assert_eq!(r_nc.snapshot(true).status, "no_client");
+
+        let r_pend = Reads::default();
+        r_pend.started.store(2, Relaxed);
+        r_pend.finished.store(1, Relaxed);
+        assert_eq!(r_pend.snapshot(true).status, "pending");
+
+        let r_none = Reads::default();
+        assert_eq!(r_none.snapshot(false).status, "none");
+        assert_eq!(r_none.snapshot(true).status, "queued");
+
+        let r_to = Reads::default();
+        r_to.started.store(1, Relaxed);
+        r_to.finished.store(1, Relaxed);
+        r_to.timeout.store(1, Relaxed);
+        r_to.failed.store(1, Relaxed);
+        assert_eq!(r_to.snapshot(false).status, "timeout");
+
+        let r_err = Reads::default();
+        r_err.started.store(1, Relaxed);
+        r_err.finished.store(1, Relaxed);
+        r_err.failed.store(1, Relaxed);
+        assert_eq!(r_err.snapshot(false).status, "com_error");
     }
 }

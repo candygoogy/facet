@@ -114,10 +114,8 @@ impl FirstPresentation {
 }
 
 /// The frames the overlay painted on the bar's window while the compositor faded its dim
-/// in or out ([`FramePacing`], as logged since the first such counts), with the first
-/// presentation's own timing ([`FirstPresentation`]), what made up the longest gap between
-/// two repaints and the gap after the frame that started the fade (not counted in
-/// [`FramePacing`]), and the display's refreshes those frames showed on.
+/// in or out ([`FramePacing`]), with the first presentation ([`FirstPresentation`]),
+/// the gap to the first repaint, and the display's refreshes those frames showed on.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FadeFrames {
     pacing: FramePacing,
@@ -126,11 +124,9 @@ pub(crate) struct FadeFrames {
     shown: Option<Instant>,
     /// The first presentation that started the fade, separate from subsequent repaints.
     first_present: Option<FirstPresentation>,
-    /// The last frame, counted or the fade's first.
+    /// The frame that started the fade, held until the first repaint computes `first_gap`.
     last: Option<FrameMark>,
-    counted: u32,
     first_gap: Option<FadeGap>,
-    worst: Option<FadeGap>,
     refreshes: RefreshTally,
 }
 
@@ -139,19 +135,16 @@ pub(crate) struct FadeFrames {
 struct FrameMark {
     /// The start of its turn's painting.
     at: Instant,
-    times: FrameTimes,
     /// From `at` to the end of its commit.
     busy: Duration,
 }
 
-/// What made up one gap between two frames of a fade.
+/// What made up the gap from the frame that started a fade to the first repaint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FadeGap {
-    /// The frame that closed it: 1 the first after the one that started the fade.
-    pub index: u32,
     /// From the show's start to that frame's painting; `None` when the show is unknown.
     pub since_show: Option<Duration>,
-    pub gap: GapBreakdown,
+    pub gap: Duration,
     /// The previous frame, from its painting to the end of its commit (inside the gap).
     pub prev_busy: Duration,
     /// What the UI thread did after the previous frame ([`crate::turn_watch`]).
@@ -165,7 +158,6 @@ impl FadeGap {
     /// messages and Core's drain: other windows' messages and frames, the loop itself.
     pub(crate) fn other(&self) -> Duration {
         self.gap
-            .gap
             .saturating_sub(self.prev_busy)
             .saturating_sub(self.activity.waited)
             .saturating_sub(self.activity.procs)
@@ -202,7 +194,7 @@ impl FadeFrames {
             present_id,
             sync_qpc: None,
         });
-        self.last = Some(FrameMark { at, times, busy });
+        self.last = Some(FrameMark { at, busy });
         self.refreshes.push(None);
     }
 
@@ -236,38 +228,28 @@ impl FadeFrames {
         self.observe_first_sync(s);
     }
 
-    /// Counts a frame painted during the fade, as [`FadeFrames::started`], with what the UI
-    /// thread did since the frame before (`activity`) and whether it changed a highlight.
+    /// Counts a frame painted during the fade, with what the UI thread did since the frame
+    /// that started it (`activity`, used for the first repaint only) and whether it changed
+    /// a highlight.
     pub(crate) fn record(
         &mut self,
         at: Instant,
-        times: FrameTimes,
-        busy: Duration,
         activity: Activity,
         sample: Option<SwapSample>,
         highlight: bool,
     ) {
-        let first = self.counted == 0;
-        self.counted = self.counted.saturating_add(1);
         self.pacing.record(at);
         self.refreshes.push(sample);
         self.observe_first_sync(sample);
-        if let Some(prev) = self.last {
-            let gap = FadeGap {
-                index: self.counted,
+        if let Some(prev) = self.last.take() {
+            self.first_gap = Some(FadeGap {
                 since_show: self.shown.map(|s| at.saturating_duration_since(s)),
-                gap: GapBreakdown::between(prev.at, &prev.times, at, &times),
+                gap: at.saturating_duration_since(prev.at),
                 prev_busy: prev.busy,
                 activity,
                 highlight,
-            };
-            if first {
-                self.first_gap = Some(gap);
-            } else if self.worst.is_none_or(|w| gap.gap.gap > w.gap.gap) {
-                self.worst = Some(gap);
-            }
+            });
         }
-        self.last = Some(FrameMark { at, times, busy });
     }
 
     /// The first presentation that started the fade, separate from subsequent repaints.
@@ -278,11 +260,6 @@ impl FadeFrames {
     /// The counted frames so far; `None` before the first.
     pub(crate) fn summary(&self) -> Option<PacingSummary> {
         self.pacing.summary()
-    }
-
-    /// The longest gap between two counted frames (`longest_gap` of [`FadeFrames::summary`]).
-    pub(crate) fn worst_gap(&self) -> Option<FadeGap> {
-        self.worst
     }
 
     /// The gap from the frame that started the fade to the first counted.
@@ -315,8 +292,6 @@ pub(crate) struct DragFrames {
     /// selection already was ([`DragFrames::pointer_still`]), and when the last was.
     still_looks: u32,
     last_still: Option<Instant>,
-    /// How the frames reached the screen, sampled after each present of the drag.
-    modes: PresentModes,
     /// The frames that waited until just past a refresh ([`crate::vblank_guard`]).
     vblank_waits: u32,
     /// The frames a move presented without waiting for the frame signal, on a display in
@@ -325,36 +300,6 @@ pub(crate) struct DragFrames {
     /// The compositor's and the display's counts when the drag started
     /// ([`DragFrames::starting`]).
     pub(crate) compositor_start: Option<CompositorSample>,
-}
-
-/// How a swap chain's frames reached the screen, as Windows told after each present of a
-/// drag (`IDXGISwapChainMedia::GetFrameStatisticsMedia`'s `CompositionMode`,
-/// [`snip_render::Target::presentation_mode`]): by the desktop compositor (`composed`), on
-/// their own (`overlay`: independent flip or a hardware overlay plane), `none`, `failed`
-/// (any other value), or `unknown` (Windows could not say); `last` the last sample's.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct PresentModes {
-    pub composed: u32,
-    pub overlay: u32,
-    pub none: u32,
-    pub failed: u32,
-    pub unknown: u32,
-    pub last: Option<&'static str>,
-}
-
-impl PresentModes {
-    /// Counts one sample, a name of [`snip_render::Target::presentation_mode`].
-    pub(crate) fn record(&mut self, mode: Option<&'static str>) {
-        let n = match mode {
-            Some("composed") => &mut self.composed,
-            Some("overlay") => &mut self.overlay,
-            Some("none") => &mut self.none,
-            Some(_) => &mut self.failed,
-            None => &mut self.unknown,
-        };
-        *n = n.saturating_add(1);
-        self.last = mode;
-    }
 }
 
 /// How one frame of a drag came, for the breakdown of the longest gap.
@@ -439,8 +384,6 @@ pub(crate) struct DragSummary {
     pub worst_gap: Option<GapBreakdown>,
     /// The refreshes the frames showed on, over every window ([`RefreshCount::and`]).
     pub refreshes: RefreshCount,
-    /// How the frames reached the screen.
-    pub modes: PresentModes,
     /// The frames that waited until just past a refresh ([`crate::vblank_guard`]).
     pub vblank_waits: u32,
     /// The frames a move presented without waiting for the frame signal, on a display in
@@ -500,19 +443,6 @@ impl DragFrames {
         self.last_still = Some(at);
     }
 
-    /// Counts how a present of the drag reached the screen ([`PresentModes::record`]).
-    pub(crate) fn record_mode(&mut self, mode: Option<&'static str>) {
-        self.modes.record(mode);
-    }
-
-    /// Whether this drag frame should query `IDXGISwapChainMedia::GetFrameStatisticsMedia`:
-    /// frame 0 and every 64th frame thereafter, avoiding 240 DWM kernel queries per second
-    /// while still capturing composition-mode diagnostics for every drag.
-    pub(crate) fn should_sample_mode(&self) -> bool {
-        let n = self.paint_ms.len();
-        n == 1 || (n & 63) == 0
-    }
-
     /// Counts the frame statistics of window `window`'s swap chain, taken after one of its
     /// frames of the drag was presented ([`RefreshTally::push`], whose answer it returns).
     pub(crate) fn record_swap(
@@ -544,7 +474,6 @@ impl DragFrames {
                 .refreshes
                 .iter()
                 .fold(RefreshCount::default(), |a, t| a.and(t.count())),
-            modes: self.modes,
             vblank_waits: self.vblank_waits,
             vrr_frames: self.vrr_frames,
         })
@@ -728,84 +657,32 @@ impl RefreshTally {
     }
 }
 
-/// How the frames that changed Window mode's highlight came: whether each presented while
-/// the move that changed it was handled, why, and how long after the move.
-#[derive(Debug, Clone, Default)]
+/// Counts how Window mode's highlight updates arrived (immediate vs deferred,
+/// compositor clock vs move message).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct HighlightTiming {
-    at_once: u32,
-    deferred: u32,
-    /// How many changes were caught by reading the pointer on the compositor's clock, and
-    /// how many by a move message.
-    by_clock: u32,
-    by_message: u32,
-    /// How many came each way, in the order first seen.
-    how: Vec<(&'static str, u32)>,
-    /// From the move message to the present call, in microseconds.
-    delay_us: Vec<u64>,
-}
-
-/// What [`HighlightTiming`] saw.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HighlightSummary {
     pub at_once: u32,
     pub deferred: u32,
     pub by_clock: u32,
     pub by_message: u32,
-    /// `name=count` for each way, space separated.
-    pub how: String,
-    /// `None` before the first frame.
-    pub delay_us_p50: Option<u64>,
-    pub delay_us_p95: Option<u64>,
-    pub delay_us_max: Option<u64>,
 }
 
 impl HighlightTiming {
-    /// Counts a frame that came `how`, presented at once (`at_once`) or after waiting for
-    /// its frame signal, `delay` after its move, which the compositor's clock caught
-    /// (`by_clock`) or a move message did.
-    pub(crate) fn record(
-        &mut self,
-        how: &'static str,
-        at_once: bool,
-        by_clock: bool,
-        delay: Duration,
-    ) {
-        if by_clock {
-            self.by_clock = self.by_clock.saturating_add(1);
-        } else {
-            self.by_message = self.by_message.saturating_add(1);
-        }
-        if at_once {
-            self.at_once = self.at_once.saturating_add(1);
-        } else {
-            self.deferred = self.deferred.saturating_add(1);
-        }
-        match self.how.iter_mut().find(|(name, _)| *name == how) {
-            Some((_, n)) => *n = n.saturating_add(1),
-            None => self.how.push((how, 1)),
-        }
-        self.delay_us
-            .push(u64::try_from(delay.as_micros()).unwrap_or(u64::MAX));
-    }
-
-    pub(crate) fn summary(&self) -> HighlightSummary {
-        let mut delay = self.delay_us.clone();
-        delay.sort_unstable();
-        HighlightSummary {
-            at_once: self.at_once,
-            deferred: self.deferred,
-            by_clock: self.by_clock,
-            by_message: self.by_message,
-            how: self
-                .how
-                .iter()
-                .map(|(name, n)| format!("{name}={n}"))
-                .collect::<Vec<_>>()
-                .join(" "),
-            delay_us_p50: nearest_rank(&delay, 50),
-            delay_us_p95: nearest_rank(&delay, 95),
-            delay_us_max: delay.last().copied(),
-        }
+    pub(crate) fn record(&mut self, at_once: bool, by_clock: bool) {
+        let (way, src) = (
+            if at_once {
+                &mut self.at_once
+            } else {
+                &mut self.deferred
+            },
+            if by_clock {
+                &mut self.by_clock
+            } else {
+                &mut self.by_message
+            },
+        );
+        *way = way.saturating_add(1);
+        *src = src.saturating_add(1);
     }
 }
 

@@ -88,22 +88,13 @@ impl State {
 /// frame, `dxgi_worst_gap` the most refreshes one frame stayed (1: none missed).
 ///
 /// `first_gap_*`: from the frame that started the fade (not counted in `frames`) to the
-/// first counted. `gap_*`: the longest gap (`longest_gap_ms`), closed by counted frame
-/// `gap_frame` (1 the first), `gap_at_ms` after the show began. Each breaks down as
-/// [`FadeGap`]: `*_signal_ms` from the previous frame's signal to this one's, `*_wait_ms`
-/// from this frame's signal to its painting (`*_prev_wait_ms` the previous frame's);
-/// `*_prev_busy_ms` the previous frame from its painting to the end of its commit; then
-/// after it, what the UI thread did ([`crate::turn_watch`]): `*_waited_ms` blocked in the
-/// loop's wait, `*_procs_ms` in the overlay's window procedure for `*_messages` messages
-/// (`*_msgs` the costliest kinds, with counts and time; sent messages included), `*_drain_ms`
-/// in Core's drain of its events, `*_other_ms` the rest (other windows, the loop); last
-/// this frame's `*_paint_ms`, `*_present_ms` and `*_commit_ms`.
+/// first counted, broken down by previous busy time, wait, window procedures (`first_gap_msgs`),
+/// Core drain and remaining overhead.
 pub(super) fn log_fade(phase: &'static str, length: Duration, own: &FadeFrames, complete: bool) {
     let s = own.summary();
     let r = own.refreshes();
     let to_ms = |d: Duration| (d.as_secs_f64() * 1_000_000.0).round() / 1000.0;
     let fp = own.first_present();
-    let g = own.worst_gap();
     let f = own.first_gap();
     let msgs = |g: Option<FadeGap>| g.map(|g| tracing::field::display(g.activity.kinds_text()));
     let freq = crate::vblank_guard::qpc_freq();
@@ -125,7 +116,7 @@ pub(super) fn log_fade(phase: &'static str, length: Duration, own: &FadeFrames, 
         first_present_sync_ms = fp.and_then(|p| p.paint_to_sync_ms(freq)),
         first_present_commit_to_sync_ms = fp.and_then(|p| p.commit_to_sync_ms(freq)),
         first_repaint_highlight = f.map(|f| f.highlight),
-        first_gap_ms = f.map(|f| to_ms(f.gap.gap)),
+        first_gap_ms = f.map(|f| to_ms(f.gap)),
         first_gap_at_ms = f.and_then(|f| f.since_show).map(to_ms),
         first_gap_prev_busy_ms = f.map(|f| to_ms(f.prev_busy)),
         first_gap_waited_ms = f.map(|f| to_ms(f.activity.waited)),
@@ -133,21 +124,6 @@ pub(super) fn log_fade(phase: &'static str, length: Duration, own: &FadeFrames, 
         first_gap_drain_ms = f.map(|f| to_ms(f.activity.drain)),
         first_gap_other_ms = f.map(|f| to_ms(f.other())),
         first_gap_msgs = msgs(f),
-        gap_frame = g.map(|g| g.index),
-        gap_at_ms = g.and_then(|g| g.since_show).map(to_ms),
-        gap_signal_ms = g.and_then(|g| g.gap.signal_gap).map(to_ms),
-        gap_wait_ms = g.and_then(|g| g.gap.wait).map(to_ms),
-        gap_prev_wait_ms = g.and_then(|g| g.gap.prev_wait).map(to_ms),
-        gap_prev_busy_ms = g.map(|g| to_ms(g.prev_busy)),
-        gap_waited_ms = g.map(|g| to_ms(g.activity.waited)),
-        gap_procs_ms = g.map(|g| to_ms(g.activity.procs)),
-        gap_messages = g.map(|g| g.activity.messages),
-        gap_msgs = msgs(g),
-        gap_drain_ms = g.map(|g| to_ms(g.activity.drain)),
-        gap_other_ms = g.map(|g| to_ms(g.other())),
-        gap_paint_ms = g.map(|g| to_ms(g.gap.paint)),
-        gap_present_ms = g.map(|g| to_ms(g.gap.present)),
-        gap_commit_ms = g.map(|g| to_ms(g.gap.commit)),
         "overlay animation"
     );
 }
@@ -177,12 +153,6 @@ pub(super) fn log_fade(phase: &'static str, length: Duration, own: &FadeFrames, 
 /// found it unmoved, and `since_still_ms` runs from the last of them to the frame: many,
 /// up to just before the frame, mean the pointer was held still; none (and no
 /// `since_still_ms`), that nothing looked: a stall.
-///
-/// Then how the presents reached the screen, sampled after each
-/// ([`crate::frame_pacing::PresentModes`]): `present_composed` by the desktop compositor,
-/// `present_overlay` on their own (independent flip or a hardware overlay plane), then
-/// `present_none`, `present_failed`, `present_unknown` (Windows could not say), and
-/// `present_last`, the last sample's.
 ///
 /// `vblank_waits` counts the frames whose signal came just before a refresh and that
 /// waited until just past it ([`crate::vblank_guard`]); `vrr_frames` those a move presented
@@ -236,12 +206,6 @@ pub(super) fn log_drag(drag: Option<DragFrames>) {
             worst_gap_prev_present_ms = w.map(|w| to_ms(w.prev_present)),
             worst_gap_still_looks = w.map(|w| w.still_looks),
             worst_gap_since_still_ms = w.and_then(|w| w.since_still).map(to_ms),
-            present_composed = (s.modes.composed != 0).then_some(s.modes.composed),
-            present_overlay = (s.modes.overlay != 0).then_some(s.modes.overlay),
-            present_none = (s.modes.none != 0).then_some(s.modes.none),
-            present_failed = (s.modes.failed != 0).then_some(s.modes.failed),
-            present_unknown = (s.modes.unknown != 0).then_some(s.modes.unknown),
-            present_last = ?s.modes.last,
             vblank_waits = s.vblank_waits,
             vrr_frames = s.vrr_frames,
             comp_ms = c.map(|c| c.ms),
@@ -253,17 +217,8 @@ pub(super) fn log_drag(drag: Option<DragFrames>) {
     }
 }
 
-/// Logs the frames that changed Window mode's highlight, if there were any: what each cost
-/// to paint and present, how many pixels it changed, and how many were painted whole. Then
-/// how they came (`timing`): `at_once` presented while their move was handled, `deferred`
-/// waited for their window's frame signal; `how` counts them by reason ([`Go::name`] for
-/// those at once: `ready` the signal was there, `taken` taken earlier with no frame since,
-/// `shown` missing but the display had shown the last frame; [`deferred_name`] for the
-/// others, by what had taken the signal); `by_clock` caught by reading the pointer at a
-/// compositor frame while it moved ([`State::watch_pointer`]), `by_message` by a move
-/// message; `delay_us_*` from the handling of the move (the message, or the clock's look)
-/// to the present call. Last, how many frames of the flight between highlights were held
-/// for the late latch (`hover_latched`).
+/// Logs the frames that changed Window mode's highlight and the session's zone milestones,
+/// plus immediate/deferred and clock/message counts and late-latch holds (`hover_latched`).
 pub(super) fn log_highlight(session: &super::Session, state: &State) {
     let log = &session.zone_log;
     if log.list.as_ref().is_some_and(|report| report.worker_lost) {
@@ -271,7 +226,7 @@ pub(super) fn log_highlight(session: &super::Session, state: &State) {
         WARNED.call_once(|| tracing::warn!("zones: worker channel disconnected"));
     }
     let frames = session.highlight.summary();
-    let t = session.highlight_timing.summary();
+    let t = session.highlight_timing;
     let report = log
         .list
         .as_ref()
@@ -306,10 +261,6 @@ pub(super) fn log_highlight(session: &super::Session, state: &State) {
         deferred=t.deferred,
         by_clock=t.by_clock,
         by_message=t.by_message,
-        how=%t.how,
-        delay_us_p50=t.delay_us_p50,
-        delay_us_p95=t.delay_us_p95,
-        delay_us_max=t.delay_us_max,
         hover_latched=session.hover_latched,
         "overlay highlight"
     );

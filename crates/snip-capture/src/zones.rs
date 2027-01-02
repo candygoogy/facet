@@ -473,7 +473,6 @@ enum State {
 }
 
 struct Entry {
-    hovered: bool,
     reads: Arc<Reads>,
     window: Rect,
     tree: ZoneTree,
@@ -938,7 +937,6 @@ impl ZoneSource {
             *entry = Entry::new(window);
         }
         let session = self.session.load(Ordering::Relaxed);
-        entry.hovered = true;
         let job = |stage: Stage, wake: &Option<Wake>| Job {
             frame: self
                 .frames
@@ -1597,12 +1595,12 @@ impl ZoneSource {
     }
 
     /// Snapshot before end_session. Only the hovered window's own worker
-    /// record explains its parts. Speculative reads stay separate.
-    pub fn report(&self, trigger: Instant, now: Instant) -> ZoneReport {
+    /// record explains its parts.
+    pub fn report(&self, trigger: Instant, _now: Instant) -> ZoneReport {
         if self.wake.is_none() && self.ahead != Some(self.session.load(Ordering::Relaxed)) {
-            return Progress::default().summary(trigger, now);
+            return Progress::default().summary(trigger);
         }
-        let mut report = self.progress.summary(trigger, now);
+        let mut report = self.progress.summary(trigger);
         if self.wake.is_none() {
             return report;
         }
@@ -1612,21 +1610,11 @@ impl ZoneSource {
             report.hover_band = self.last_hover.map(|id| self.is_band(id));
         }
         if let Some(e) = self.last_hover.and_then(|id| self.cache.get(&id)) {
-            let mut hover = e.reads.snapshot();
-            if e.parts == State::Waiting && hover.status == "none" {
-                hover.status = "queued";
-            }
-            report.hover = Some(hover);
+            report.hover = Some(e.reads.snapshot(e.parts == State::Waiting));
             report.children = e.tree.child_count();
             report.panels = e.inferred_panels.unwrap_or_default();
             report.parts = e.tree.len() - 1 - report.children - report.panels;
         }
-        report.prefetch = self
-            .cache
-            .values()
-            .filter(|e| !e.hovered)
-            .map(|e| e.reads.snapshot())
-            .reduce(crate::zone_progress::ReadSummary::combine);
         report
     }
 
@@ -1674,7 +1662,6 @@ impl Entry {
 
     fn new(window: Rect) -> Entry {
         Entry {
-            hovered: false,
             reads: Arc::default(),
             window,
             tree: ZoneTree::new(window, []),
@@ -1820,10 +1807,7 @@ fn list_worker(
         let _ = req.frames.set(frames);
         let cards = hug.as_mut().map(crate::Hug::take_cards).unwrap_or_default();
         let pending = hug.as_ref().map(|h| h.asked.clone()).unwrap_or_default();
-        let _ =
-            req.progress
-                .ready
-                .set((Instant::now(), list.len(), ok, pending.len(), cards.len()));
+        let _ = req.progress.ready.set((list.len(), ok, cards.len()));
         if !req.publish(done, Outcome::Windows(list, cards, pending)) {
             return;
         }
