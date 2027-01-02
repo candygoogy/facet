@@ -39,7 +39,6 @@ pub(super) struct Harness {
 pub(super) struct Options {
     pub(super) help: bool,
     pub(super) debug: bool,
-    pub(super) split: bool,
     pub(super) harness: Vec<String>,
     pub(super) dir: Option<String>,
 }
@@ -55,7 +54,6 @@ impl Harness {
                 "--help" | "-h" => o.help = true,
                 s if self.switches.contains(&s) => match s {
                     "--debug" => o.debug = true,
-                    "--split" => o.split = true,
                     _ => {
                         active |= s == "--active";
                         passive |= s == "--passive";
@@ -102,14 +100,6 @@ impl Harness {
                 "give one of --active and --passive, and --hours\n\n{usage}"
             ));
         }
-        if o.split
-            && !o
-                .harness
-                .iter()
-                .all(|a| a == "--out" || !a.starts_with("--"))
-        {
-            return Err(format!("--split takes only --out and --dir\n\n{usage}"));
-        }
         Ok(o)
     }
 
@@ -124,8 +114,7 @@ impl Harness {
             .map_or_else(|| default_dir(self.suffix), PathBuf::from);
         let programs = build(cargo, root, !o.debug)?;
         let extra: Vec<OsString> = o.harness.into_iter().map(OsString::from).collect();
-        let command = if o.split { "split" } else { self.command };
-        run_harness(&programs, command, &dir, &extra)
+        run_harness(&programs, self.command, &dir, &extra)
     }
 }
 

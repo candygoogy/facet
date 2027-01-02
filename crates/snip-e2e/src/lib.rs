@@ -14,7 +14,6 @@ pub mod rec_guard;
 pub mod recorder;
 pub mod smooth;
 pub mod soak;
-pub mod split;
 pub mod sys;
 pub mod text_patch;
 pub mod video_pattern;

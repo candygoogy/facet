@@ -1,9 +1,8 @@
-//! `cargo xtask smooth [--only <name,...>] [--no-recorder] [--unfocused] [--split]
+//! `cargo xtask smooth [--only <name,...>] [--no-recorder] [--unfocused]
 //! [--out <file>] [--dir <folder>]`:
 //! builds optimised programs and measures how smoothly the overlay, the toast and the corner card
 //! move: late frames and input-to-display latency per scenario (`harness smooth`, which
-//! documents the method). `--split` runs the split probe instead (`harness split`, backlog
-//! row 6).
+//! documents the method).
 //!
 //! It takes over the screen, the keyboard, the mouse and the clipboard for about two
 //! minutes: run it only when nobody uses the PC. Like the benchmark, its numbers count only
@@ -14,7 +13,7 @@ use crate::e2e::Harness;
 
 /// What `--help` prints.
 pub const USAGE: &str = "\
-usage: cargo xtask smooth [--only <name,...>] [--no-recorder] [--unfocused] [--split]
+usage: cargo xtask smooth [--only <name,...>] [--no-recorder] [--unfocused]
                           [--out <file>] [--dir <folder>]
 
 Measures Facet's smoothness over the full-screen test pattern: every frame Windows composes
@@ -58,12 +57,6 @@ frame, from its swap chains' frame statistics (DXGI).
   --unfocused     the pattern's main window, over every monitor, holds the foreground, so
                   every overlay opens as over a full-screen program, without the focus
                   (Facet's game rule; what earlier runs measured)
-  --split         instead of the scenarios, the split probe (backlog 6, about a minute):
-                  rectangle drags swept hard at 1000 moves/s, every frame read for the
-                  dim's edge apart from the selection's outline; a zones sweep (not
-                  judged); 24 openings read frame by frame for the capture bar over an
-                  undimmed screen or a fade that steps back. Report split-<time>.md;
-                  --only, --no-recorder and --unfocused do not apply
   --out <file>    the report (default smooth-<time>.md in %SNIP_RESULTS_DIR%, or
                   target\\results when it is not set)
   --dir <folder>  scratch folder for Facet's data, deleted afterwards
@@ -73,6 +66,6 @@ pub(super) const COMMAND: Harness = Harness {
     command: "smooth",
     suffix: "-smooth",
     usage: USAGE,
-    switches: &["--split", "--no-recorder", "--unfocused"],
+    switches: &["--no-recorder", "--unfocused"],
     values: &["--only"],
 };

@@ -258,7 +258,7 @@ impl Countdown {
     /// The recording started at `now` (at 0, or later when the recorder was late): the dot
     /// shows and the disc leaves ([`countdown_zero`]); gone at once with Windows'
     /// "Animation effects" off.
-    pub fn zero(&mut self, now: Instant) {
+    pub(crate) fn zero(&mut self, now: Instant) {
         let Some(clock) = self.clock.as_mut() else {
             return;
         };

@@ -72,8 +72,6 @@ fn pin_zoom_accepts_single_frame_notches_and_rejects_no_change() {
         hashes: vec![hash],
         runs: Vec::new(),
         beside: Vec::new(),
-        edges: Vec::new(),
-        means: Vec::new(),
         busy_us: 100,
     };
 
