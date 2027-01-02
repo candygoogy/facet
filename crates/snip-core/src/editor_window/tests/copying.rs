@@ -174,6 +174,23 @@ fn a_held_copy_goes_at_once_on_deactivation_and_on_close() {
     let sent = pictures();
     assert_eq!(sent.len(), 1, "the held copy went as the window closed");
     assert_eq!(sent[0].pixel(130, 40), Some([0, 0, 0, 0xff]));
+    // The same while the copy is on the graphics card, also as Facet quits.
+    for quits in [false, true] {
+        let e = auto_copying();
+        {
+            let mut s = e.state.borrow_mut();
+            redact_step(&mut s, redaction(120.0));
+            assert!(s.copy_back.is_some());
+            s.markup.doc.mark_saved();
+            if !quits {
+                s.close_asked(false);
+            }
+        }
+        drop(e);
+        let sent = pictures();
+        assert_eq!(sent.len(), 1, "quits: {quits}");
+        assert_eq!(sent[0].pixel(130, 40), Some([0, 0, 0, 0xff]));
+    }
 }
 
 /// Polls the automatic copy as the window's messages do, until it has gone.

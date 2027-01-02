@@ -2435,8 +2435,8 @@ impl Drop for Editor {
             let mut s = self.state.borrow_mut();
             s.cancel_foreground_helper();
             // Quit drops a clean editor directly. Its save may have answered
-            // before the automatic copy's hold ended.
-            if !s.closed && s.saved_copy.is_some() {
+            // before the automatic copy's hold ended or its picture was read back.
+            if !s.closed && (s.saved_copy.is_some() || s.copy_back.is_some()) {
                 s.flush_closing_copy();
             }
             // A manual copy can still be assembling its rows.
@@ -5498,17 +5498,14 @@ impl State {
     /// Both hiding for Save and closing can be the last turn of this window.
     /// Hand off the final edit now, with its own ticket, before losing the window.
     fn flush_closing_copy(&mut self) {
-        if !(self.cancel_held_copy() || self.auto.wanted()) || !self.auto_copy {
+        let pending = self.take_copy_back();
+        let due = self.cancel_held_copy() || self.auto.wanted() || pending.is_some();
+        if !due || !self.auto_copy {
             return;
         }
         self.auto.held_copy_starts();
-        match self.held_picture().or_else(|| {
-            if self.markup.doc.frame().is_some() {
-                self.frame_source(RowRead::Wait, None)
-            } else {
-                self.output_pixels().map(row_copy::Source::Ready)
-            }
-        }) {
+        let picture = self.held_picture();
+        match picture.or_else(|| self.clipboard_picture(pending)) {
             Some(picture) => self.submit_picture(picture, None),
             None => {
                 self.auto.not_copied();
@@ -6407,8 +6404,6 @@ impl State {
         self.cancel_foreground_helper();
         // A scan under way is dropped: its result never reaches the closed window.
         self.cancel_scan();
-        // So is an automatic copy still on the graphics card.
-        self.drop_copy_back();
         self.flush_closing_copy();
         if let Some(trace) = &mut self.trace {
             trace.flush();
