@@ -35,6 +35,10 @@ impl State {
                 Done::Copied(Err(ClipError::Newer)) => {}
                 Done::Copied(Err(_)) => self.show_toast(ToastKind::Problem, COPY_FAILED),
                 Done::Missing => self.show_toast(ToastKind::Problem, OPEN_FAILED),
+                Done::ShareRead => {
+                    self.share_reads -= 1;
+                    self.relayout_bar();
+                }
                 Done::Saved(result) => {
                     self.saving = false;
                     self.relayout_bar();
@@ -90,12 +94,11 @@ impl State {
                 || self.stand_in_due.is_some();
         }
         let toast_moves = self.toast.as_ref().is_some_and(|t| {
-            toast_moving(
-                now.saturating_duration_since(t.since),
-                t.kind.hold(),
-                None,
-                self.animate,
-            ) || t.replacing.is_some()
+            let age = now.saturating_duration_since(t.since);
+            let hold = t.kind.hold();
+            toast_moving(age, hold, None, self.animate)
+                || age >= toast_gone(hold, None, self.animate)
+                || t.replacing.is_some()
         });
         self.whole
             || !self.parts.is_empty()
@@ -115,10 +118,10 @@ impl State {
             || self.moving.mark
             || self.moving.strip
             || self.moving.toast
-            || self
-                .tip
-                .as_ref()
-                .is_some_and(|tip| fade_due(tip.shown(), tip.whole(), &[&self.tip_presence], now))
+            || self.tip.as_ref().is_some_and(|(_, tip)| {
+                fade_due(tip.shown(), tip.whole(), &[&self.tip_presence], now)
+            })
+            || self.tip_stale
             || self.tip_due(now)
             || self.tip_dirty
             || toast_moves
@@ -432,14 +435,24 @@ impl State {
         self.tip_presence.set(false, now);
     }
 
-    fn tip_due(&self, now: Instant) -> bool {
+    pub(super) fn tip_due(&self, now: Instant) -> bool {
         self.rest
             .is_some_and(|(_, t)| !self.tip_presence.shown() && now >= t + self.hover_time)
     }
 
+    pub(super) fn invalidate_tip(&mut self) {
+        self.tip = None;
+        self.tip_shown = None;
+        self.tip_stale = false;
+        self.tip_backdrop = Backdrop::new(0.0);
+        if self.tip_presence.shown() && self.rest.is_some() {
+            self.tip_dirty = true;
+        }
+    }
+
     /// The tooltip: shown once the pointer has rested on a button for the hover time (or at
     /// once on a warm bar), in a layer of its own over the window, faded in and out.
-    fn tip_frame(&mut self, now: Instant) {
+    pub(super) fn tip_frame(&mut self, now: Instant) {
         let want = std::mem::take(&mut self.tip_dirty) || self.tip_due(now);
         if want
             && let Some((id, _)) = self.rest
@@ -447,15 +460,24 @@ impl State {
         {
             warn!("clip: tooltip: {e}");
             self.tip = None;
+            self.tip_shown = None;
+            self.tip_stale = false;
         }
         let opacity = self.tip_presence.opacity(now);
-        if let Some(layer) = self.tip.as_mut() {
-            if opacity <= 0.0 {
-                layer.hide();
-            } else {
-                layer.set_opacity(opacity);
-                layer.show();
-            }
+        if let Some(tip) = self.tip.as_mut()
+            && let Err(e) = crate::layer::show_tooltip_layer(
+                tip,
+                &mut self.tip_stale,
+                opacity,
+                self.dark,
+                self.scale,
+                &self.tip_backdrop,
+            )
+        {
+            warn!("clip: tooltip: {e}");
+            self.tip = None;
+            self.tip_shown = None;
+            self.tip_stale = false;
         }
     }
 
@@ -508,16 +530,24 @@ impl State {
             self.tip_presence.set(true, now);
             return Ok(());
         }
-        let (_, layer) = crate::layer::tooltip_layer(
+        let (local, layer) = crate::layer::tooltip_layer(
             &self.renderer,
-            self.tip.take(),
+            self.tip.take().map(|(_, layer)| layer),
             &t,
             self.dark,
             self.scale,
             &self.tip_backdrop,
         )?;
-        self.tip = Some(layer);
+        #[cfg(test)]
+        let mut layer = layer;
+        #[cfg(test)]
+        {
+            layer.show_window = self.tip_show;
+            layer.present_immediate = true;
+        }
+        self.tip = Some((local, layer));
         self.tip_shown = Some(t);
+        self.tip_stale = false;
         self.tip_presence.set(true, now);
         Ok(())
     }

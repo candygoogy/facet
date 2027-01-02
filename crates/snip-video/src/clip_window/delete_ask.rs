@@ -17,13 +17,13 @@ use snip_render::{CLIP_DELETE_FOR_GOOD, content_dialog, paint_content_dialog};
 /// The question's state and its motion.
 pub(super) struct DeleteAsk {
     /// The dialog's buttons, placed (while it opens, shows or closes).
-    bar: Option<Bar>,
+    pub(super) bar: Option<Bar>,
     shown: Presence,
     /// Its buttons' blends.
     anims: BarAnimations,
     backdrop: Backdrop,
     /// The button pressed and not let go yet.
-    pressed: Option<ControlId>,
+    pub(super) pressed: Option<ControlId>,
     /// Where the player was, to open it again: set while the question shows.
     resume: Option<Resume>,
     /// The user said Delete to it in this window.
@@ -250,6 +250,12 @@ impl State {
             self.delete_ask_answer(id == ControlId::DialogPrimary, now);
         }
         true
+    }
+
+    pub(super) fn delete_ask_cancel_press(&mut self) {
+        if self.delete_ask.pressed.take().is_some() {
+            self.relayout_delete_ask();
+        }
     }
 
     // ---------- Frames and painting ----------

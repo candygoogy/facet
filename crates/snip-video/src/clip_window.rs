@@ -360,6 +360,7 @@ enum Done {
     Copied(Result<(), ClipError>),
     /// The clip no longer exists at the path Copy would publish.
     Missing,
+    ShareRead,
     /// Save as: `None` when cancelled.
     Saved(Option<bool>),
     /// Explorer opened on the file (or not).
@@ -406,6 +407,7 @@ struct State {
     path: PathBuf,
     external: Option<Arc<ExternalSource>>,
     sharing: Option<snip_win::share::Job>,
+    share_reads: usize,
     polling_share: bool,
     opening_trim: Option<Arc<std::fs::File>>,
     /// The clip a request asked for, held at its name until the next [`State::load`] ends.
@@ -480,9 +482,10 @@ struct State {
     toast: Option<ShownToast>,
     toast_backdrop: Backdrop,
     mark: HintOpacity,
-    tip: Option<Layer>,
+    tip: Option<(Tooltip, Layer)>,
     tip_presence: Presence,
     tip_backdrop: Backdrop,
+    tip_stale: bool,
     rest: Option<(ControlId, Instant)>,
     /// The tooltip showing (the timeline's moves with the pointer).
     tip_shown: Option<Tooltip>,
@@ -491,6 +494,8 @@ struct State {
     tip_warm: Option<Rect>,
     /// Pending tooltip update coalesced to the next display frame (`tip_frame`).
     tip_dirty: bool,
+    #[cfg(test)]
+    tip_show: fn(HWND),
     hover_time: Duration,
     /// The control with the keyboard focus (Tab), its ring shown.
     focus: Option<ControlId>,
@@ -651,6 +656,7 @@ impl State {
             path,
             external: external.then(Default::default),
             sharing: None,
+            share_reads: 0,
             polling_share: false,
             opening_trim: None,
             opening_held: None,
@@ -715,10 +721,13 @@ impl State {
             tip: None,
             tip_presence: Presence::new(TIP, animate),
             tip_backdrop: Backdrop::new(0.0),
+            tip_stale: false,
             rest: None,
             tip_shown: None,
             tip_warm: None,
             tip_dirty: false,
+            #[cfg(test)]
+            tip_show: snip_render::window::transient::show,
             hover_time: snip_win::mouse_hover_time(),
             focus: None,
             saving: false,

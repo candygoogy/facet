@@ -87,10 +87,9 @@ impl State {
                 self.whole = true;
                 self.backdrop = Backdrop::new(0.0);
                 self.toast_backdrop = Backdrop::new(0.0);
-                self.tip_backdrop = Backdrop::new(0.0);
                 self.gif.new_backdrops();
                 self.delete_ask.new_backdrop();
-                self.tip = None;
+                self.invalidate_tip();
                 if resume.is_some() {
                     info!("clip: graphics device recovered; the player opens again");
                     self.load(resume);

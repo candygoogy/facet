@@ -255,6 +255,7 @@ impl State {
         // SAFETY: our window: hidden at once, destroyed when the loop drops it.
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         self.tip = None;
+        self.tip_stale = false;
         if let Some(p) = self.player.as_mut() {
             p.pause();
         }
@@ -637,6 +638,8 @@ impl State {
                 self.parts.push(r);
             }
         }
+        self.delete_ask_cancel_press();
+        self.gif_cancel_press(now);
         // SAFETY: plain call; releasing a capture we may not hold does nothing.
         let _ = unsafe { ReleaseCapture() };
     }

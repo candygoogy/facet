@@ -74,6 +74,17 @@ pub(super) fn drop_elsewhere<T: Send + 'static>(name: &str, value: T) {
     }
 }
 
+// Dropping the picker job cancels a copy but cannot interrupt a blocked file read.
+// Report from the worker even if it is cancelled before starting or unwinds.
+struct ShareRead(Sender<Done>, Wake);
+
+impl Drop for ShareRead {
+    fn drop(&mut self) {
+        let _ = self.0.send(Done::ShareRead);
+        (self.1)();
+    }
+}
+
 impl State {
     /// Runs `job` on a worker that reports back; false when no thread started.
     pub(super) fn spawn(&self, name: &str, job: impl FnOnce() -> Done + Send + 'static) -> bool {
@@ -130,7 +141,7 @@ impl State {
     }
 
     pub(super) fn share(&mut self) {
-        use snip_win::share::{FAILED, Job, PREPARING, Prepared};
+        use snip_win::share::{FAILED, Prepared};
         if self.polling_share || self.sharing.as_ref().is_some_and(|job| !job.can_restart()) {
             return;
         }
@@ -146,14 +157,30 @@ impl State {
         let path = self.path.clone();
         let guard = self.external.clone();
         self.sharing = None;
-        let worker = TempWorker::new();
-        match Job::start(self.wake.clone(), move |cancelled| {
-            let _worker = worker;
+        self.start_share(move |cancelled| {
             let _guard = guard;
             Prepared::clip(&folder, &path, cancelled)
+        });
+    }
+
+    pub(super) fn start_share(
+        &mut self,
+        prepare: impl FnOnce(&dyn Fn() -> bool) -> Result<snip_win::share::Prepared, WinError>
+        + Send
+        + 'static,
+    ) {
+        use snip_win::share::{FAILED, Job, PREPARING};
+        let worker = TempWorker::new();
+        let read = ShareRead(self.tx.clone(), self.wake.clone());
+        self.share_reads += 1;
+        match Job::start(self.wake.clone(), move |cancelled| {
+            let _worker = worker;
+            let _read = read;
+            prepare(cancelled)
         }) {
             Ok(job) => {
                 self.sharing = Some(job);
+                self.relayout_bar();
                 self.show_toast(ToastKind::Note, PREPARING);
             }
             Err(_) => self.show_toast(ToastKind::Problem, FAILED),
@@ -230,10 +257,15 @@ impl State {
         });
     }
 
-    /// Delete shows disabled: the file is being prepared or opened, saved elsewhere, or
-    /// deleted already.
+    /// Delete shows disabled: the file is being prepared or opened, saved elsewhere, copied
+    /// for Share, or deleted already.
     pub(super) fn delete_disabled(&self) -> bool {
-        self.external.is_some() || self.preparing() || self.loading || self.saving || self.deleting
+        self.external.is_some()
+            || self.preparing()
+            || self.loading
+            || self.saving
+            || self.deleting
+            || self.share_reads != 0
     }
 
     /// Delete waits: as [`Self::delete_disabled`], or work in this window still reads the
@@ -241,6 +273,7 @@ impl State {
     /// cover Delete's meanwhile, so it is not cancelling them.
     fn delete_held(&self) -> bool {
         self.delete_disabled()
+            || self.polling_share
             || self.closed
             || self.trim.is_some()
             || self.trim_job.is_some()

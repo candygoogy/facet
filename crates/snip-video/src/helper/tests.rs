@@ -674,3 +674,139 @@ fn finish_waits_for_an_ordinary_stop_already_in_progress() {
     assert!(q.answer(false));
     assert_eq!(rx.try_recv(), Ok(VideoReply::Ok));
 }
+
+fn recovery_app(other: &Renderer, start: bool, countdown: bool, cmds: &[Cmd]) -> (App, Instant) {
+    let monitor = Rect {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    };
+    let zone = Rect {
+        left: 100,
+        top: 100,
+        right: 740,
+        bottom: 580,
+    };
+    let mut app = clip_helper();
+    app.geo = Some(Geo {
+        zone,
+        screen: follow::Screen {
+            monitor,
+            work: monitor,
+            scale_percent: 100,
+        },
+    });
+    if start {
+        let mut job = clip_job();
+        job.countdown = countdown;
+        app.session.on(Cmd::Start(job)).unwrap();
+        for cmd in cmds {
+            app.session.on(cmd.clone()).unwrap();
+        }
+    }
+    app.border = Some(Border::new(other, zone, monitor, 100, false).unwrap());
+    (app, Instant::now())
+}
+
+#[test]
+fn recovery_drops_ending_and_over_borders_so_helper_can_exit() {
+    let other = Renderer::new(Backend::Software).unwrap();
+    for (name, start, countdown, cmds, over) in [
+        ("Idle", false, false, vec![], false),
+        (
+            "Finishing",
+            true,
+            false,
+            vec![Cmd::Prepared, Cmd::Stop],
+            false,
+        ),
+        (
+            "Finished",
+            true,
+            false,
+            vec![Cmd::Prepared, Cmd::Stop, Cmd::Finished(summary())],
+            true,
+        ),
+        (
+            "TooShort",
+            true,
+            false,
+            vec![Cmd::Prepared, Cmd::Stop, Cmd::TooShort],
+            true,
+        ),
+        ("Discarded", true, true, vec![Cmd::Discard], true),
+        (
+            "Failed",
+            true,
+            false,
+            vec![Cmd::Failed(StopReason::DisplayLost)],
+            true,
+        ),
+    ] {
+        let (mut app, now) = recovery_app(&other, start, countdown, &cmds);
+        app.recover(now);
+        assert!(app.border.is_none(), "{name} must not recreate border");
+        if over {
+            assert!(app.ready_to_exit(), "{name} must be ready to exit");
+        }
+    }
+}
+
+#[test]
+fn recovery_restores_paused_border_at_half_opacity() {
+    let other = Renderer::new(Backend::Software).unwrap();
+    let accent = [215, 120, 0, 255];
+    for (name, countdown, cmds, want_opacity) in [
+        ("Countdown", true, vec![], 0.5),
+        ("Recording", false, vec![Cmd::Prepared], 1.0),
+        ("Paused", false, vec![Cmd::Prepared, Cmd::Pause], 0.5),
+    ] {
+        let (mut app, now) = recovery_app(&other, true, countdown, &cmds);
+        app.recover(now);
+        let border = app
+            .border
+            .as_mut()
+            .unwrap_or_else(|| panic!("{name} must rebuild border"));
+        border.suppress_window();
+        border.frame(now, accent).unwrap();
+        assert_eq!(
+            border.content_opacity(now),
+            want_opacity,
+            "{name} border opacity"
+        );
+    }
+}
+
+#[test]
+fn minimised_window_starts_away_and_restores_on_unminimise() {
+    let bounds = snip_ipc::PixelRect {
+        left: 100,
+        top: 100,
+        right: 740,
+        bottom: 580,
+    };
+    let mut job = clip_job();
+    job.target = Target::Window {
+        hwnd: 0x1234,
+        bounds,
+    };
+
+    let (geo, away) = geo_and_away(&job, |_| Spot::Hidden);
+    assert!(geo.is_some());
+    assert!(away, "minimised target must start away");
+
+    let (geo_at, away_at) = geo_and_away(&job, |_| Spot::At(Rect::from(bounds)));
+    assert!(geo_at.is_some());
+    assert!(!away_at);
+
+    // Follow spot transitions Hidden -> At(same bounds) clear away cleanly.
+    let mut app = clip_helper();
+    app.geo = geo;
+    app.away = false;
+    let now = Instant::now();
+    app.apply_follow_spot(Spot::Hidden, now);
+    assert!(app.away);
+    app.apply_follow_spot(Spot::At(Rect::from(bounds)), now);
+    assert!(!app.away);
+}

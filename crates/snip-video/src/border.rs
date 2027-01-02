@@ -16,7 +16,7 @@ use snip_render::{
 use snip_win::WinError;
 use windows::core::w;
 
-use crate::layer::{Layer, fade_due};
+use crate::layer::{Layer, fade_due, turn_here};
 use snip_render::{BORDER, Presence};
 
 /// Where the border's window goes and where the border is inside it.
@@ -127,7 +127,8 @@ impl Border {
     /// Out (`true`) from `now` while the recorded window is minimised, else back: it fades.
     pub(crate) fn set_away(&mut self, away: bool, now: Instant) {
         if away == self.here.shown() {
-            self.here.set(!away, now);
+            let gone = self.gone(now);
+            turn_here(&mut self.here, away, gone, self.animate, now);
             self.stale = true;
         }
     }
@@ -182,6 +183,17 @@ impl Border {
     /// Whether it has faded out.
     pub fn gone(&self, now: Instant) -> bool {
         !self.fade.shown() && !self.fade.running(now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn suppress_window(&mut self) {
+        self.layer.show_window = |_| {};
+        self.layer.present_immediate = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn content_opacity(&self, now: Instant) -> f32 {
+        self.layer.content_opacity(now)
     }
 
     /// One frame at `now`, in the accent `accent` (`[b, g, r, a]`).
@@ -409,5 +421,28 @@ mod tests {
             border.layer.rect(),
             border_place(moved, MONITOR, 100).window
         );
+    }
+
+    #[test]
+    fn border_started_away_never_flashes_visible_until_restored() {
+        use std::time::Duration;
+        let mut border = hidden_border(&software(), ZONE, true);
+        border.layer.present_immediate = true;
+        let t0 = Instant::now();
+        let accent = [215, 120, 0, 255];
+        border.set_away(true, t0);
+        border.show(t0);
+        for ms in [0, 40, 83, 167] {
+            let t = t0 + Duration::from_millis(ms);
+            border.frame(t, accent).unwrap();
+            assert!(!border.layer.shown(), "flashed visible at {ms} ms");
+        }
+        let restore = t0 + Duration::from_millis(300);
+        border.set_away(false, restore);
+        assert!(border.needs_frame(restore));
+        border
+            .frame(restore + Duration::from_millis(83), accent)
+            .unwrap();
+        assert!(border.layer.shown());
     }
 }

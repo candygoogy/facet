@@ -106,11 +106,11 @@ pub(super) struct GifUi {
     /// The panel (while it asks, opens, shows or closes).
     pub(super) panel: Option<GifPanel>,
     /// The panel's controls, placed.
-    bar: Option<Bar>,
+    pub(super) bar: Option<Bar>,
     /// The too-long dialog's controls, placed.
-    dialog: Option<Bar>,
-    shown: Presence,
-    dialog_shown: Presence,
+    pub(super) dialog: Option<Bar>,
+    pub(super) shown: Presence,
+    pub(super) dialog_shown: Presence,
     /// Button, radio-card and chip blends inside the panel and the too-long dialog.
     panel_anims: BarAnimations,
     dialog_anims: BarAnimations,
@@ -139,7 +139,7 @@ pub(super) struct GifUi {
     cache: Vec<(PathBuf, Option<TrimRange>, u32, GifSizes)>,
     backdrop: Backdrop,
     dialog_backdrop: Backdrop,
-    pressed: Option<ControlId>,
+    pub(super) pressed: Option<ControlId>,
     /// Something of the panel moved at the last frame.
     moved: bool,
     /// Dialog smoke opacity moved at the last frame (only smoke changes need `whole = true`).
@@ -1061,6 +1061,16 @@ impl State {
             self.gif_act(id, now);
         }
         true
+    }
+
+    pub(super) fn gif_cancel_press(&mut self, now: Instant) {
+        if self.gif.pressed.take().is_some() {
+            if let Some(r) = self.dialog_area() {
+                self.parts.push(r);
+            }
+            self.relayout_gif();
+            self.sync_gif_radio_dots(now);
+        }
     }
 
     // ---------- Frames and painting ----------

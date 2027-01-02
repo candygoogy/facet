@@ -680,3 +680,26 @@ fn the_frame_that_shows_a_tooltip_asks_for_a_paint_after_it() {
     assert!(bar.tip_frame(&renderer, hover_at).is_ok());
     assert!(!bar.tip_stale);
 }
+
+#[test]
+fn bar_started_away_with_morph_reveal_stays_hidden_until_restored() {
+    let renderer = software_renderer();
+    let mut bar = hidden_bar(&renderer, ZONE, initial_state(), DARK);
+    bar.present_immediate = true;
+    let t0 = Instant::now();
+    bar.set_away(true, t0);
+    bar.enter_counting_after(Duration::from_millis(220), t0);
+    for ms in [0, 16, 220, 300] {
+        let t = t0 + Duration::from_millis(ms);
+        assert!(bar.frame(&renderer, t, 0, 0.0).is_ok());
+        assert!(!bar.shown, "bar showed at {ms} ms while target was away");
+    }
+    let restore = t0 + Duration::from_millis(400);
+    bar.set_away(false, restore);
+    assert!(bar.needs_frame(restore));
+    assert!(
+        bar.frame(&renderer, restore + Duration::from_millis(83), 0, 0.0)
+            .is_ok()
+    );
+    assert!(bar.shown);
+}

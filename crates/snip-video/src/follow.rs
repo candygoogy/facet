@@ -21,9 +21,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, GetWindowThreadProcessId, IsIconic, IsWindow, OBJID_WINDOW,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GetWindowThreadProcessId, IsIconic,
+    IsWindow, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 thread_local! {
@@ -73,26 +73,42 @@ impl Follow {
             warn!("follow: the window is gone");
             return None;
         }
-        TARGET.with(|t| t.set(hwnd as isize));
-        CHANGED.with(|c| c.set(false));
-        let mut hooks = Vec::new();
-        for (from, to) in [
-            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
-            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-        ] {
+        Self::start_with(hwnd, pid, |from, to, process| {
             // SAFETY: out of context, so no module; `on_event` lives for the whole program.
-            // Only the target's process; the events come to this thread's message loop.
-            let hook = unsafe {
+            // The events come to this thread's message loop.
+            unsafe {
                 SetWinEventHook(
                     from,
                     to,
                     None,
                     Some(on_event),
-                    pid,
+                    process,
                     0,
                     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
                 )
-            };
+            }
+        })
+    }
+
+    fn start_with(
+        hwnd: u64,
+        pid: u32,
+        mut subscribe: impl FnMut(u32, u32, u32) -> HWINEVENTHOOK,
+    ) -> Option<Follow> {
+        TARGET.with(|t| t.set(hwnd as isize));
+        CHANGED.with(|c| c.set(false));
+        let mut hooks = Vec::new();
+        for (from, to, process) in [
+            (
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                pid,
+            ),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, pid),
+            // Shell / DWM may emit cloak events from its own process rather than the target's.
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, 0),
+        ] {
+            let hook = subscribe(from, to, process);
             if hook.is_invalid() {
                 warn!("follow: SetWinEventHook refused; the border stays where it is");
             } else {
@@ -193,4 +209,57 @@ pub(crate) fn screen_of(area: Rect) -> Result<Screen, WinError> {
         work: rect(info.rcWork),
         scale_percent: ((dx * 100 + 48) / 96).clamp(100, 500),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follow_subscribes_to_cloak_events_and_filters_to_target_hwnd() {
+        let mut hooked = Vec::new();
+        let target = 0x1234u64;
+        let mut follow = Follow::start_with(target, 4242, |from, to, pid| {
+            hooked.push((from, to, pid));
+            HWINEVENTHOOK(std::ptr::without_provenance_mut(hooked.len()))
+        })
+        .unwrap();
+        follow.hooks.clear(); // The synthetic handles must never reach UnhookWinEvent.
+        assert!(
+            hooked.contains(&(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, 0)),
+            "missing shell-wide cloak/uncloak subscription: {hooked:?}"
+        );
+        // Cloak/uncloak on another window is ignored; target HWND sets CHANGED.
+        let other = HWND(std::ptr::without_provenance_mut(0x9999));
+        let mine = HWND(std::ptr::without_provenance_mut(target as usize));
+        // SAFETY: synthetic callback call on this thread with no OS pointer dereference.
+        unsafe {
+            on_event(
+                HWINEVENTHOOK::default(),
+                EVENT_OBJECT_CLOAKED,
+                other,
+                OBJID_WINDOW.0,
+                CHILDID_SELF as i32,
+                0,
+                0,
+            );
+        }
+        assert!(!take_changed());
+        for ev in [EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED] {
+            // SAFETY: synthetic callback call on this thread.
+            unsafe {
+                on_event(
+                    HWINEVENTHOOK::default(),
+                    ev,
+                    mine,
+                    OBJID_WINDOW.0,
+                    CHILDID_SELF as i32,
+                    0,
+                    0,
+                );
+            }
+            assert!(take_changed(), "event {ev:#x} must mark target changed");
+            assert!(!take_changed());
+        }
+    }
 }

@@ -312,6 +312,35 @@ pub(crate) fn tooltip_layer(
     Ok((local, layer))
 }
 
+/// Applies `opacity` to a tooltip layer, hiding at zero and scheduling one repaint after
+/// showing from hidden so a flip-model swap chain does not stay blank.
+pub(crate) fn show_tooltip_layer(
+    tip: &mut (Tooltip, Layer),
+    stale: &mut bool,
+    opacity: f32,
+    dark: bool,
+    scale: u32,
+    backdrop: &Backdrop,
+) -> Result<(), WinError> {
+    let (local, layer) = tip;
+    if opacity <= 0.0 {
+        layer.hide();
+        *stale = false;
+        return Ok(());
+    }
+    if *stale && layer.shown() {
+        *stale = false;
+        layer.paint(|p| paint_tooltip_with(p, local, dark, scale, 1.0, backdrop))?;
+    }
+    let first = !layer.shown();
+    layer.set_opacity(opacity);
+    layer.show();
+    if first {
+        *stale = true;
+    }
+    Ok(())
+}
+
 impl Drop for Layer {
     fn drop(&mut self) {
         on_top::hidden(self.hwnd);
@@ -347,6 +376,13 @@ unsafe extern "system" fn layer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
+/// A minimised target must start hidden, without fading out on the first frame.
+pub(crate) fn turn_here(here: &mut Presence, away: bool, gone: bool, animate: bool, now: Instant) {
+    here.set_enabled(animate && !gone);
+    here.set(!away, now);
+    here.set_enabled(animate);
+}
+
 /// Whether a window that fades needs a frame at `now` for its `parts`: while one moves, and
 /// once more while it is still on screen (`on_screen`) though one is out, the frame that
 /// hides it, or not there whole yet (`whole`: what the last frame left on screen is at rest)
@@ -360,8 +396,13 @@ pub(crate) fn fade_due(
     parts: &[&Presence],
     now: std::time::Instant,
 ) -> bool {
+    let want_shown = parts.iter().all(|p| p.shown());
     parts.iter().any(|p| p.running(now))
-        || on_screen && (!whole || parts.iter().any(|p| !p.shown()))
+        || if want_shown {
+            !on_screen || !whole
+        } else {
+            on_screen
+        }
 }
 
 #[cfg(test)]
@@ -441,6 +482,12 @@ mod tests {
                 "animate {animate}"
             );
             assert!(!fade_due(false, true, &[&fade, &away], after));
+            // Turned in and still hidden after the fade ends: still needs its showing frame.
+            fade.set(true, t0);
+            assert!(
+                fade_due(false, false, &[&fade, &away], after),
+                "stalled show animate {animate}"
+            );
         }
     }
 }

@@ -47,7 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Interface, PCWSTR, w};
 
 use crate::bar_swap::{Step, Swap};
-use crate::layer::{Layer, fade_due, frame_decision, paint_full};
+use crate::layer::{Layer, fade_due, frame_decision, paint_full, turn_here};
 
 /// The bar window's class.
 const CLASS: PCWSTR = w!("FacetRecordBar");
@@ -681,12 +681,16 @@ impl ControlBar {
         self.since = now;
         self.changed = false;
         self.counting = counting;
-        let wait = if self.animate { delay } else { Duration::ZERO };
-        self.morph_reveal = Some(MorphReveal::Waiting {
-            at: now + wait,
-            primed: false,
-            fade: self.animate && fade,
-        });
+        if self.away {
+            self.presence = Presence::shown_at_once(BAR, self.animate);
+        } else {
+            let wait = if self.animate { delay } else { Duration::ZERO };
+            self.morph_reveal = Some(MorphReveal::Waiting {
+                at: now + wait,
+                primed: false,
+                fade: self.animate && fade,
+            });
+        }
         self.layout(now);
         self.stale = true;
     }
@@ -1686,26 +1690,15 @@ impl ControlBar {
             }
         }
         let opacity = self.tip_presence.opacity(now);
-        if let Some((local, layer)) = self.tip.as_mut() {
-            if opacity <= 0.0 {
-                layer.hide();
-                self.tip_stale = false;
-            } else {
-                if self.tip_stale && layer.shown() {
-                    self.tip_stale = false;
-                    let (dark, scale, backdrop) =
-                        (self.dark, self.scale_percent, &self.tip_backdrop);
-                    layer.paint(|p| paint_tooltip_with(p, local, dark, scale, 1.0, backdrop))?;
-                }
-                let first = !layer.shown();
-                layer.set_opacity(opacity);
-                layer.show();
-                if first {
-                    // Once more at the next frame now that it shows: a flip-model swap
-                    // chain may show nothing presented while its window was hidden.
-                    self.tip_stale = true;
-                }
-            }
+        if let Some(tip) = self.tip.as_mut() {
+            crate::layer::show_tooltip_layer(
+                tip,
+                &mut self.tip_stale,
+                opacity,
+                self.dark,
+                self.scale_percent,
+                &self.tip_backdrop,
+            )?;
         }
         Ok(())
     }
@@ -1716,21 +1709,6 @@ impl ControlBar {
 /// mark lands on the same step needs no repaint.
 fn meter_step(reach: f32, scale_percent: u32) -> i32 {
     (reach * 12.0 * 4.0 * scale_percent as f32 / 100.0).round() as i32
-}
-
-/// The bar's `here` turned out (`away`) or back at `now`: it fades, unless the bar is not
-/// on its way in or shown (`gone`: made during the countdown while the recorded window
-/// was minimised), when it is set at once, so its entrance never plays a fade-out.
-fn turn_here(here: &mut Presence, away: bool, gone: bool, animate: bool, now: Instant) {
-    if gone {
-        *here = if away {
-            Presence::new(BAR, animate)
-        } else {
-            Presence::shown_at_once(BAR, animate)
-        };
-    } else {
-        here.set(!away, now);
-    }
 }
 
 /// `r` with its top edge at `y`, its size kept.

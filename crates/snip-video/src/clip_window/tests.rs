@@ -103,7 +103,9 @@ fn external_clip_copy_and_trim_leave_the_source_intact() {
 /// A clip window for `clip` that never shows.
 fn hidden_window(clip: &Path) -> ClipWindow {
     let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
-    ClipWindow::make(Rc::new(renderer), clip.to_owned(), Arc::new(|| {})).unwrap()
+    let window = ClipWindow::make(Rc::new(renderer), clip.to_owned(), Arc::new(|| {})).unwrap();
+    window.state.borrow_mut().tip_show = |_| {};
+    window
 }
 
 #[test]
@@ -1039,4 +1041,280 @@ fn clip_window_strip_fade_restarts_on_upload_and_ticks_only_in_trim() {
     assert!(s.strip_fade(ms(267)) == 1.0 && !s.strip_fading(ms(267)));
     s.leave_trim(ms(120));
     assert!(!s.strip_fading(ms(120)));
+}
+
+#[test]
+fn capture_loss_cancels_pressed_buttons_in_delete_dialog_and_gif_ui() {
+    use crate::gif_panel::{GifChoice, GifPanel};
+    let dir = TestDir::new("capture-loss-modal");
+    let window = hidden_window(&dir.join("absent.mp4"));
+    let mut s = window.state.borrow_mut();
+    let now = Instant::now();
+    s.animations_changed(false);
+    let btn = |bar: &Bar, id: ControlId| bar.controls.iter().find(|c| c.id == id).unwrap().clone();
+    let empty_then_up = |s: &mut State, area: Rect, target: Rect| {
+        s.left_down(
+            Point {
+                x: area.left + 2,
+                y: area.top + 2,
+            },
+            now,
+        );
+        s.left_up(
+            Point {
+                x: (target.left + target.right) / 2,
+                y: (target.top + target.bottom) / 2,
+            },
+            now,
+        );
+    };
+
+    // Permanent-delete dialog: capture loss clears pressed Delete.
+    s.deleting = true;
+    s.deleted(
+        DeleteEnd::NoRecycleBin,
+        Resume {
+            frame: 0,
+            playing: false,
+        },
+        now,
+    );
+    let del_btn = btn(s.delete_ask.bar.as_ref().unwrap(), ControlId::DialogPrimary);
+    let dlg_rect = s.delete_ask.bar.as_ref().unwrap().rect;
+    s.delete_ask.pressed = Some(ControlId::DialogPrimary);
+    mark_pressed(
+        s.delete_ask.bar.as_mut().unwrap(),
+        ControlId::DialogPrimary,
+        false,
+    );
+    s.end_drags(now);
+    assert_eq!(
+        btn(s.delete_ask.bar.as_ref().unwrap(), ControlId::DialogPrimary).state,
+        ControlState::Normal
+    );
+    empty_then_up(&mut s, dlg_rect, del_btn.rect);
+    assert!(s.delete_ask.asking() && !s.delete_ask.said_delete());
+    s.delete_ask_key(VK_ESCAPE.0, false, false, false, now);
+
+    // GIF panel: capture loss clears pressed quality card.
+    s.video = Size { w: 1280, h: 720 };
+    s.gif.panel = Some(GifPanel::open(s.video, 60, 600, None, GifChoice::default()));
+    s.gif.shown.set(true, now);
+    s.relayout_gif();
+    let low_btn = btn(s.gif.bar.as_ref().unwrap(), ControlId::GifLow);
+    let panel_rect = s.gif.bar.as_ref().unwrap().rect;
+    s.gif.pressed = Some(ControlId::GifLow);
+    mark_pressed(s.gif.bar.as_mut().unwrap(), ControlId::GifLow, true);
+    s.end_drags(now);
+    assert_eq!(
+        btn(s.gif.bar.as_ref().unwrap(), ControlId::GifLow).state,
+        ControlState::Normal
+    );
+    empty_then_up(&mut s, panel_rect, low_btn.rect);
+    assert_eq!(
+        s.gif.panel.as_ref().unwrap().choice.quality,
+        snip_media::GifQuality::High
+    );
+
+    // GIF too-long dialog: capture loss clears pressed Continue.
+    s.gif.panel = Some(GifPanel::open(
+        s.video,
+        60,
+        60 * 40,
+        None,
+        GifChoice::default(),
+    ));
+    s.gif.shown.set(false, now);
+    s.gif.dialog_shown.set(true, now);
+    s.relayout_gif();
+    let cont_btn = btn(s.gif.dialog.as_ref().unwrap(), ControlId::GifContinue);
+    let too_long_rect = s.gif.dialog.as_ref().unwrap().rect;
+    s.gif.pressed = Some(ControlId::GifContinue);
+    mark_pressed(
+        s.gif.dialog.as_mut().unwrap(),
+        ControlId::GifContinue,
+        false,
+    );
+    s.end_drags(now);
+    assert_eq!(
+        btn(s.gif.dialog.as_ref().unwrap(), ControlId::GifContinue).state,
+        ControlState::Normal
+    );
+    empty_then_up(&mut s, too_long_rect, cont_btn.rect);
+    assert!(s.gif_asking());
+}
+
+#[test]
+fn delete_waits_while_share_prepares_and_recovers_after_share_ends() {
+    use snip_win::share::FAILED;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = TestDir::new("share-delete");
+    let clip = std::path::absolute(dir.join("clip.mp4")).unwrap();
+    let window = hidden_window(&clip);
+    std::fs::write(&clip, b"clip").unwrap();
+    let now = window.state.borrow().opened;
+    let (started, copying) = mpsc::channel();
+    let (release, stalled) = mpsc::channel();
+    let (wake, wakes) = mpsc::channel();
+    let delete_state = |s: &State| {
+        s.bar
+            .controls
+            .iter()
+            .find(|c| c.id == ControlId::ClipDelete)
+            .unwrap()
+            .state
+    };
+    {
+        let mut s = window.state.borrow_mut();
+        s.wake = Arc::new(move || {
+            let _ = wake.send(());
+        });
+        let file = std::fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&clip)
+            .unwrap();
+        s.start_share(move |_| {
+            let _file = file;
+            started.send(()).unwrap();
+            let _ = stalled.recv();
+            Err(WinError::new(FAILED, -1))
+        });
+        assert_eq!(delete_state(&s), ControlState::Disabled);
+        s.delete(now);
+        assert!(!s.deleting);
+    }
+    copying.recv_timeout(Duration::from_secs(5)).unwrap();
+    // With no player Share can't go on, so this turn cancels it as Save as does.
+    window.turn(now);
+    {
+        let mut s = window.state.borrow_mut();
+        assert!(s.sharing.is_none());
+        assert_eq!(
+            std::fs::remove_file(&clip).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        assert_eq!(delete_state(&s), ControlState::Disabled);
+        s.delete(now);
+        assert!(!s.deleting);
+    }
+    release.send(()).unwrap();
+    wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+    window.turn(now);
+    assert_eq!(delete_state(&window.state.borrow()), ControlState::Normal);
+    std::fs::remove_file(clip).unwrap();
+}
+
+#[test]
+fn clip_toast_expires_with_animations_off_or_after_stalled_fade() {
+    let window = hidden_window(Path::new("no-such-clip.mp4"));
+    let mut s = window.state.borrow_mut();
+    (s.shown, s.whole) = (true, false);
+
+    // Animations off: reaching hold needs a frame to clear the toast and stops overdue wakes.
+    s.animations_changed(false);
+    s.show_toast(ToastKind::Done, COPIED);
+    let since = s.toast.as_ref().unwrap().since;
+    s.whole = false;
+    s.parts.clear();
+    let hold_at = since + ToastKind::Done.hold();
+    assert!(s.needs_frame(hold_at));
+    s.toast_frame(hold_at);
+    assert!(s.toast.is_none() && !s.parts.is_empty() && s.next_due(hold_at).is_none());
+
+    // Animations on: jumping from rest past the entire exit fade still clears the toast.
+    s.animations_changed(true);
+    s.show_toast(ToastKind::Done, COPIED);
+    let since = s.toast.as_ref().unwrap().since;
+    let rest = since + Duration::from_millis(500);
+    s.toast_frame(rest);
+    s.whole = false;
+    s.parts.clear();
+    assert!(!s.moving.toast);
+    let gone_at = since + toast_gone(ToastKind::Done.hold(), None, true);
+    assert!(s.needs_frame(gone_at));
+    s.toast_frame(gone_at);
+    assert!(s.toast.is_none() && !s.parts.is_empty() && s.next_due(gone_at).is_none());
+}
+
+#[test]
+fn clip_tooltip_repaints_once_after_showing_from_hidden() {
+    let window = hidden_window(Path::new("no-such-clip.mp4"));
+    let mut s = window.state.borrow_mut();
+    s.animations_changed(false);
+    (s.shown, s.whole) = (true, false);
+    s.parts.clear();
+    let t0 = Instant::now();
+    s.rest_on(Some(ControlId::ClipCopy), t0);
+    let hover_at = t0 + s.hover_time;
+    assert!(s.tip_due(hover_at));
+    s.tip_frame(hover_at);
+    assert!(s.tip.as_ref().is_some_and(|(_, l)| l.shown()));
+    let paints_after_show = s.tip.as_ref().unwrap().1.paints;
+    assert!(s.needs_frame(hover_at), "one more paint once visible");
+    s.tip_frame(hover_at);
+    assert_eq!(s.tip.as_ref().unwrap().1.paints, paints_after_show + 1);
+    assert!(!s.needs_frame(hover_at));
+
+    // Cached re-show of the same button also repaints once after becoming visible again.
+    let t1 = hover_at + Duration::from_millis(50);
+    s.rest_on(None, t1);
+    s.tip_frame(t1);
+    assert!(s.tip.as_ref().is_some_and(|(_, l)| !l.shown()));
+    s.rest_on(Some(ControlId::ClipCopy), t1);
+    let rehover_at = t1 + s.hover_time;
+    s.tip_frame(rehover_at);
+    assert!(s.tip.as_ref().is_some_and(|(_, l)| l.shown()));
+    let paints_before = s.tip.as_ref().unwrap().1.paints;
+    assert!(s.needs_frame(rehover_at), "repaint on cached re-show");
+    s.tip_frame(rehover_at);
+    assert_eq!(s.tip.as_ref().unwrap().1.paints, paints_before + 1);
+    assert!(!s.needs_frame(rehover_at));
+}
+
+#[test]
+fn clip_tooltip_rebuilds_after_theme_or_dpi_invalidation() {
+    let window = hidden_window(Path::new("no-such-clip.mp4"));
+    let mut s = window.state.borrow_mut();
+    s.animations_changed(false);
+    (s.shown, s.whole) = (true, false);
+    let t0 = Instant::now();
+    s.rest_on(Some(ControlId::ClipCopy), t0);
+    let hover_at = t0 + s.hover_time;
+    s.tip_frame(hover_at);
+    assert!(s.tip.as_ref().is_some_and(|(_, l)| l.shown()));
+
+    s.theme_changed();
+    s.whole = false;
+    s.parts.clear();
+    assert!(s.needs_frame(hover_at), "theme change rebuilds active tip");
+    s.tip_frame(hover_at);
+    assert!(s.tip.as_ref().is_some_and(|(_, l)| l.shown()));
+
+    s.rescaled();
+    s.whole = false;
+    s.parts.clear();
+    assert!(s.needs_frame(hover_at), "DPI change rebuilds active tip");
+    s.tip_frame(hover_at);
+    assert!(s.tip.as_ref().is_some_and(|(_, l)| l.shown()));
+}
+
+#[test]
+fn clip_tooltip_shows_after_fade_stalls_past_zero_opacity_tick() {
+    let window = hidden_window(Path::new("no-such-clip.mp4"));
+    let mut s = window.state.borrow_mut();
+    s.animations_changed(true);
+    (s.shown, s.whole) = (true, false);
+    s.parts.clear();
+    let t0 = Instant::now();
+    s.rest_on(Some(ControlId::ClipCopy), t0);
+    let hover_at = t0 + s.hover_time;
+    s.tip_frame(hover_at);
+    assert!(s.tip.as_ref().is_some_and(|(_, l)| !l.shown()));
+
+    let after = hover_at + Duration::from_millis(400);
+    assert!(s.needs_frame(after), "stalled fade still needs show frame");
+    s.tip_frame(after);
+    assert!(s.tip.as_ref().is_some_and(|(_, l)| l.shown()));
 }

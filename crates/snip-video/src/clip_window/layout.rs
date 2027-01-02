@@ -256,7 +256,7 @@ impl State {
             t.measured = measured(&self.renderer, &t.text, self.scale);
             t.replacing = None;
         }
-        self.tip = None;
+        self.invalidate_tip();
     }
 
     /// Windows' "Animation effects" is `on` (read again when a setting changed): turned
@@ -294,7 +294,7 @@ impl State {
         self.dark = snip_win::is_dark_mode();
         self.accent = snip_render::contrast::accent_for_theme(self.dark);
         self.mica = mica_or_solid(self.hwnd.0 as isize, self.dark);
-        self.tip = None;
+        self.invalidate_tip();
         self.whole = true;
     }
 }

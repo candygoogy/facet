@@ -248,7 +248,6 @@ impl Session {
     }
 
     /// The clocks run: recording or paused.
-    #[expect(dead_code, reason = "unused, pending separate removal")]
     pub(crate) fn is_running(&self) -> bool {
         matches!(
             self.state,

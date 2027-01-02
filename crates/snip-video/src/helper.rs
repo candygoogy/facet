@@ -1764,10 +1764,14 @@ impl App {
     fn begin(&mut self, now: Instant) -> Option<Cmd> {
         let job = self.job.clone()?;
         let cleanup = self.cleanup.as_ref().and_then(ClipCleanup::at_start);
-        self.away = false;
+        if !job.quiet_game
+            && let Target::Window { hwnd, .. } = job.target
+        {
+            self.follow = Follow::start(hwnd);
+        }
         // The count begins once the border and the record bar have had their first frame
         // ([`App::start_count`]).
-        self.geo = geo_of(&job);
+        (self.geo, self.away) = geo_and_away(&job, follow::spot);
         if job.quiet_game {
             let settings = link::settings();
             self.game_sound_cue = settings.recording.game_sound_cue;
@@ -1798,9 +1802,6 @@ impl App {
                 GameHudMode::Off => None,
             };
         } else {
-            if let Target::Window { hwnd, .. } = job.target {
-                self.follow = Follow::start(hwnd);
-            }
             if let Some(g) = self.geo {
                 let scale = g.screen.scale_percent;
                 match Border::new(
@@ -1814,22 +1815,27 @@ impl App {
                         if job.countdown {
                             b.set_counting();
                         }
+                        b.set_away(self.away, now);
                         b.show(now);
                         self.border = Some(b);
                     }
                     Err(e) => warn!("no border: {e}"),
                 }
                 if job.countdown {
-                    match Countdown::new(
+                    let c = Countdown::new(
                         &self.renderer,
                         g.zone,
                         g.screen.work,
                         scale,
                         self.look.animate,
-                    ) {
-                        Ok(c) => self.countdown = Some(c),
-                        Err(e) => warn!("no countdown: {e}"),
-                    }
+                    );
+                    self.countdown =
+                        c.inspect_err(|e| warn!("no countdown: {e}"))
+                            .ok()
+                            .map(|mut c| {
+                                c.set_away(self.away);
+                                c
+                            });
                 }
             }
             // Unified MorphReveal hand-off for both standard mode (Start bar) and combined
@@ -1861,7 +1867,6 @@ impl App {
         self.slow_turns = 0;
         self.ticks = 0;
         self.job_id += 1;
-        let id = self.job_id;
         // The recorder is prepared on a worker on the media device (not the UI's) so WGC,
         // shader conversion, VideoProcessorBlt, and Media Foundation's hardware encoder MFT
         // never share an immediate context with the UI thread's Direct2D renderer.
@@ -1869,7 +1874,7 @@ impl App {
         let prewarmed = self.prewarmed.take();
         // No writer is made again after this: the job's own is being made.
         self.expect = None;
-        let (tx, waker) = (self.tx.clone(), self.waker);
+        let (tx, waker, id) = (self.tx.clone(), self.waker, self.job_id);
         let spawned = std::thread::Builder::new()
             .name("facet-video-prepare".into())
             .spawn(move || {
@@ -2294,7 +2299,10 @@ impl App {
         let Some(Target::Window { hwnd, .. }) = self.job.as_ref().map(|j| j.target.clone()) else {
             return;
         };
-        let spot = follow::spot(hwnd);
+        self.apply_follow_spot(follow::spot(hwnd), Instant::now());
+    }
+
+    fn apply_follow_spot(&mut self, spot: Spot, now: Instant) {
         if let Spot::At(zone) = spot
             && !self.away
             && self.geo.is_some_and(|g| g.zone == zone)
@@ -2302,7 +2310,6 @@ impl App {
             return;
         }
         let away = !matches!(spot, Spot::At(_));
-        let now = Instant::now();
         if let Spot::At(zone) = spot
             && let Ok(screen) = follow::screen_of(zone)
         {
@@ -2474,15 +2481,18 @@ impl App {
         let scale = g.screen.scale_percent;
         let (renderer, away) = (&self.renderer, self.away);
         let counting = matches!(self.session.state(), RecState::Countdown { .. });
+        let active = counting || self.session.is_running();
+        let half = counting || matches!(self.session.state(), RecState::Paused { .. });
         if self
             .border
             .as_ref()
             .is_some_and(|b| !b.usable_with(renderer))
         {
-            self.border = Border::new(renderer, g.zone, g.screen.monitor, scale, false)
-                .ok()
+            self.border = active
+                .then(|| Border::new(renderer, g.zone, g.screen.monitor, scale, false).ok())
+                .flatten()
                 .map(|mut b| {
-                    if counting {
+                    if half {
                         b.set_counting();
                     }
                     b.show(now);
@@ -2750,16 +2760,18 @@ fn mic_of(s: &RecState) -> Option<snip_ipc::MicState> {
     }
 }
 
-/// The zone and screen of `job`: a zone as given; a window where it is now.
-fn geo_of(job: &RecordJob) -> Option<Geo> {
-    let (zone, monitor) = match &job.target {
-        Target::Zone { monitor, rect } => (Rect::from(*rect), Some(Rect::from(*monitor))),
-        Target::Window { hwnd, bounds } => match follow::spot(*hwnd) {
-            Spot::At(r) => (r, None),
-            _ => (Rect::from(*bounds), None),
+/// The zone and screen of `job` (a zone as given; a window where it is now), and whether
+/// the target window is already minimised or cloaked before tracking starts.
+fn geo_and_away(job: &RecordJob, spot_of: impl FnOnce(u64) -> Spot) -> (Option<Geo>, bool) {
+    let (zone, monitor, away) = match &job.target {
+        Target::Zone { monitor, rect } => (Rect::from(*rect), Some(Rect::from(*monitor)), false),
+        Target::Window { hwnd, bounds } => match spot_of(*hwnd) {
+            Spot::At(r) => (r, None, false),
+            Spot::Hidden => (Rect::from(*bounds), None, !job.quiet_game),
+            Spot::Gone => (Rect::from(*bounds), None, false),
         },
     };
-    match follow::screen_of(zone) {
+    let geo = match follow::screen_of(zone) {
         Ok(mut screen) => {
             if let Some(m) = monitor {
                 screen.monitor = m;
@@ -2770,7 +2782,8 @@ fn geo_of(job: &RecordJob) -> Option<Geo> {
             warn!("no screen for the zone: {e}");
             None
         }
-    }
+    };
+    (geo, away)
 }
 
 #[cfg(test)]
